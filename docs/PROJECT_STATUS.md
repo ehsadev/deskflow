@@ -1,0 +1,188 @@
+# Project status
+
+> **Single source of truth.** If this file and any other document disagree, this
+> file is correct. Update it at the end of every phase.
+
+**Last updated:** 2026-11-12
+**Version:** 0.1.0
+**Current phase:** 16–19 in progress (see `ROADMAP.md`)
+
+## Overall progress
+
+**81% of the phase plan**, by phase weight:
+
+| Status | Weight | Phases | Contribution |
+|---|---|---|---|
+| `COMPLETED` | 1.0 | 00–11, 15 (13 phases) | 13.0 |
+| `IMPLEMENTED` | 0.75 | 13, 14 | 1.5 |
+| `BLOCKED` / `IN_PROGRESS` | 0.5 | 12, 16, 17, 18, 19 | 2.5 |
+| `NOT_STARTED` | 0.0 | 20 | 0.0 |
+| **Total** | | 21 phases | **17.0 / 21 = 81%** |
+
+This number measures progress against the phase plan. It is **not** a measure of
+production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.md`.
+
+## Verification snapshot
+
+| Check | Command | Result |
+|---|---|---|
+| System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
+| Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
+| Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
+| Test suite | `manage.py test tests` | **114 tests, OK** (earlier run: 110 OK, then +4 smoke tests) |
+| ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
+
+## Technology actually in use
+
+| Component | Version | Verified |
+|---|---|---|
+| Python | 3.13.7 (system interpreter, not uv-managed) | yes |
+| Django | 6.1.3 | yes |
+| Django REST Framework | 3.18.3 | yes |
+| psycopg | 3.3.9 (binary) | yes |
+| django-environ | 0.14.0 | yes |
+| Uvicorn | 0.54.0 | yes |
+| PostgreSQL | 17-alpine in Docker, host port **5433** | yes (healthy) |
+
+## Completed phases
+
+| Phase | Status |
+|---|---|
+| 00 Repository audit and planning | `COMPLETED` |
+| 01 Project foundation | `COMPLETED` |
+| 02 Identity and authentication | `COMPLETED` |
+| 03 Organizations and membership | `COMPLETED` |
+| 04 Teams | `COMPLETED` |
+| 05 Projects | `COMPLETED` |
+| 06 Tasks | `COMPLETED` |
+| 07 Comments and activity | `COMPLETED` |
+| 08 Internal help desk | `COMPLETED` |
+| 09 Dashboard and reporting | `COMPLETED` |
+| 10 Notification core | `COMPLETED` |
+| 11 Notification reliability | `COMPLETED` |
+| 15 REST API | `COMPLETED` |
+
+## Implemented features
+
+### Identity — `TESTED`
+Custom email user model, manager, case-insensitive backend, registration, login,
+logout, profile edit, password change with session hash update, inactive-account
+rejection.
+
+### Tenancy — `TESTED`
+Organizations with unique slugs; owner/admin/member roles ranked for checks;
+direct member addition and expiring single-use invitations; membership
+deactivation preserving history; last-owner protection; per-request organization
+resolution re-validated from the database; session-based switching.
+
+### Work management — `TESTED`
+Teams with organization-membership validation; projects with status, team,
+members and date validation; tasks with priority, assignee, due date, and a
+seven-state machine; comments; append-only activity ledger.
+
+### Help desk — `TESTED`
+Per-organization sequential ticket numbers assigned under a row lock; open →
+in progress → waiting → resolved → closed lifecycle with timestamps; categories;
+assignment.
+
+### Notifications — `TESTED`
+Channel-independent notification and delivery records; default-on preferences
+with an event × channel matrix; in-app delivery; bounded retry with exponential
+backoff; idempotency constraint; dispatcher command; recipients scoped to the
+owning user.
+
+### API — `TESTED`
+`/api/v1/` with session authentication, slug-scoped organizations, membership and
+role permissions, transitions, comments, pagination, and normalized errors.
+
+### Admin — `IN_PROGRESS`
+Registered models with list displays, filters, search, autocomplete, inlines,
+and a read-only activity ledger. Custom dashboard/help pages are not built.
+
+## Partially implemented
+
+| Feature | State | What is missing |
+|---|---|---|
+| Web Push | `BLOCKED` | `pywebpush` not installed, no VAPID keys, no service worker or browser subscribe script. Provider returns `SKIPPED`. |
+| Telegram | `IMPLEMENTED` | Provider and link model complete; no bot token, so live sending is unverified. Provider tested with fakes only. |
+| WhatsApp | `IMPLEMENTED` | Template-based provider complete; no Meta account or approved template. Tested with fakes only. |
+| Custom admin | `IN_PROGRESS` | Only model administration; no operational dashboard pages, report pages, or help pages. |
+| Offline bundle | `IN_PROGRESS` | Documentation and scripts written; bundle not generated or restored on this machine yet. |
+| Production readiness | `IN_PROGRESS` | Settings and checklist written; never deployed. |
+
+## Missing / not started
+
+- Phase 20 final review.
+- Service worker and client-side push subscription.
+- Password reset and email verification.
+- Rate limiting and account lockout.
+- Token/JWT API authentication.
+- OpenAPI schema generation.
+- Load/performance measurement and `assertNumQueries` guards.
+- Custom admin dashboard pages.
+
+## Known bugs
+
+None known. The suite passes and the ASGI server serves correctly. "No known
+bugs" is a statement about coverage, not a guarantee.
+
+## Technical debt
+
+1. **No query-count assertions.** Dashboard and list views are paginated and use
+   `select_related`, but a regression would not fail a test.
+2. **Provider HTTP has no per-request timeout tuning or circuit breaking** beyond
+   a 10-second timeout; repeated failures rely on delivery backoff.
+3. **`requirements/dev.txt` is effectively a placeholder** (no lint/format tool
+   configured). No `ruff`/`black` config exists, so style is convention-only.
+4. **Membership removal does not revoke pending invitations** for the same email.
+5. **`ProjectViewSet.perform_create` does not add the creator as a lead**, while
+   the HTML view does — an inconsistency between the two surfaces.
+6. **Notification preferences are stored for every channel × event type** on save
+   (32 rows), which is simple but not sparse.
+7. **Line endings** are normalised via `.gitattributes` (`eol=lf`), but existing
+   working-copy files were committed before it was added; a fresh clone is clean.
+
+## Outstanding security concerns
+
+- No rate limiting or lockout on login or the API.
+- No password reset flow (users cannot recover access without an admin).
+- No email verification, so registration does not prove address ownership.
+- Session-only API authentication; no scoped tokens for integrations.
+- No multi-factor authentication.
+- `DATA` implications: backups contain personal data and are git-ignored but
+  unencrypted at rest.
+
+None of these are hidden; they are listed so the next session starts from an
+accurate picture. The isolation model itself has dedicated tests.
+
+## Environment notes
+
+- The machine's PostgreSQL on **5432** belongs to another project. DeskFlow uses
+  **5433**; do not stop the other service.
+- Docker Desktop must be running; it was **not** running at session start.
+- `python` on PATH is a uv-managed interpreter. Project policy forbids uv, so
+  `.venv` was created from the system Python 3.13 at
+  `C:\Users\Ehsan\AppData\Local\Programs\Python\Python313\python.exe`.
+
+## Latest commits
+
+Implementation history of this version:
+
+| Commit | Message |
+|---|---|
+| `f557e9a` | `feat(project): implement DeskFlow workflow and help desk platform` |
+| `73318a9` | `test(project): cover isolation, lifecycles and notification delivery` |
+| `ffd4689` | `docs(project): document architecture, decisions and operations` |
+
+For the current HEAD run `git log -1 --format='%h %s'`; status and report
+updates land in their own commits, so a hash written here would be stale before
+the file is read.
+
+## Immediate next steps
+
+1. Add `.gitattributes` (`* text=auto eol=lf`, `*.sh text eol=lf`).
+2. Add `assertNumQueries` to dashboard/list tests to lock in query counts.
+3. Finish Phase 12: install `pywebpush`, generate VAPID keys, ship the service
+   worker and subscribe script, verify in a browser.
+4. Add password reset and login rate limiting before any internet exposure.
+5. Generate and verify the offline bundle (`scripts/export_offline_bundle.sh`).
