@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+from django.test import TestCase
+from django.urls import reverse
+
+from apps.activity.models import Activity
+from apps.tasks.models import TaskStatus
+
+from .factories import add_member, make_org, make_project, make_task, make_ticket, make_user
+
+
+class ApiAuthTests(TestCase):
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+
+    def test_anonymous_access_is_denied(self):
+        response = self.client.get(
+            reverse("api-v1:task-list", kwargs={"org_slug": self.organization.slug})
+        )
+        self.assertIn(response.status_code, (401, 403))
+
+    def test_organization_list_only_contains_memberships(self):
+        stranger = make_user("stranger@example.com")
+        make_org("Foreign", stranger)
+
+        self.client.force_login(self.owner)
+        response = self.client.get(reverse("api-v1:organization-list"))
+
+        self.assertEqual(response.status_code, 200)
+        names = [row["name"] for row in response.json()["results"]]
+        self.assertEqual(names, ["Acme"])
+
+    def test_non_member_gets_forbidden(self):
+        stranger = make_user("stranger@example.com")
+        self.client.force_login(stranger)
+
+        response = self.client.get(
+            reverse("api-v1:task-list", kwargs={"org_slug": self.organization.slug})
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_unknown_organization_is_not_found(self):
+        self.client.force_login(self.owner)
+        response = self.client.get(
+            reverse("api-v1:task-list", kwargs={"org_slug": "does-not-exist"})
+        )
+        self.assertEqual(response.status_code, 404)
+
+
+class ApiTaskTests(TestCase):
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.client.force_login(self.owner)
+        self.list_url = reverse(
+            "api-v1:task-list", kwargs={"org_slug": self.organization.slug}
+        )
+
+    def test_create_task_records_activity(self):
+        response = self.client.post(
+            self.list_url,
+            {
+                "title": "API task",
+                "description": "created over the api",
+                "project": self.project.pk,
+                "priority": "high",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        task = self.project.tasks.get(title="API task")
+        self.assertTrue(Activity.objects.filter(task=task, verb="created").exists())
+
+    def test_create_task_rejects_foreign_project(self):
+        other_owner = make_user("other@example.com")
+        other_org = make_org("Other", other_owner)
+        foreign_project = make_project(other_org, other_owner, name="Foreign")
+
+        response = self.client.post(
+            self.list_url,
+            {"title": "Nope", "project": foreign_project.pk},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("project", response.json())
+
+    def test_transition_endpoint_enforces_state_machine(self):
+        task = make_task(self.organization, self.project, self.owner)
+        url = reverse(
+            "api-v1:task-transition",
+            kwargs={"org_slug": self.organization.slug, "pk": task.pk},
+        )
+
+        invalid = self.client.post(url, {"status": TaskStatus.DONE}, content_type="application/json")
+        self.assertEqual(invalid.status_code, 400)
+
+        valid = self.client.post(url, {"status": TaskStatus.TODO}, content_type="application/json")
+        self.assertEqual(valid.status_code, 200)
+        self.assertEqual(valid.json()["status"], TaskStatus.TODO)
+
+    def test_foreign_task_detail_is_not_found(self):
+        other_owner = make_user("other@example.com")
+        other_org = make_org("Other", other_owner)
+        other_project = make_project(other_org, other_owner, name="Foreign")
+        foreign_task = make_task(other_org, other_project, other_owner, title="Secret")
+
+        response = self.client.get(
+            reverse(
+                "api-v1:task-detail",
+                kwargs={"org_slug": self.organization.slug, "pk": foreign_task.pk},
+            )
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_comments_endpoint(self):
+        task = make_task(self.organization, self.project, self.owner)
+        url = reverse(
+            "api-v1:task-comments",
+            kwargs={"org_slug": self.organization.slug, "pk": task.pk},
+        )
+        created = self.client.post(url, {"body": "via api"}, content_type="application/json")
+        self.assertEqual(created.status_code, 201)
+
+        listed = self.client.get(url)
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(len(listed.json()), 1)
+
+
+class ApiTicketTests(TestCase):
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.client.force_login(self.owner)
+        self.list_url = reverse(
+            "api-v1:ticket-list", kwargs={"org_slug": self.organization.slug}
+        )
+
+    def test_ticket_numbers_come_from_the_service(self):
+        first = self.client.post(self.list_url, {"subject": "One"}, content_type="application/json")
+        second = self.client.post(self.list_url, {"subject": "Two"}, content_type="application/json")
+
+        self.assertEqual(first.status_code, 201, first.content)
+        self.assertEqual(first.json()["number"], 1)
+        self.assertEqual(second.json()["number"], 2)
+
+    def test_requester_is_the_caller_and_status_is_read_only(self):
+        response = self.client.post(
+            self.list_url,
+            {"subject": "Locked status", "status": "closed"},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["status"], "open")
+        self.assertEqual(response.json()["requester"]["email"], self.owner.email)
+
+
+class ApiNotificationTests(TestCase):
+    def setUp(self):
+        self.actor = make_user("actor@example.com")
+        self.recipient = make_user("recipient@example.com")
+        self.organization = make_org("Acme", self.actor)
+        make_ticket(self.organization, self.actor, subject="Something", assignee=None)
+
+    def test_notifications_are_recipient_scoped(self):
+        from apps.notifications.models import EventType
+        from apps.notifications.services import notify
+
+        notify(
+            recipient=self.recipient,
+            organization=self.organization,
+            event_type=EventType.TICKET_CREATED,
+            title="Only for me",
+            actor=self.actor,
+        )
+
+        self.client.force_login(self.recipient)
+        own = self.client.get(reverse("api-v1:notification-list"))
+        self.assertEqual(own.status_code, 200)
+        self.assertEqual(len(own.json()["results"]), 1)
+
+        self.client.force_login(self.actor)
+        theirs = self.client.get(reverse("api-v1:notification-list"))
+        self.assertEqual(theirs.status_code, 200)
+        self.assertEqual(len(theirs.json()["results"]), 0)
+
+
+class ApiTeamPermissionTests(TestCase):
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.member = make_user("member@example.com")
+        add_member(self.organization, self.member)
+
+    def test_member_cannot_create_team_but_can_read(self):
+        url = reverse("api-v1:team-list", kwargs={"org_slug": self.organization.slug})
+
+        self.client.force_login(self.member)
+        read = self.client.get(url)
+        self.assertEqual(read.status_code, 200)
+
+        write = self.client.post(url, {"name": "Shadow"}, content_type="application/json")
+        self.assertEqual(write.status_code, 403)
