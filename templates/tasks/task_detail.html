@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}{{ task.title }} — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ task.title }}</h1>
+    <p class="subtitle">
+      <a href="{% url 'projects:detail' task.project.pk %}">{{ task.project.name }}</a>
+      · <span class="badge {% if task.status == 'done' %}badge-done{% elif task.status == 'blocked' %}badge-blocked{% else %}badge-open{% endif %}">{{ task.get_status_display }}</span>
+      · {{ task.get_priority_display }} priority
+    </p>
+  </div>
+  <div class="actions">
+    <a class="btn" href="{% url 'tasks:update' task.pk %}">Edit</a>
+    <a class="btn" href="{% url 'tasks:list' %}">All tasks</a>
+  </div>
+</div>
+
+<div class="grid grid-2">
+  <div class="card">
+    <h2 style="margin-top:0">Description</h2>
+    {% if task.description %}
+      <pre class="body-text">{{ task.description }}</pre>
+    {% else %}
+      <p class="empty">No description.</p>
+    {% endif %}
+
+    <h2>Comments</h2>
+    {% for comment in comments %}
+      <div class="comment">
+        <div class="comment-meta">{{ comment.author.display_name|default:"Unknown" }} · {{ comment.created_at|date:"M j, Y H:i" }}</div>
+        <div>{{ comment.body|linebreaksbr }}</div>
+      </div>
+    {% empty %}
+      <p class="empty">No comments yet.</p>
+    {% endfor %}
+
+    <form method="post" action="{% url 'tasks:comment' task.pk %}" style="margin-top:14px">
+      {% csrf_token %}
+      <div class="field">
+        <label for="comment-body">Add a comment</label>
+        <textarea id="comment-body" name="body" rows="3" class="input" required></textarea>
+      </div>
+      <button type="submit" class="btn btn-primary btn-sm">Post comment</button>
+    </form>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2 style="margin-top:0">Details</h2>
+      <table>
+        <tbody>
+          <tr><th>Assignee</th><td>{{ task.assignee.display_name|default:"Unassigned" }}</td></tr>
+          <tr><th>Created by</th><td>{{ task.created_by.display_name|default:"—" }}</td></tr>
+          <tr><th>Due date</th><td class="{% if task.is_overdue %}error{% endif %}">{{ task.due_date|default:"—" }}</td></tr>
+          <tr><th>Created</th><td>{{ task.created_at|date:"M j, Y H:i" }}</td></tr>
+          {% if task.completed_at %}<tr><th>Completed</th><td>{{ task.completed_at|date:"M j, Y H:i" }}</td></tr>{% endif %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">Move task</h2>
+      {% if transition_options %}
+        <div class="actions">
+          {% for value, label in transition_options %}
+            <form method="post" action="{% url 'tasks:change_status' task.pk %}" class="inline">
+              {% csrf_token %}
+              <input type="hidden" name="status" value="{{ value }}">
+              <button type="submit" class="btn btn-sm">Mark {{ label }}</button>
+            </form>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="small muted">No further transitions from this state.</p>
+      {% endif %}
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">Assign</h2>
+      <form method="post" action="{% url 'tasks:assign' task.pk %}" class="actions">
+        {% csrf_token %}
+        <select name="assignee" class="input" style="width:auto">
+          <option value="">Unassigned</option>
+          {% for person in assignees %}
+            <option value="{{ person.pk }}" {% if task.assignee_id == person.pk %}selected{% endif %}>{{ person.email }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-sm">Assign</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">Activity</h2>
+      <ul class="timeline">
+        {% for item in activities %}
+          <li>
+            <div>{{ item.summary }}</div>
+            <div class="small muted">{{ item.created_at|date:"M j, Y H:i" }}</div>
+          </li>
+        {% empty %}
+          <li class="empty">No activity yet.</li>
+        {% endfor %}
+      </ul>
+    </div>
+  </div>
+</div>
+{% endblock %}

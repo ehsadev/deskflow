@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}{{ project.name }} — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ project.name }}</h1>
+    <p class="subtitle">
+      <span class="badge">{{ project.get_status_display }}</span>
+      {% if project.team %} · Team {{ project.team.name }}{% endif %}
+      {% if project.due_date %} · due {{ project.due_date }}{% endif %}
+    </p>
+  </div>
+  <div class="actions">
+    <a class="btn" href="{% url 'tasks:create' %}">New task</a>
+    {% if can_manage %}
+      <a class="btn" href="{% url 'projects:update' project.pk %}">Edit</a>
+    {% endif %}
+  </div>
+</div>
+
+{% if project.description %}
+  <div class="card"><pre class="body-text">{{ project.description }}</pre></div>
+{% endif %}
+
+<div class="card">
+  <div class="row-between">
+    <h2 style="margin:0">Recent tasks</h2>
+    <a class="small" href="{% url 'tasks:list' %}?project={{ project.pk }}">All tasks</a>
+  </div>
+  <div class="table-wrap" style="margin-top:12px">
+    <table>
+      <thead><tr><th>Task</th><th>Status</th><th>Priority</th><th>Assignee</th></tr></thead>
+      <tbody>
+        {% for task in tasks %}
+          <tr>
+            <td><a href="{% url 'tasks:detail' task.pk %}">{{ task.title }}</a></td>
+            <td><span class="badge">{{ task.get_status_display }}</span></td>
+            <td class="small">{{ task.get_priority_display }}</td>
+            <td class="small muted">{{ task.assignee.display_name|default:"Unassigned" }}</td>
+          </tr>
+        {% empty %}
+          <tr><td colspan="4" class="empty">No tasks yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="grid grid-2">
+  <div class="card">
+    <h2 style="margin-top:0">Members</h2>
+    <ul class="timeline">
+      {% for item in memberships %}
+        <li class="row-between">
+          <span>{{ item.user.display_name }} <span class="small muted">{{ item.user.email }}</span></span>
+          <span class="badge">{{ item.get_role_display }}</span>
+        </li>
+      {% empty %}
+        <li class="empty">No members.</li>
+      {% endfor %}
+    </ul>
+  </div>
+
+  {% if can_manage %}
+  <div class="card">
+    <h2 style="margin-top:0">Add a member</h2>
+    <form method="post" action="{% url 'projects:add_member' project.pk %}" novalidate>
+      {% csrf_token %}
+      {% include "partials/form_fields.html" with form=member_form %}
+      <button type="submit" class="btn btn-primary">Add member</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

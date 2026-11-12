@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}{{ organization.name }} — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ organization.name }}</h1>
+    <p class="subtitle">{{ organization.description|default:"No description" }} · your role: {{ membership.get_role_display }}</p>
+  </div>
+  <div class="actions">
+    {% if current_organization.pk != organization.pk %}
+      <form method="post" action="{% url 'organizations:switch' organization.slug %}" class="inline">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{% url 'dashboard:index' %}">
+        <button type="submit" class="btn">Make active</button>
+      </form>
+    {% endif %}
+    <a class="btn" href="{% url 'organizations:list' %}">All organizations</a>
+  </div>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0">Members</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Member</th><th>Role</th><th>Joined</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for item in memberships %}
+          <tr>
+            <td>
+              <div>{{ item.user.display_name }}</div>
+              <div class="small muted">{{ item.user.email }}</div>
+              {% if not item.is_active %}<span class="badge">removed</span>{% endif %}
+            </td>
+            <td>
+              {% if can_manage and item.is_active %}
+                <form method="post" action="{% url 'organizations:update_member_role' organization.slug item.pk %}" class="actions">
+                  {% csrf_token %}
+                  <select name="role" class="input" style="width:auto">
+                    <option value="member" {% if item.role == "member" %}selected{% endif %}>Member</option>
+                    <option value="admin" {% if item.role == "admin" %}selected{% endif %}>Administrator</option>
+                    <option value="owner" {% if item.role == "owner" %}selected{% endif %}>Owner</option>
+                  </select>
+                  <button type="submit" class="btn btn-sm">Save</button>
+                </form>
+              {% else %}
+                <span class="badge">{{ item.get_role_display }}</span>
+              {% endif %}
+            </td>
+            <td class="small muted">{{ item.created_at|date:"M j, Y" }}</td>
+            <td>
+              {% if can_manage and item.is_active and item.pk != membership.pk %}
+                <form method="post" action="{% url 'organizations:remove_member' organization.slug item.pk %}" class="inline">
+                  {% csrf_token %}
+                  <button type="submit" class="btn btn-sm btn-danger">Remove</button>
+                </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if can_manage %}
+<div class="grid grid-2">
+  <div class="card">
+    <h2 style="margin-top:0">Add or invite a member</h2>
+    <p class="small muted">Existing accounts are added immediately; unknown emails receive an invitation link.</p>
+    <form method="post" action="{% url 'organizations:invite_member' organization.slug %}" novalidate>
+      {% csrf_token %}
+      {% include "partials/form_fields.html" with form=invitation_form %}
+      <button type="submit" class="btn btn-primary">Add member</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">Pending invitations</h2>
+    {% if pending_invitations %}
+      <ul class="timeline">
+        {% for invitation in pending_invitations %}
+          <li>
+            <div class="row-between">
+              <span>{{ invitation.email }}</span>
+              <span class="badge">{{ invitation.get_role_display }}</span>
+            </div>
+            <div class="small muted">Expires {{ invitation.expires_at|date:"M j, Y" }} · link: <span class="mono">/invitations/{{ invitation.token }}/</span></div>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p class="empty">No pending invitations.</p>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}New team — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head"><div><h1>New team</h1><p class="subtitle">Teams group members inside the organization.</p></div></div>
+<div class="card" style="max-width:560px">
+  <form method="post" novalidate>
+    {% csrf_token %}
+    {% include "partials/form_fields.html" with form=form %}
+    <button type="submit" class="btn btn-primary">Create team</button>
+  </form>
+</div>
+{% endblock %}

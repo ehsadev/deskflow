@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}{% if project %}Edit project{% else %}New project{% endif %} — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{% if project %}Edit project{% else %}New project{% endif %}</h1>
+    <p class="subtitle">Projects organize tasks inside {{ current_organization.name }}.</p>
+  </div>
+</div>
+
+<div class="card" style="max-width:640px">
+  <form method="post" novalidate>
+    {% csrf_token %}
+    {% include "partials/form_fields.html" with form=form %}
+    <button type="submit" class="btn btn-primary">Save project</button>
+  </form>
+</div>
+{% endblock %}

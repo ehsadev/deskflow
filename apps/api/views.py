@@ -1,0 +1,285 @@
+"""API viewsets.
+
+All organization-scoped endpoints live under
+`/api/v1/organizations/{org_slug}/...`; the slug in the path is resolved to an
+organization the caller must belong to. Nothing is filtered by a client-supplied
+organization id, which removes the usual cross-tenant bypass.
+"""
+
+from __future__ import annotations
+
+from django.core.exceptions import ValidationError
+from django.db.models import Count
+from django.shortcuts import get_object_or_404
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from apps.activity.services import add_comment
+from apps.accounts.models import User
+from apps.notifications.models import Notification
+from apps.organizations.models import Membership, Organization
+from apps.projects.models import Project
+from apps.tasks.models import Task
+from apps.tasks.services import assign_task, change_task_status, create_task
+from apps.tasks.transitions import allowed_targets as task_allowed_targets
+from apps.teams.models import Team
+from apps.tickets.models import Ticket
+from apps.tickets.services import change_ticket_status, create_ticket
+from apps.tickets.transitions import allowed_targets as ticket_allowed_targets
+
+from .permissions import IsOrganizationAdmin, IsOrganizationMember, IsRecipient
+from .serializers import (
+    CommentSerializer,
+    MembershipSerializer,
+    NotificationSerializer,
+    OrganizationSerializer,
+    ProjectSerializer,
+    TaskSerializer,
+    TeamSerializer,
+    TicketSerializer,
+)
+
+
+class OrganizationScopedViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated, IsOrganizationMember]
+
+    def get_organization(self) -> Organization:
+        if not hasattr(self, "_organization"):
+            self._organization = get_object_or_404(
+                Organization, slug=self.kwargs["org_slug"], is_active=True
+            )
+        return self._organization
+
+    def get_serializer_context(self) -> dict:
+        context = super().get_serializer_context()
+        if "org_slug" in self.kwargs:
+            context["organization"] = self.get_organization()
+        return context
+
+
+class OrganizationViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = OrganizationSerializer
+    permission_classes = [IsAuthenticated]
+    lookup_field = "slug"
+
+    def get_queryset(self):
+        return (
+            Organization.objects.filter(
+                memberships__user=self.request.user,
+                memberships__is_active=True,
+                is_active=True,
+            )
+            .distinct()
+            .order_by("name")
+        )
+
+
+class MembershipViewSet(OrganizationScopedViewSet):
+    serializer_class = MembershipSerializer
+    http_method_names = ["get", "head", "options"]
+
+    def get_queryset(self):
+        return (
+            Membership.objects.filter(organization=self.get_organization())
+            .select_related("user")
+            .order_by("user__email")
+        )
+
+
+class TeamViewSet(OrganizationScopedViewSet):
+    serializer_class = TeamSerializer
+
+    def get_queryset(self):
+        return (
+            Team.objects.filter(organization=self.get_organization())
+            .annotate(member_count=Count("memberships"))
+            .order_by("name")
+        )
+
+    def get_permissions(self):
+        if self.request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            return [IsAuthenticated(), IsOrganizationAdmin()]
+        return [IsAuthenticated(), IsOrganizationMember()]
+
+    def perform_create(self, serializer):
+        serializer.save(
+            organization=self.get_organization(), created_by=self.request.user
+        )
+
+
+class ProjectViewSet(OrganizationScopedViewSet):
+    serializer_class = ProjectSerializer
+
+    def get_queryset(self):
+        qs = Project.objects.filter(organization=self.get_organization()).select_related(
+            "team"
+        )
+        status_filter = self.request.query_params.get("status")
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        return qs.order_by("name")
+
+    def get_permissions(self):
+        if self.request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            return [IsAuthenticated(), IsOrganizationAdmin()]
+        return [IsAuthenticated(), IsOrganizationMember()]
+
+    def perform_create(self, serializer):
+        serializer.save(
+            organization=self.get_organization(), created_by=self.request.user
+        )
+
+
+class TaskViewSet(OrganizationScopedViewSet):
+    serializer_class = TaskSerializer
+    http_method_names = ["get", "post", "patch", "head", "options"]
+
+    def get_queryset(self):
+        qs = (
+            Task.objects.filter(organization=self.get_organization())
+            .select_related("project", "assignee")
+            .order_by("-created_at")
+        )
+        params = self.request.query_params
+        if params.get("status"):
+            qs = qs.filter(status=params["status"])
+        if params.get("priority"):
+            qs = qs.filter(priority=params["priority"])
+        if params.get("project"):
+            qs = qs.filter(project_id=params["project"])
+        if params.get("assignee") == "me":
+            qs = qs.filter(assignee=self.request.user)
+        return qs
+
+    def create(self, request, org_slug: str):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        task = create_task(
+            organization=self.get_organization(),
+            project=data["project"],
+            title=data["title"],
+            description=data.get("description", ""),
+            priority=data.get("priority", "medium"),
+            assignee=data.get("assignee"),
+            due_date=data.get("due_date"),
+            actor=request.user,
+        )
+        return Response(self.get_serializer(task).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["get", "post"], url_path="comments")
+    def comments(self, request, org_slug: str, pk: str | None = None):
+        task = self.get_object()
+        if request.method == "POST":
+            serializer = CommentSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            try:
+                comment = add_comment(
+                    author=request.user,
+                    organization=self.get_organization(),
+                    body=serializer.validated_data["body"],
+                    task=task,
+                )
+            except ValidationError as exc:
+                detail = getattr(exc, "message_dict", None) or {"detail": exc.messages}
+                return Response(detail, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                CommentSerializer(comment).data, status=status.HTTP_201_CREATED
+            )
+        queryset = task.comments.select_related("author").order_by("created_at")
+        return Response(CommentSerializer(queryset, many=True).data)
+
+    @action(detail=True, methods=["post"], url_path="transition")
+    def transition(self, request, org_slug: str, pk: str | None = None):
+        task = self.get_object()
+        new_status = request.data.get("status")
+        if new_status not in task_allowed_targets(task.status) + [task.status]:
+            return Response(
+                {
+                    "status": [
+                        f"Invalid transition. Allowed: {', '.join(task_allowed_targets(task.status))}"
+                    ]
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        task = change_task_status(task=task, new_status=new_status, actor=request.user)
+        return Response(self.get_serializer(task).data)
+
+    @action(detail=True, methods=["post"], url_path="assign")
+    def assign(self, request, org_slug: str, pk: str | None = None):
+        task = self.get_object()
+        assignee_id = request.data.get("assignee_id")
+        assignee = None
+        if assignee_id is not None:
+            assignee = get_object_or_404(
+                User, pk=assignee_id, memberships__organization=self.get_organization()
+            )
+        task = assign_task(task=task, assignee=assignee, actor=request.user)
+        return Response(self.get_serializer(task).data)
+
+
+class TicketViewSet(OrganizationScopedViewSet):
+    serializer_class = TicketSerializer
+    http_method_names = ["get", "post", "patch", "head", "options"]
+
+    def get_queryset(self):
+        qs = (
+            Ticket.objects.filter(organization=self.get_organization())
+            .select_related("requester", "assignee", "category")
+            .order_by("-created_at")
+        )
+        params = self.request.query_params
+        if params.get("status"):
+            qs = qs.filter(status=params["status"])
+        if params.get("priority"):
+            qs = qs.filter(priority=params["priority"])
+        if params.get("scope") == "mine":
+            qs = qs.filter(assignee=self.request.user)
+        return qs
+
+    def create(self, request, org_slug: str):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        ticket = create_ticket(
+            organization=self.get_organization(),
+            requester=request.user,
+            subject=data["subject"],
+            description=data.get("description", ""),
+            category=data.get("category"),
+            priority=data.get("priority", "medium"),
+        )
+        return Response(
+            self.get_serializer(ticket).data, status=status.HTTP_201_CREATED
+        )
+
+    @action(detail=True, methods=["post"], url_path="transition")
+    def transition(self, request, org_slug: str, pk: str | None = None):
+        ticket = self.get_object()
+        new_status = request.data.get("status")
+        valid = [value for value, _label in ticket_allowed_targets(ticket.status)]
+        if new_status not in valid and new_status != ticket.status:
+            return Response(
+                {"status": [f"Invalid transition. Allowed: {', '.join(valid)}"]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        ticket = change_ticket_status(
+            ticket=ticket, new_status=new_status, actor=request.user
+        )
+        return Response(self.get_serializer(ticket).data)
+
+
+class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = NotificationSerializer
+    permission_classes = [IsAuthenticated, IsRecipient]
+
+    def get_queryset(self):
+        return Notification.objects.filter(recipient=self.request.user)
+
+    @action(detail=True, methods=["post"], url_path="read")
+    def mark_read(self, request, pk: str | None = None):
+        notification = self.get_object()
+        notification.mark_read()
+        return Response(self.get_serializer(notification).data)

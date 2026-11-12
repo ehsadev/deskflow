@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Your profile — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Your profile</h1>
+    <p class="subtitle">{{ user.email }}</p>
+  </div>
+</div>
+
+<div class="grid grid-2">
+  <div class="card">
+    <h2>Details</h2>
+    <form method="post" novalidate>
+      {% csrf_token %}
+      <input type="hidden" name="action" value="profile">
+      {% include "partials/form_fields.html" with form=profile_form %}
+      <button type="submit" class="btn btn-primary">Save profile</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>Change password</h2>
+    <form method="post" novalidate>
+      {% csrf_token %}
+      <input type="hidden" name="action" value="password">
+      {% include "partials/form_fields.html" with form=password_form %}
+      <button type="submit" class="btn">Change password</button>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Organizations</h2>
+  {% if user_memberships %}
+    <ul class="timeline">
+      {% for membership in user_memberships %}
+        <li class="row-between">
+          <span>{{ membership.organization.name }}</span>
+          <span class="badge">{{ membership.get_role_display }}</span>
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="empty">You are not a member of any organization yet.</p>
+  {% endif %}
+</div>
+{% endblock %}

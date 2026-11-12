@@ -1,0 +1,129 @@
+"""Task use-cases.
+
+All state changes funnel through these functions so that transition rules,
+timestamps, and the activity ledger cannot drift apart.
+"""
+
+from __future__ import annotations
+
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.utils import timezone
+
+from apps.accounts.models import User
+from apps.activity.models import ActivityVerb
+from apps.activity.services import record_activity
+from apps.notifications import events as notification_events
+
+from .models import Task, TaskStatus
+from .transitions import can_transition
+
+
+@transaction.atomic
+def create_task(
+    *,
+    organization,
+    project,
+    title: str,
+    description: str = "",
+    status: str = TaskStatus.BACKLOG,
+    priority: str = "medium",
+    assignee: User | None = None,
+    due_date=None,
+    actor: User,
+) -> Task:
+    task = Task(
+        organization=organization,
+        project=project,
+        title=title.strip(),
+        description=description,
+        status=status,
+        priority=priority,
+        assignee=assignee,
+        due_date=due_date,
+        created_by=actor,
+    )
+    task.full_clean()
+    task.save()
+    record_activity(
+        organization=organization,
+        actor=actor,
+        verb=ActivityVerb.CREATED,
+        summary=f"{actor.display_name} created task “{task.title}”",
+        task=task,
+        project=project,
+    )
+    if assignee is not None:
+        record_activity(
+            organization=organization,
+            actor=actor,
+            verb=ActivityVerb.ASSIGNED,
+            summary=f"{actor.display_name} assigned “{task.title}” to {assignee.display_name}",
+            task=task,
+            project=project,
+            metadata={"assignee_id": assignee.pk},
+        )
+        notification_events.task_assigned(task=task, actor=actor)
+    return task
+
+
+@transaction.atomic
+def change_task_status(*, task: Task, new_status: str, actor: User) -> Task:
+    """Move a task through its lifecycle, rejecting invalid transitions."""
+    locked = Task.objects.select_for_update().get(pk=task.pk)
+    previous = locked.status
+
+    if not can_transition(previous, new_status):
+        raise ValidationError(
+            f"Cannot move a task from “{locked.get_status_display()}” to "
+            f"“{TaskStatus(new_status).label}”."
+        )
+    if previous == new_status:
+        return locked
+
+    locked.status = new_status
+    if new_status == TaskStatus.DONE:
+        locked.completed_at = timezone.now()
+    elif previous == TaskStatus.DONE:
+        locked.completed_at = None
+
+    locked.full_clean()
+    locked.save(update_fields=["status", "completed_at", "updated_at"])
+
+    record_activity(
+        organization=locked.organization,
+        actor=actor,
+        verb=ActivityVerb.STATUS_CHANGED,
+        summary=(
+            f"{actor.display_name} moved “{locked.title}” from "
+            f"{TaskStatus(previous).label} to {TaskStatus(new_status).label}"
+        ),
+        task=locked,
+        project=locked.project,
+        metadata={"from": previous, "to": new_status},
+    )
+    notification_events.task_status_changed(
+        task=locked, actor=actor, previous_status=previous
+    )
+    return locked
+
+
+@transaction.atomic
+def assign_task(*, task: Task, assignee: User | None, actor: User) -> Task:
+    locked = Task.objects.select_for_update().get(pk=task.pk)
+    locked.assignee = assignee
+    locked.full_clean()
+    locked.save(update_fields=["assignee", "updated_at"])
+    target = assignee.display_name if assignee else "nobody"
+    record_activity(
+        organization=locked.organization,
+        actor=actor,
+        verb=ActivityVerb.ASSIGNED,
+        summary=f"{actor.display_name} assigned “{locked.title}” to {target}",
+        task=locked,
+        project=locked.project,
+        metadata={"assignee_id": assignee.pk if assignee else None},
+    )
+    if assignee is not None:
+        notification_events.task_assigned(task=locked, actor=actor)
+    return locked

@@ -1,0 +1,63 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}DeskFlow{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'css/app.css' %}">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+{% if user.is_authenticated %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{% url 'core:home' %}">DeskFlow</a>
+
+    {% if current_organization %}
+      <span class="org-badge" title="Active organization">{{ current_organization.name }}</span>
+      <nav class="nav">
+        <a href="{% url 'dashboard:index' %}">Dashboard</a>
+        <a href="{% url 'tasks:list' %}">Tasks</a>
+        <a href="{% url 'tickets:list' %}">Tickets</a>
+        <a href="{% url 'projects:list' %}">Projects</a>
+        <a href="{% url 'teams:list' %}">Teams</a>
+        <a href="{% url 'organizations:detail' current_organization.slug %}">Organization</a>
+      </nav>
+    {% else %}
+      <nav class="nav">
+        <a href="{% url 'organizations:list' %}">Organizations</a>
+      </nav>
+    {% endif %}
+
+    <div class="topbar-right">
+      <a class="nav-link" href="{% url 'notifications:list' %}">
+        Notifications{% if unread_notification_count %} <span class="pill">{{ unread_notification_count }}</span>{% endif %}
+      </a>
+      <a class="nav-link" href="{% url 'accounts:profile' %}">{{ user.display_name }}</a>
+      <form method="post" action="{% url 'accounts:logout' %}" class="inline">
+        {% csrf_token %}
+        <button type="submit" class="link-button">Sign out</button>
+      </form>
+    </div>
+  </div>
+</header>
+{% endif %}
+
+<main id="main" class="container">
+  {% if messages %}
+    <ul class="messages">
+      {% for message in messages %}
+        <li class="message {{ message.tags }}">{{ message }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <span>DeskFlow — internal workflow and help desk</span>
+</footer>
+</body>
+</html>

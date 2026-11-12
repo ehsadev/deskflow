@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Notification preferences — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Notification preferences</h1>
+    <p class="subtitle">Choose which events reach you on which channel.</p>
+  </div>
+  <a class="btn" href="{% url 'notifications:list' %}">Back to notifications</a>
+</div>
+
+<form method="post">
+  {% csrf_token %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Event</th>
+          {% for label in channels %}<th>{{ label }}</th>{% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in matrix %}
+          <tr>
+            <td>{{ row.label }}</td>
+            {% for cell in row.cells %}
+              <td>
+                <input type="checkbox" name="{{ cell.key }}" id="{{ cell.key }}"
+                       {% if cell.enabled %}checked{% endif %}>
+                <label class="small muted" for="{{ cell.key }}" style="display:inline">{{ cell.label }}</label>
+              </td>
+            {% endfor %}
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="small muted" style="margin-top:12px">
+    External channels only deliver when a verified destination exists for your account.
+    Web push additionally requires VAPID keys to be configured by the administrator.
+  </p>
+  <button type="submit" class="btn btn-primary">Save preferences</button>
+</form>
+{% endblock %}

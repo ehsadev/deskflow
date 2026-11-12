@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Projects — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Projects</h1>
+    <p class="subtitle">{{ current_organization.name }}</p>
+  </div>
+  {% if current_membership.can_manage_members %}
+    <a class="btn btn-primary" href="{% url 'projects:create' %}">New project</a>
+  {% endif %}
+</div>
+
+<form method="get" class="actions" style="margin-bottom:14px">
+  <select name="status" class="input" style="width:auto">
+    <option value="">All statuses</option>
+    {% for value, label in statuses %}
+      <option value="{{ value }}" {% if selected_status == value %}selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit" class="btn btn-sm">Filter</button>
+</form>
+
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Project</th><th>Status</th><th>Tasks</th><th>Open</th><th>Due</th></tr></thead>
+    <tbody>
+      {% for project in projects %}
+        <tr>
+          <td>
+            <a href="{% url 'projects:detail' project.pk %}">{{ project.name }}</a>
+            {% if project.team %}<div class="small muted">Team: {{ project.team.name }}</div>{% endif %}
+          </td>
+          <td><span class="badge">{{ project.get_status_display }}</span></td>
+          <td class="mono">{{ project.task_count }}</td>
+          <td class="mono">{{ project.open_task_count }}</td>
+          <td class="small">{{ project.due_date|default:"—" }}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="5" class="empty">No projects yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

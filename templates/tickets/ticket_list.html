@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Tickets — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Tickets</h1>
+    <p class="subtitle">{{ current_organization.name }} help desk</p>
+  </div>
+  <a class="btn btn-primary" href="{% url 'tickets:create' %}">New ticket</a>
+</div>
+
+<div class="card">
+  <form method="get" class="grid grid-4" style="align-items:end">
+    <div class="field" style="margin:0">
+      <label for="{{ filter_form.q.id_for_label }}">Search</label>
+      {{ filter_form.q }}
+    </div>
+    <div class="field" style="margin:0">
+      <label for="{{ filter_form.status.id_for_label }}">Status</label>
+      {{ filter_form.status }}
+    </div>
+    <div class="field" style="margin:0">
+      <label for="{{ filter_form.priority.id_for_label }}">Priority</label>
+      {{ filter_form.priority }}
+    </div>
+    <div class="field" style="margin:0">
+      <label for="{{ filter_form.scope.id_for_label }}">Scope</label>
+      {{ filter_form.scope }}
+    </div>
+    <div class="actions">
+      <button type="submit" class="btn btn-primary btn-sm">Apply</button>
+      <a class="btn btn-sm" href="{% url 'tickets:list' %}">Reset</a>
+    </div>
+  </form>
+</div>
+
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr><th>#</th><th>Subject</th><th>Status</th><th>Priority</th><th>Requester</th><th>Assignee</th></tr>
+    </thead>
+    <tbody>
+      {% for ticket in tickets %}
+        <tr>
+          <td class="mono">{{ ticket.reference }}</td>
+          <td><a href="{% url 'tickets:detail' ticket.pk %}">{{ ticket.subject }}</a></td>
+          <td><span class="badge {% if ticket.status == 'resolved' or ticket.status == 'closed' %}badge-done{% else %}badge-open{% endif %}">{{ ticket.get_status_display }}</span></td>
+          <td class="small">{{ ticket.get_priority_display }}</td>
+          <td class="small muted">{{ ticket.requester.display_name }}</td>
+          <td class="small muted">{{ ticket.assignee.display_name|default:"Unassigned" }}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="6" class="empty">No tickets match these filters.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="pagination">
+  {% if page_obj.has_previous %}
+    <a class="btn btn-sm" href="?page={{ page_obj.previous_page_number }}">Previous</a>
+  {% endif %}
+  <span class="muted small">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} · {{ page_obj.paginator.count }} tickets</span>
+  {% if page_obj.has_next %}
+    <a class="btn btn-sm" href="?page={{ page_obj.next_page_number }}">Next</a>
+  {% endif %}
+</div>
+{% endblock %}

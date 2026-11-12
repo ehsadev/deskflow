@@ -1,0 +1,99 @@
+"""Custom user model and manager.
+
+Django strongly recommends a custom user model at project start; swapping it
+after the first migration is costly. DeskFlow authenticates by email because
+organizations invite colleagues by email address.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
+from django.db import models
+from django.utils import timezone
+
+
+class UserManager(BaseUserManager["User"]):
+    """Manager using the normalized email as the unique identifier."""
+
+    use_in_migrations = True
+
+    @staticmethod
+    def normalize_email_value(email: str) -> str:
+        return email.strip().lower()
+
+    def create_user(
+        self,
+        email: str,
+        password: str | None = None,
+        **extra_fields: Any,
+    ) -> "User":
+        if not email:
+            raise ValueError("An email address is required.")
+        email = self.normalize_email_value(email)
+        extra_fields.setdefault("is_active", True)
+        extra_fields.setdefault("is_staff", False)
+        extra_fields.setdefault("is_superuser", False)
+        user = self.model(email=email, **extra_fields)
+        user.set_password(password)
+        user.save(using=self._db)
+        return user
+
+    def create_superuser(
+        self,
+        email: str,
+        password: str | None = None,
+        **extra_fields: Any,
+    ) -> "User":
+        extra_fields.setdefault("is_staff", True)
+        extra_fields.setdefault("is_superuser", True)
+        extra_fields.setdefault("is_active", True)
+        if extra_fields.get("is_staff") is not True:
+            raise ValueError("A superuser must have is_staff=True.")
+        if extra_fields.get("is_superuser") is not True:
+            raise ValueError("A superuser must have is_superuser=True.")
+        return self.create_user(email, password, **extra_fields)
+
+
+class User(AbstractBaseUser, PermissionsMixin):
+    email = models.EmailField("email address", unique=True, db_index=True)
+    full_name = models.CharField(max_length=150, blank=True)
+    is_active = models.BooleanField(
+        default=True,
+        help_text="Inactive users cannot sign in but retain their history.",
+    )
+    is_staff = models.BooleanField(
+        default=False,
+        help_text="Grants access to the Django admin site.",
+    )
+    date_joined = models.DateTimeField(default=timezone.now)
+
+    objects = UserManager()
+
+    USERNAME_FIELD = "email"
+    EMAIL_FIELD = "email"
+    REQUIRED_FIELDS: list[str] = []
+
+    class Meta:
+        verbose_name = "user"
+        verbose_name_plural = "users"
+        ordering = ["email"]
+
+    def __str__(self) -> str:
+        return self.email
+
+    @property
+    def display_name(self) -> str:
+        return self.full_name or self.email.split("@")[0]
+
+    def get_short_name(self) -> str:
+        return self.display_name
+
+    def get_full_name(self) -> str:
+        return self.full_name or self.email
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if self.email:
+            self.email = UserManager.normalize_email_value(self.email)
+        super().save(*args, **kwargs)

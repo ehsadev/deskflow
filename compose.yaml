@@ -1,0 +1,33 @@
+# Local development infrastructure.
+#
+# Only PostgreSQL runs in Docker during development; Django runs directly in the
+# local virtual environment (see docs/DEVELOPMENT_GUIDE.md).
+#
+# The port is bound to 127.0.0.1 explicitly so the database is never reachable
+# from the local network.
+
+name: deskflow
+
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: deskflow-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-deskflow}
+      POSTGRES_USER: ${POSTGRES_USER:-deskflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-deskflow}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - deskflow_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-deskflow} -d ${POSTGRES_DB:-deskflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  deskflow_pgdata:
+    name: deskflow_pgdata

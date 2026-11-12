@@ -1,0 +1,124 @@
+"""Notification dispatcher.
+
+Runs outside the request/transaction that created the notification, so an
+external outage can never roll back business data. Each delivery is processed in
+its own transaction and its outcome is persisted, which makes progress
+observable and resumable.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from .models import DeliveryStatus, NotificationDelivery
+from .providers.registry import get_provider
+
+logger = logging.getLogger("apps.notifications.dispatcher")
+
+
+@dataclass
+class DispatchReport:
+    processed: int = 0
+    sent: int = 0
+    failed: int = 0
+    skipped: int = 0
+    retry_scheduled: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return {
+            "processed": self.processed,
+            "sent": self.sent,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "retry_scheduled": self.retry_scheduled,
+            "errors": self.errors,
+        }
+
+
+def dispatch_due(limit: int | None = None) -> DispatchReport:
+    """Attempt every due delivery, at most `limit` of them."""
+    limit = limit or settings.NOTIFICATION_DISPATCH_BATCH_SIZE
+    report = DispatchReport()
+
+    due_ids = list(
+        NotificationDelivery.objects.due().order_by("next_attempt_at").values_list(
+            "pk", flat=True
+        )[:limit]
+    )
+
+    for delivery_id in due_ids:
+        report.processed += 1
+        try:
+            with transaction.atomic():
+                delivery = (
+                    NotificationDelivery.objects.select_for_update()
+                    .select_related("notification", "notification__recipient")
+                    .get(pk=delivery_id)
+                )
+                if delivery.status != DeliveryStatus.PENDING:
+                    continue
+                _attempt(delivery, report)
+        except Exception as exc:  # noqa: BLE001 - one bad row must not stop the batch
+            logger.exception("notification.dispatch.error delivery=%s", delivery_id)
+            report.errors.append(f"delivery {delivery_id}: {exc}")
+
+    return report
+
+
+def _attempt(delivery: NotificationDelivery, report: DispatchReport) -> None:
+    provider = get_provider(delivery.channel)
+
+    if not provider.is_configured():
+        delivery.status = DeliveryStatus.SKIPPED
+        delivery.last_error = "provider is not configured"
+        delivery.save(update_fields=["status", "last_error", "updated_at"])
+        report.skipped += 1
+        logger.info("notification.skipped channel=%s delivery=%s", delivery.channel, delivery.pk)
+        return
+
+    outcome = provider.send(delivery)
+
+    if outcome.status == DeliveryStatus.SENT:
+        delivery.status = DeliveryStatus.SENT
+        delivery.sent_at = timezone.now()
+        delivery.last_error = ""
+        delivery.attempts += 1
+        delivery.save(
+            update_fields=["status", "sent_at", "last_error", "attempts", "updated_at"]
+        )
+        report.sent += 1
+        logger.info("notification.sent channel=%s delivery=%s", delivery.channel, delivery.pk)
+
+    elif outcome.status == DeliveryStatus.SKIPPED:
+        delivery.status = DeliveryStatus.SKIPPED
+        delivery.last_error = outcome.detail[:2000]
+        delivery.save(update_fields=["status", "last_error", "updated_at"])
+        report.skipped += 1
+
+    else:
+        delivery.schedule_retry(error=outcome.detail)
+        if not outcome.retryable and delivery.status == DeliveryStatus.PENDING:
+            delivery.status = DeliveryStatus.FAILED
+            delivery.save(update_fields=["status", "updated_at"])
+        if delivery.status == DeliveryStatus.FAILED:
+            report.failed += 1
+            logger.warning(
+                "notification.failed channel=%s delivery=%s error=%s",
+                delivery.channel,
+                delivery.pk,
+                outcome.detail,
+            )
+        else:
+            report.retry_scheduled += 1
+            logger.info(
+                "notification.retry_scheduled channel=%s delivery=%s attempt=%s",
+                delivery.channel,
+                delivery.pk,
+                delivery.attempts,
+            )

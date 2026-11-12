@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Organizations — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Organizations</h1>
+    <p class="subtitle">Each organization is an isolated workspace.</p>
+  </div>
+  <a class="btn btn-primary" href="{% url 'organizations:create' %}">New organization</a>
+</div>
+
+{% if organizations %}
+  <div class="grid grid-2">
+    {% for organization in organizations %}
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <h2 style="margin:0">{{ organization.name }}</h2>
+            <p class="small muted">{{ organization.description|default:"No description" }}</p>
+          </div>
+          {% if current_organization.pk == organization.pk %}
+            <span class="badge badge-open">Active</span>
+          {% endif %}
+        </div>
+        <div class="actions" style="margin-top:12px">
+          <a class="btn btn-sm" href="{% url 'organizations:detail' organization.slug %}">Open</a>
+          {% if current_organization.pk != organization.pk %}
+            <form method="post" action="{% url 'organizations:switch' organization.slug %}" class="inline">
+              {% csrf_token %}
+              <input type="hidden" name="next" value="{% url 'dashboard:index' %}">
+              <button type="submit" class="btn btn-sm">Switch to</button>
+            </form>
+          {% endif %}
+        </div>
+      </div>
+    {% endfor %}
+  </div>
+{% else %}
+  <div class="card">
+    <p class="empty">You are not a member of any organization yet. Create one to get started, or ask a colleague for an invitation.</p>
+  </div>
+{% endif %}
+{% endblock %}

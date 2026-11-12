@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+from django import forms
+
+from apps.teams.models import Team
+
+from .models import Project
+
+
+class ProjectForm(forms.ModelForm):
+    class Meta:
+        model = Project
+        fields = ("name", "description", "status", "team", "start_date", "due_date")
+        widgets = {
+            "name": forms.TextInput(attrs={"class": "input"}),
+            "description": forms.Textarea(attrs={"class": "input", "rows": 4}),
+            "status": forms.Select(attrs={"class": "input"}),
+            "team": forms.Select(attrs={"class": "input"}),
+            "start_date": forms.DateInput(attrs={"class": "input", "type": "date"}),
+            "due_date": forms.DateInput(attrs={"class": "input", "type": "date"}),
+        }
+
+    def __init__(self, *args, organization, **kwargs):
+        self.organization = organization
+        super().__init__(*args, **kwargs)
+        self.fields["team"].queryset = Team.objects.filter(organization=organization)
+        self.fields["team"].required = False
+
+    def clean_name(self) -> str:
+        name = self.cleaned_data["name"].strip()
+        qs = Project.objects.filter(organization=self.organization, name__iexact=name)
+        if self.instance.pk:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise forms.ValidationError("A project with this name already exists.")
+        return name
+
+
+class ProjectMemberForm(forms.Form):
+    user = forms.ModelChoiceField(queryset=None)
+    role = forms.ChoiceField(
+        choices=[("member", "Member"), ("lead", "Lead")],
+        initial="member",
+        widget=forms.Select(attrs={"class": "input"}),
+    )
+
+    def __init__(self, *args, project, **kwargs):
+        from apps.accounts.models import User
+
+        self.project = project
+        super().__init__(*args, **kwargs)
+        self.fields["user"].queryset = User.objects.filter(
+            memberships__organization=project.organization,
+            memberships__is_active=True,
+        ).exclude(project_memberships__project=project)
+        self.fields["user"].widget.attrs["class"] = "input"

@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Notifications — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Notifications</h1>
+    <p class="subtitle">Messages addressed to you across every organization.</p>
+  </div>
+  <div class="actions">
+    <form method="post" action="{% url 'notifications:mark_all_read' %}" class="inline">
+      {% csrf_token %}
+      <button type="submit" class="btn btn-sm">Mark all read</button>
+    </form>
+    <a class="btn btn-sm" href="{% url 'notifications:preferences' %}">Preferences</a>
+  </div>
+</div>
+
+<div class="actions" style="margin-bottom:14px">
+  <a class="btn btn-sm {% if scope != 'unread' %}btn-primary{% endif %}" href="{% url 'notifications:list' %}">All</a>
+  <a class="btn btn-sm {% if scope == 'unread' %}btn-primary{% endif %}" href="{% url 'notifications:list' %}?scope=unread">Unread</a>
+</div>
+
+<div class="card">
+  {% for notification in notifications %}
+    <div class="comment">
+      <div class="row-between">
+        <div>
+          <div>
+            {% if not notification.is_read %}<span class="badge badge-open">new</span>{% endif %}
+            <a href="{% url 'notifications:open' notification.pk %}">{{ notification.title }}</a>
+          </div>
+          {% if notification.body %}<div class="small muted">{{ notification.body }}</div>{% endif %}
+        </div>
+        <span class="small muted">{{ notification.created_at|date:"M j, H:i" }}</span>
+      </div>
+    </div>
+  {% empty %}
+    <p class="empty">Nothing here.</p>
+  {% endfor %}
+</div>
+
+<div class="pagination">
+  {% if page_obj.has_previous %}
+    <a class="btn btn-sm" href="?scope={{ scope }}&page={{ page_obj.previous_page_number }}">Previous</a>
+  {% endif %}
+  <span class="muted small">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+  {% if page_obj.has_next %}
+    <a class="btn btn-sm" href="?scope={{ scope }}&page={{ page_obj.next_page_number }}">Next</a>
+  {% endif %}
+</div>
+{% endblock %}

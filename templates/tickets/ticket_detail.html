@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}{{ ticket.reference }} — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ ticket.reference }} — {{ ticket.subject }}</h1>
+    <p class="subtitle">
+      <span class="badge {% if ticket.status == 'resolved' or ticket.status == 'closed' %}badge-done{% else %}badge-open{% endif %}">{{ ticket.get_status_display }}</span>
+      · {{ ticket.get_priority_display }} priority
+      {% if ticket.category %} · {{ ticket.category.name }}{% endif %}
+    </p>
+  </div>
+  <div class="actions">
+    <a class="btn" href="{% url 'tickets:update' ticket.pk %}">Edit</a>
+    <a class="btn" href="{% url 'tickets:list' %}">All tickets</a>
+  </div>
+</div>
+
+<div class="grid grid-2">
+  <div class="card">
+    <h2 style="margin-top:0">Description</h2>
+    {% if ticket.description %}
+      <pre class="body-text">{{ ticket.description }}</pre>
+    {% else %}
+      <p class="empty">No description provided.</p>
+    {% endif %}
+
+    <h2>Comments</h2>
+    {% for comment in comments %}
+      <div class="comment">
+        <div class="comment-meta">{{ comment.author.display_name|default:"Unknown" }} · {{ comment.created_at|date:"M j, Y H:i" }}</div>
+        <div>{{ comment.body|linebreaksbr }}</div>
+      </div>
+    {% empty %}
+      <p class="empty">No comments yet.</p>
+    {% endfor %}
+
+    <form method="post" action="{% url 'tickets:comment' ticket.pk %}" style="margin-top:14px">
+      {% csrf_token %}
+      <div class="field">
+        <label for="comment-body">Add a comment</label>
+        <textarea id="comment-body" name="body" rows="3" class="input" required></textarea>
+      </div>
+      <button type="submit" class="btn btn-primary btn-sm">Post comment</button>
+    </form>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2 style="margin-top:0">Details</h2>
+      <table>
+        <tbody>
+          <tr><th>Requester</th><td>{{ ticket.requester.display_name }}</td></tr>
+          <tr><th>Assignee</th><td>{{ ticket.assignee.display_name|default:"Unassigned" }}</td></tr>
+          <tr><th>Opened</th><td>{{ ticket.created_at|date:"M j, Y H:i" }}</td></tr>
+          {% if ticket.resolved_at %}<tr><th>Resolved</th><td>{{ ticket.resolved_at|date:"M j, Y H:i" }}</td></tr>{% endif %}
+          {% if ticket.closed_at %}<tr><th>Closed</th><td>{{ ticket.closed_at|date:"M j, Y H:i" }}</td></tr>{% endif %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">Move ticket</h2>
+      {% if allowed_targets %}
+        <div class="actions">
+          {% for value, label in allowed_targets %}
+            <form method="post" action="{% url 'tickets:change_status' ticket.pk %}" class="inline">
+              {% csrf_token %}
+              <input type="hidden" name="status" value="{{ value }}">
+              <button type="submit" class="btn btn-sm">{{ label }}</button>
+            </form>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="small muted">No further transitions from this state.</p>
+      {% endif %}
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">Assign</h2>
+      <form method="post" action="{% url 'tickets:assign' ticket.pk %}" class="actions">
+        {% csrf_token %}
+        <select name="assignee" class="input" style="width:auto">
+          <option value="">Unassigned</option>
+          {% for person in assignees %}
+            <option value="{{ person.pk }}" {% if ticket.assignee_id == person.pk %}selected{% endif %}>{{ person.email }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-sm">Assign</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">Activity</h2>
+      <ul class="timeline">
+        {% for item in activities %}
+          <li>
+            <div>{{ item.summary }}</div>
+            <div class="small muted">{{ item.created_at|date:"M j, Y H:i" }}</div>
+          </li>
+        {% empty %}
+          <li class="empty">No activity yet.</li>
+        {% endfor %}
+      </ul>
+    </div>
+  </div>
+</div>
+{% endblock %}
