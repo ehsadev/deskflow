@@ -1,0 +1,121 @@
+# Deployment
+
+> **Status: documented, not performed.** DeskFlow has been run locally only.
+> Nothing in this document has been executed against a real production host, and
+> the application is therefore **not** claimed to be production-ready. Treat this
+> as the plan and the checklist, not as evidence.
+
+## Runtime requirements
+
+| Component | Requirement |
+|---|---|
+| Python | 3.12–3.15 |
+| Database | PostgreSQL 15+ (17 verified locally) |
+| Application server | Uvicorn (ASGI) |
+| Reverse proxy | TLS termination, forwards `X-Forwarded-Proto` |
+| Static files | Served by the proxy/CDN from `STATIC_ROOT` |
+
+## Settings
+
+Use `config.settings.production`:
+
+```bash
+export DJANGO_SETTINGS_MODULE=config.settings.production
+```
+
+It enforces:
+
+- `DEBUG = False`
+- `ALLOWED_HOSTS` must be set explicitly (`ImproperlyConfigured` otherwise)
+- `SECURE_SSL_REDIRECT`, HSTS (1 year, subdomains, preload), `NOSNIFF`,
+  `Referrer-Policy: same-origin`
+- `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, `HttpOnly`
+- `X_FRAME_OPTIONS = DENY`
+- `ManifestStaticFilesStorage` by default (override with
+  `DJANGO_STATICFILES_STORAGE`)
+- Rotating file log handler in addition to the console
+
+## Required environment variables
+
+| Variable | Required | Notes |
+|---|---|---|
+| `DJANGO_SECRET_KEY` | yes | Long random value; never reused across environments |
+| `DJANGO_ALLOWED_HOSTS` | yes | Comma-separated hostnames |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | yes | `https://app.example.com` |
+| `DATABASE_URL` | yes | `postgres://user:pass@host:5432/db` |
+| `SITE_BASE_URL` | yes | Used to build absolute links inside notifications |
+| `DJANGO_LOG_LEVEL` | no | Default `INFO` |
+| `TELEGRAM_BOT_TOKEN` | no | Enables Telegram deliveries when set |
+| `WHATSAPP_*` | no | Enables WhatsApp deliveries when all are set |
+| `WEBPUSH_VAPID_*` | no | Enables Web Push (also needs `pywebpush`) |
+| `NOTIFICATION_MAX_ATTEMPTS` | no | Default 5 |
+
+Generate the key with:
+
+```bash
+python -c "from django.core.management.utils import get_random_secret_key as k; print(k())"
+```
+
+## Deploy procedure
+
+```bash
+pip install -r requirements/base.txt
+python manage.py check --deploy
+python manage.py migrate --noinput
+python manage.py collectstatic --noinput
+uvicorn config.asgi:application --host 127.0.0.1 --port 8000 --workers 4
+```
+
+`--workers` is a starting point, not a tuning result: no load test has been run.
+
+## Database
+
+- Create a dedicated role with only the privileges it needs; the development
+  compose file uses a superuser for convenience and must not be copied.
+- Run migrations as a discrete step (not on every application start) so a
+  failure is visible and rollback is deliberate.
+- Backups: `scripts/backup_db.sh` (see `RUNBOOKS/DATABASE_BACKUP.md`).
+
+## Notification dispatcher
+
+There is no in-process scheduler. Schedule:
+
+```cron
+* * * * * cd /srv/deskflow && .venv/bin/python manage.py dispatch_notifications
+```
+
+One-minute cadence is fine: retries carry their own `next_attempt_at`. Multiple
+concurrent runs are safe because each delivery is locked, but a single runner is
+simpler to reason about.
+
+## Health check
+
+`GET /healthz/` returns `{"status":"ok","database":"ok"}` with 200, or 503 when
+the database is unreachable. Point the load balancer at it.
+
+## Container strategy (documented, not implemented)
+
+A production image would need: a pinned base image, `requirements/base.txt` only,
+`collectstatic` at build time, a non-root user, and a separate migration step.
+`compose.yaml` in this repository is a **development** file: it starts only
+PostgreSQL and publishes it on loopback.
+
+Do not run `manage.py runserver` in production.
+
+## Pre-flight checklist
+
+- [ ] `DEBUG=False` confirmed by response headers / settings dump
+- [ ] `ALLOWED_HOSTS` and `CSRF_TRUSTED_ORIGINS` set to real hostnames
+- [ ] TLS active and HTTP redirects verified
+- [ ] `manage.py check --deploy` clean
+- [ ] `migrate` applied, `makemigrations --check` clean
+- [ ] `collectstatic` run, static assets load with hashed names
+- [ ] Database credentials are not the development defaults
+- [ ] Backups configured **and a restore has been rehearsed**
+- [ ] Dispatcher scheduled and its output monitored
+- [ ] `/healthz/` wired to monitoring
+- [ ] Log destination configured and checked for secret leakage
+- [ ] External integrations either configured or intentionally disabled
+
+Until every box is ticked on a real host, describe this deployment as
+"prepared", not "production-ready".

@@ -1,0 +1,132 @@
+# Development guide
+
+## Prerequisites
+
+| Tool | Version used | Notes |
+|---|---|---|
+| Python | 3.13.7 | Django 6.1 supports 3.12–3.15. A system interpreter is used; **uv-managed interpreters are avoided** per project policy. |
+| Docker Desktop | 29.9.3 + Compose 5.7.0 | The daemon must be running |
+| Git | 2.56 | |
+
+## First-time setup
+
+```bash
+git clone <repo> && cd deskflow
+
+# PostgreSQL (host port 5433 — 5432 is deliberately not used)
+docker compose up -d
+docker compose ps            # expect: healthy
+
+# Environment
+cp .env.example .env
+python -c "from django.core.management.utils import get_random_secret_key as k; print(k())"
+#   paste the output into DJANGO_SECRET_KEY in .env
+
+# Virtual environment (POSIX)
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements/base.txt
+
+# Windows (Git Bash)
+# python -m venv .venv
+# ./.venv/Scripts/python.exe -m pip install -r requirements/base.txt
+
+# Schema
+python manage.py migrate
+python manage.py createsuperuser
+```
+
+Then either:
+
+```bash
+python manage.py runserver 8000          # WSGI dev server
+python -m uvicorn config.asgi:application --reload --port 8000   # ASGI
+```
+
+Open <http://127.0.0.1:8000/>. Register an account, create an organization, and
+the creator becomes its owner.
+
+## Why port 5433
+
+Port 5432 was already bound by an unrelated PostgreSQL instance on the
+development machine. DeskFlow publishes its container on `127.0.0.1:5433` and
+`DATABASE_URL` points there, so the two never collide. Change both together if
+you move it:
+
+```env
+DATABASE_URL=postgres://deskflow:deskflow@127.0.0.1:5433/deskflow
+POSTGRES_HOST_PORT=5433
+```
+
+The port is bound to loopback only; the database is never exposed to the
+network.
+
+## Everyday commands
+
+```bash
+python manage.py check                    # system checks
+python manage.py makemigrations --check --dry-run   # models and migrations in sync
+python manage.py migrate
+python manage.py test tests               # full suite (uses PostgreSQL)
+python manage.py test tests.test_tasks -v 2         # one module
+python manage.py dispatch_notifications   # drain the notification outbox
+python manage.py shell
+```
+
+There is no lint configuration in the repository yet; formatting follows the
+existing files (double quotes, `from __future__ import annotations`, explicit
+type hints on services).
+
+## Project conventions
+
+- **Apps are domains, not pages.** Do not create an app for a feature that fits
+  an existing domain.
+- **Services own state changes.** If an operation touches more than one row or
+  must stay consistent, it goes in `services.py` inside `transaction.atomic()`.
+- **Views authorize, then delegate.** `organization_required` first, then
+  `require_role`, then the service call.
+- **Never trust an id.** Always include `organization=request.organization` in
+  object lookups.
+- **Status changes go through the transition table.** Do not assign
+  `task.status = ...` outside `change_task_status()`.
+- **No SQLite.** Tests run against PostgreSQL so constraints, partial indexes,
+  and locking behave as in production.
+- **No new infrastructure without a documented need.** No Celery, Redis, or
+  WebSockets unless a requirement makes them unavoidable, and only with an ADR.
+
+## Adding a migration
+
+```bash
+python manage.py makemigrations <app_label>
+python manage.py migrate
+python manage.py makemigrations --check --dry-run
+```
+
+Name constraints and indexes explicitly. Keep index names under 30 characters
+(PostgreSQL limit; Django raises `models.E034` otherwise).
+
+## Adding a notification channel
+
+1. Add the value to `Channel`.
+2. Implement `is_configured()` and `send()` in a provider under
+   `apps/notifications/providers/`.
+3. Register it in `providers/registry.py`.
+4. Add a delivery-eligibility rule in `notifications/preferences.py`
+   (`user_has_channel`).
+5. Test with a fake provider — never with a live network call.
+
+Nothing in `tasks`, `tickets`, or `activity` changes.
+
+## Useful checks before committing
+
+```bash
+python manage.py check
+python manage.py makemigrations --check --dry-run
+python manage.py test tests
+git status --short          # confirm .env and artifacts are not staged
+```
+
+## Troubleshooting
+
+See [`RUNBOOKS/TROUBLESHOOTING.md`](RUNBOOKS/TROUBLESHOOTING.md). The two most
+common issues are the Docker daemon not running and port 5433 already being
+taken by another checkout.

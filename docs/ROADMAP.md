@@ -1,0 +1,64 @@
+# Roadmap
+
+Status vocabulary: `NOT_STARTED`, `IN_PROGRESS`, `IMPLEMENTED`, `TESTED`,
+`COMPLETED`, `BLOCKED`, `DEFERRED`.
+
+`COMPLETED` means implemented **and** verified by tests or a real request.
+`IMPLEMENTED` means the code exists but the verification is partial or external
+activation is missing.
+
+| # | Phase | Status | Notes |
+|---|---|---|---|
+| 00 | Repository audit and planning | `COMPLETED` | Empty repository confirmed; architecture, roadmap, ADRs written |
+| 01 | Project foundation | `COMPLETED` | Settings split, env config, Compose PostgreSQL 17, ASGI/Uvicorn, logging, checks |
+| 02 | Identity and authentication | `COMPLETED` | Custom email user, manager, backend, login/logout/register/profile, password change |
+| 03 | Organizations and membership | `COMPLETED` | Roles, invitations, tenant middleware, isolation tests |
+| 04 | Teams | `COMPLETED` | Team + membership with organization-membership validation |
+| 05 | Projects | `COMPLETED` | Status, team link, members, dates, filtering |
+| 06 | Tasks | `COMPLETED` | State machine, reassignment, filters, pagination, query optimization |
+| 07 | Comments and activity | `COMPLETED` | Explicit ledger, comment XOR target constraint |
+| 08 | Internal help desk | `COMPLETED` | Per-org numbering under row lock, validated lifecycle, categories |
+| 09 | Dashboard and reporting | `COMPLETED` | Scoped aggregates, fixed query count |
+| 10 | Notification core | `COMPLETED` | Channel-independent models, preferences, event helpers |
+| 11 | Notification reliability | `COMPLETED` | Outbox, per-delivery status, bounded retry, idempotency, dispatcher |
+| 12 | Web Push | `BLOCKED` | Provider + subscription endpoint implemented; `pywebpush` and VAPID keys absent, service worker not written |
+| 13 | Telegram | `IMPLEMENTED` | Provider, token config, verified links, mocked-testable transport; no live credentials |
+| 14 | WhatsApp | `IMPLEMENTED` | Template-based provider, opt-in enforcement; no Meta account or approved template |
+| 15 | REST API | `COMPLETED` | v1, session auth, tenant-scoped viewsets, transitions, tests |
+| 16 | Custom Django admin | `IN_PROGRESS` | Useful list displays, filters, search, read-only activity, inlines. Custom dashboard/video pages not built |
+| 17 | Advanced testing and performance | `IN_PROGRESS` | 114 tests; no load or query-count measurement yet |
+| 18 | Production readiness | `IN_PROGRESS` | Production settings and checklist written; never deployed or rehearsed |
+| 19 | Offline development | `IN_PROGRESS` | Docs + scripts written; bundle not yet generated and proven |
+| 20 | Final review | `NOT_STARTED` | |
+
+## Immediate next steps (in order)
+
+1. **Close out Phase 12 properly**: add `pywebpush` (pinned), generate VAPID keys,
+   write the service worker and the browser subscribe script, then test
+   end-to-end in a real browser over HTTPS/localhost.
+2. **Phase 17 measurement**: use `assertNumQueries` on dashboard and list views to
+   lock in query counts and prevent N+1 regressions.
+3. **Phase 16**: custom admin dashboard with operational aggregates; decide
+   whether "embedded local video" help pages are still wanted.
+4. **Authentication hardening**: password reset, optional email verification, and
+   rate limiting (`django-axes` or proxy-level) before any internet exposure.
+5. **Phase 19**: actually generate and verify the offline bundle on this machine.
+
+## Deliberately deferred (with reason)
+
+| Item | Why deferred |
+|---|---|
+| Celery + Redis | The outbox already provides durability and retry; a broker adds an operational component with no current requirement |
+| WebSockets / real-time | No requirement; polling/refresh suffices |
+| Token/JWT API auth | Session auth covers the current same-origin clients; needs an ADR if introduced |
+| OpenAPI schema | Nice-to-have; adds a dependency |
+| Multi-factor authentication | Out of scope for the current milestone |
+| File attachments | Not requested; adds storage/validation surface |
+| Kubernetes | Explicitly out of scope |
+
+## Rules for changing this roadmap
+
+- Do not mark a phase `COMPLETED` without a passing verification recorded in its
+  phase report.
+- Adding infrastructure requires an ADR.
+- If scope grows, add a phase rather than silently widening an existing one.
