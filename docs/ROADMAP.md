@@ -31,18 +31,33 @@ activation is missing.
 | 19 | Offline development | `IN_PROGRESS` | Docs + scripts written; bundle not yet generated and proven |
 | 20 | Final review | `NOT_STARTED` | |
 
+## Post-audit security hardening
+
+Delivered after the authentication/security audit, in four reviewed commits.
+
+| Item | Status | Notes |
+|---|---|---|
+| Login abuse protection | `COMPLETED` | Database-backed per-(email, IP) and per-IP counters, temporary lockout, no email-only lockout, opt-in proxy header trust |
+| Password recovery | `COMPLETED` | Django reset views, single-use expiring tokens, SMTP configuration, session invalidation |
+| Email verification | `COMPLETED` | Unverified accounts cannot create organizations; single-use token; throttled resend |
+| Production hardening | `COMPLETED` | CSP, explicit session lifetime, JSON-only API, sanitized health check, safe redirects |
+
+Not included: multi-factor authentication, distributed-attack protection beyond
+per-IP counters (proxy rate limiting remains the outer layer), and removal of
+`style-src 'unsafe-inline'` (blocked by inline `style` attributes in templates).
+
 ## Immediate next steps (in order)
 
-1. **Authentication hardening**: password reset, optional email verification, and
-   rate limiting (`django-axes` or proxy-level) before any internet exposure.
-2. **Phase 19**: actually generate and verify the offline bundle on this machine.
-3. **Web Push live check**: deliver a real notification to a subscribed browser on
+1. **Phase 19**: actually generate and verify the offline bundle on this machine.
+2. **Web Push live check**: deliver a real notification to a subscribed browser on
    a secure origin. The code path is tested; the push-service round trip is not.
-4. **Visual check of the admin pages**: `/admin/ops/` is covered by rendering
+3. **Visual check of the admin pages**: `/admin/ops/` is covered by rendering
    tests but has never been opened in a browser.
-5. **Measurement at scale**: re-run the query-count and `EXPLAIN` harness on a
+4. **Measurement at scale**: re-run the query-count and `EXPLAIN` harness on a
    larger data volume (the current ceiling is 40 tasks) and decide then whether a
    `(organization, created_at)` index is warranted for list pages.
+5. **Deployment rehearsal**: tick the `DEPLOYMENT.md` checklist on a real host,
+   including SMTP delivery and a restored backup.
 
 ## Deliberately deferred (with reason)
 

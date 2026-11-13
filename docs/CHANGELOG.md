@@ -7,6 +7,17 @@ versioning is Semantic Versioning.
 
 ### Added
 
+- **Login abuse protection.** Failed authentication is counted in the database
+  per (email, IP) pair and per IP, with a temporary lockout and no email-only
+  lockout. `X-Forwarded-For` is ignored unless explicitly trusted.
+- **Password recovery.** Django reset views with single-use, expiring tokens,
+  SMTP settings from the environment, and session invalidation.
+- **Email verification.** Registration no longer signs the user in; a single-use
+  link verifies the address, and unverified accounts cannot create an
+  organization. Resends are throttled.
+- **Production hardening.** Restrictive CSP, a 12-hour session lifetime,
+  JSON-only API rendering, sanitized `/healthz/`, and same-origin validation of
+  request-supplied redirect targets.
 - **Operational administration (Phase 16).** Staff-only pages under `/admin/ops/`:
   an overview of platform totals, status breakdowns, and recent activity; task,
   ticket, and notification-delivery reports with filters and pagination; and five

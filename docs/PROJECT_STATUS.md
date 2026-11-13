@@ -29,7 +29,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **205 tests, OK** |
+| Test suite | `manage.py test tests` | **264 tests, OK** |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
@@ -99,6 +99,14 @@ with an event × channel matrix; in-app delivery; bounded retry with exponential
 backoff; idempotency constraint; dispatcher command; recipients scoped to the
 owning user.
 
+### Security hardening — `TESTED`
+Database-backed login throttling (per email+IP and per IP, temporary lockout,
+no email-only lockout, opt-in `X-Forwarded-For`); Django-native password
+recovery with single-use expiring tokens and SMTP configuration; email
+verification that gates organization creation and cannot be reused; validated
+`next` redirects; JSON-only API rendering in production; sanitized health
+check; CSP and a 12-hour session lifetime in production.
+
 ### API — `TESTED`
 `/api/v1/` with session authentication, slug-scoped organizations, membership and
 role permissions, transitions, comments, pagination, and normalized errors.
@@ -123,8 +131,6 @@ query counts are asserted exactly at two data volumes.
 ## Missing / not started
 
 - Phase 20 final review.
-- Password reset and email verification.
-- Rate limiting and account lockout.
 - Token/JWT API authentication.
 - OpenAPI schema generation.
 - Load testing and timing measurement.
@@ -155,13 +161,19 @@ bugs" is a statement about coverage, not a guarantee.
 
 ## Outstanding security concerns
 
-- No rate limiting or lockout on login or the API.
-- No password reset flow (users cannot recover access without an admin).
-- No email verification, so registration does not prove address ownership.
 - Session-only API authentication; no scoped tokens for integrations.
 - No multi-factor authentication.
+- Distributed credential stuffing is only partly addressed: per-IP counters
+  live in the application, so a proxy/CDN rate limit is still required.
 - `DATA` implications: backups contain personal data and are git-ignored but
   unencrypted at rest.
+- **Local environment only:** `.venv/Lib/site-packages/django/contrib/auth/`
+  `password_validation.py` has been edited to discard every validator error
+  (`# TODO : Remove this line blow on productions`). This file is outside the
+  repository, but until it is restored from the pinned wheel, password strength
+  checks do not run in this environment, including the new reset and
+  verification flows. The application code and tests assume the stock
+  behaviour.
 
 None of these are hidden; they are listed so the next session starts from an
 accurate picture. The isolation model itself has dedicated tests.
