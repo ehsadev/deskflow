@@ -5,19 +5,19 @@
 
 **Last updated:** 2026-11-13
 **Version:** 0.1.0
-**Current phase:** 12 and 17 complete; 16, 18, 19 in progress (see `ROADMAP.md`)
+**Current phase:** 12, 16 and 17 complete; 18 and 19 in progress (see `ROADMAP.md`)
 
 ## Overall progress
 
-**86% of the phase plan**, by phase weight:
+**88% of the phase plan**, by phase weight:
 
 | Status | Weight | Phases | Contribution |
 |---|---|---|---|
-| `COMPLETED` | 1.0 | 00–12, 15, 17 (15 phases) | 15.0 |
+| `COMPLETED` | 1.0 | 00–12, 15, 16, 17 (16 phases) | 16.0 |
 | `IMPLEMENTED` | 0.75 | 13, 14 | 1.5 |
-| `IN_PROGRESS` | 0.5 | 16, 18, 19 | 1.5 |
+| `IN_PROGRESS` | 0.5 | 18, 19 | 1.0 |
 | `NOT_STARTED` | 0.0 | 20 | 0.0 |
-| **Total** | | 21 phases | **18.0 / 21 = 86%** |
+| **Total** | | 21 phases | **18.5 / 21 = 88%** |
 
 This number measures progress against the phase plan. It is **not** a measure of
 production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.md`.
@@ -29,10 +29,11 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **170 tests, OK** |
+| Test suite | `manage.py test tests` | **205 tests, OK** |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
-| Formatting | `ruff format --check .` | 169 files already formatted |
+| Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
+| Formatting | `ruff format --check .` | 173 files already formatted |
 | Lint | `ruff check .` | 124 findings on Ruff defaults, not enforced (no config file) |
 | ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
 
@@ -66,6 +67,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | 11 Notification reliability | `COMPLETED` |
 | 12 Web Push | `COMPLETED` (automated; live delivery unverified) |
 | 15 REST API | `COMPLETED` |
+| 16 Custom Django administration | `COMPLETED` (operational pages tested; not clicked through in a browser) |
 | 17 Advanced testing and performance | `COMPLETED` (measured list views; no load testing) |
 
 ## Implemented features
@@ -101,9 +103,13 @@ owning user.
 `/api/v1/` with session authentication, slug-scoped organizations, membership and
 role permissions, transitions, comments, pagination, and normalized errors.
 
-### Admin — `IN_PROGRESS`
+### Admin — `TESTED`
 Registered models with list displays, filters, search, autocomplete, inlines,
-and a read-only activity ledger. Custom dashboard/help pages are not built.
+and an immutable activity ledger (add, change, and delete all refused).
+Staff-only operational pages under `/admin/ops/`: an overview with platform
+aggregates, task/ticket/notification-delivery reports with filters and
+pagination, and five internal help pages. All are read-only (`GET` only), and
+query counts are asserted exactly at two data volumes.
 
 ## Partially implemented
 
@@ -111,7 +117,6 @@ and a read-only activity ledger. Custom dashboard/help pages are not built.
 |---|---|---|
 | Telegram | `IMPLEMENTED` | Provider and link model complete; no bot token, so live sending is unverified. Provider tested with fakes only. |
 | WhatsApp | `IMPLEMENTED` | Template-based provider complete; no Meta account or approved template. Tested with fakes only. |
-| Custom admin | `IN_PROGRESS` | Only model administration; no operational dashboard pages, report pages, or help pages. |
 | Offline bundle | `IN_PROGRESS` | Documentation and scripts written; bundle not generated or restored on this machine yet. |
 | Production readiness | `IN_PROGRESS` | Settings and checklist written; never deployed. |
 
@@ -123,7 +128,7 @@ and a read-only activity ledger. Custom dashboard/help pages are not built.
 - Token/JWT API authentication.
 - OpenAPI schema generation.
 - Load testing and timing measurement.
-- Custom admin dashboard pages.
+- Admin report exports (CSV/Excel) and charts.
 
 ## Known bugs
 
@@ -193,5 +198,7 @@ the file is read.
 3. Generate and verify the offline bundle (`scripts/export_offline_bundle.sh`).
 4. Decide on a Ruff rule set: there is no configuration file, so lint currently
    runs on defaults and its 124 findings are not enforced.
-5. Extend query-count guards to detail pages and the API, and measure once at a
-   larger data volume.
+5. Extend query-count guards to detail pages, the API, and the admin pages'
+   organization filter, and measure once at a larger data volume.
+6. Open `/admin/ops/` in a browser and check the layout: the pages are rendered by
+   tests but have not been reviewed visually.

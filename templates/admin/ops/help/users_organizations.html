@@ -1,0 +1,46 @@
+{% extends "admin/ops/base.html" %}
+
+{% block crumbs %}&rsaquo; <a href="{% url 'admin_ops:help_index' %}">Help</a> &rsaquo; Users and organizations{% endblock %}
+
+{% block ops_content %}
+<h2>Accounts</h2>
+<p>
+  Users are identified by email address, which is the login field. Accounts are
+  never deleted to remove access: set <em>Is active</em> to off instead. An
+  inactive account cannot sign in, but its tasks, comments, and activity entries
+  keep their attribution.
+</p>
+<p>
+  <em>Is staff</em> grants access to the admin site and therefore to every
+  organization's data. Grant it deliberately. <em>Is superuser</em> additionally
+  grants all model permissions; use it for a small number of accounts.
+</p>
+
+<h2>Organizations</h2>
+<p>
+  Every project, task, ticket, comment, and notification belongs to exactly one
+  organization. Deactivating an organization denies access to its members while
+  keeping its data intact; deleting it cascades to everything it owns and cannot
+  be undone.
+</p>
+
+<h2>Membership and roles</h2>
+<ul>
+  <li><strong>Owner</strong> &mdash; full control, including roles. The last owner of an organization cannot be demoted or removed.</li>
+  <li><strong>Admin</strong> &mdash; manages members, teams, projects, tasks, and tickets.</li>
+  <li><strong>Member</strong> &mdash; works on tasks and tickets they can see.</li>
+</ul>
+<p>
+  Memberships are deactivated rather than deleted so historical attribution
+  survives. A deactivated member loses access immediately; the next request is
+  re-validated against the database, so no stale session keeps them in.
+</p>
+
+<h2>Invitations</h2>
+<p>
+  Invitations are addressed to an email address, are single-use, and expire
+  after 14 days. The token and timestamps are read-only in the admin. Removing a
+  member does not revoke a pending invitation for the same address &mdash; revoke
+  it explicitly if that matters.
+</p>
+{% endblock %}

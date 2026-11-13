@@ -15,6 +15,10 @@ from django.urls import include, path
 from apps.notifications.views import service_worker
 
 urlpatterns = [
+    # Operational administration pages. Included before the admin site so
+    # `/admin/ops/...` resolves here; every other `/admin/` path falls through
+    # to `admin.site.urls` unchanged.
+    path("admin/", include("apps.dashboard.admin_urls", namespace="admin_ops")),
     path("admin/", admin.site.urls),
     # A service worker controls only the paths below its own URL, so it must be
     # served from the root. The source file stays in static/js/sw.js.

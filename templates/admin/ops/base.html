@@ -1,0 +1,57 @@
+{% extends "admin/base_site.html" %}
+
+{% block title %}{{ ops_title }} | {{ site_title }}{% endblock %}
+
+{% block extrastyle %}{{ block.super }}
+<style>
+  .ops-nav { display: flex; flex-wrap: wrap; gap: 1.25rem; margin: 0 0 1.25rem;
+             padding-bottom: .6rem; border-bottom: 1px solid var(--hairline-color, #ddd); }
+  .ops-nav a { font-weight: 600; }
+  .ops-section { margin-bottom: 2rem; }
+  .ops-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+                 gap: .75rem; margin-bottom: 2rem; }
+  .ops-metric { border: 1px solid var(--hairline-color, #ddd); border-radius: 4px;
+                padding: .7rem .9rem; }
+  .ops-metric-label { display: block; font-size: .75rem; text-transform: uppercase;
+                      letter-spacing: .04em; color: var(--body-quiet-color, #666); }
+  .ops-metric-value { display: block; font-size: 1.6rem; font-weight: 600; line-height: 1.3; }
+  .ops-metric-note { display: block; font-size: .8rem; color: var(--body-quiet-color, #666); }
+  .ops-table { width: 100%; border-collapse: collapse; margin-bottom: .5rem; }
+  .ops-table caption { text-align: left; font-weight: 600; padding: .25rem 0 .5rem; }
+  .ops-table th, .ops-table td { padding: .35rem .6rem; text-align: left;
+                                 border-bottom: 1px solid var(--hairline-color, #eee); }
+  .ops-table th { font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; }
+  .ops-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .ops-table tr.is-total td { font-weight: 600; }
+  .ops-muted { color: var(--body-quiet-color, #666); }
+  .ops-empty { padding: .5rem .6rem; }
+  .ops-filters { margin-bottom: 1.25rem; }
+  .ops-filters p { margin: .25rem 0; }
+  .ops-filters label { font-weight: 600; margin-right: .4rem; }
+  .ops-hint { font-size: .85rem; color: var(--body-quiet-color, #666); }
+  .ops-pagination { display: flex; gap: .75rem; align-items: center; margin-top: .5rem; }
+</style>
+{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">Home</a>
+  &rsaquo; <a href="{% url 'admin_ops:overview' %}">Operations</a>
+  {% block crumbs %}{% endblock %}
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  <nav class="ops-nav" aria-label="Operational administration">
+    <a href="{% url 'admin_ops:overview' %}">Overview</a>
+    <a href="{% url 'admin_ops:task_report' %}">Tasks</a>
+    <a href="{% url 'admin_ops:ticket_report' %}">Tickets</a>
+    <a href="{% url 'admin_ops:delivery_report' %}">Delivery health</a>
+    <a href="{% url 'admin_ops:help_index' %}">Help</a>
+  </nav>
+
+  <h1>{{ ops_title }}</h1>
+  {% block ops_content %}{% endblock %}
+</div>
+{% endblock %}

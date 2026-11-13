@@ -1,0 +1,60 @@
+{% extends "admin/ops/base.html" %}
+
+{% block crumbs %}&rsaquo; <a href="{% url 'admin_ops:help_index' %}">Help</a> &rsaquo; Precautions{% endblock %}
+
+{% block ops_content %}
+<h2>Read-only by design</h2>
+<p>
+  The activity ledger cannot be added to or edited from the admin, and the
+  operational pages are read-only (<code>GET</code> only). Neither is an
+  oversight: an audit record an administrator can rewrite proves nothing, and a
+  report that writes would be a second, unreviewed write path.
+</p>
+
+<h2>Deletion cascades</h2>
+<p>
+  Deleting an <em>organization</em> deletes its memberships, invitations, teams,
+  projects, tasks, tickets, comments, activity, and notifications. Deleting a
+  <em>project</em> deletes its tasks. There is no soft-delete layer behind this.
+  Prefer deactivating an organization or a membership; both preserve history.
+</p>
+
+<h2>Status fields</h2>
+<p>
+  Task and ticket statuses are normally changed through the application, which
+  validates the transition and stamps completion or resolution timestamps. The
+  admin status field is editable for corrections, but a change made there writes
+  no activity entry and skips the transition table. Treat it as a repair tool,
+  not a workflow.
+</p>
+
+<h2>The last owner</h2>
+<p>
+  An organization must keep at least one owner. The service layer refuses to
+  demote or remove the final one; the admin's inline membership editor can still
+  show the attempt, so expect a validation error rather than a silent change.
+</p>
+
+<h2>Secrets and configuration</h2>
+<p>
+  Provider credentials, the secret key, and push keys live in environment
+  variables, never in the database and never in the admin. Changing them
+  requires a restart. Do not paste credentials into notification titles, ticket
+  bodies, or any field rendered in a report.
+</p>
+
+<h2>Personal data</h2>
+<p>
+  These pages aggregate counts and show recent activity summaries across all
+  organizations. They are staff-only, but they are still personal data: do not
+  copy report contents into tickets, chat, or email, and do not grant staff
+  access casually.
+</p>
+
+<h2>Backups before destructive work</h2>
+<p>
+  Take a database backup before bulk edits, migrations, or deleting any record
+  with dependent rows. The suite and the reports cannot tell you that a delete
+  was a mistake after the fact.
+</p>
+{% endblock %}

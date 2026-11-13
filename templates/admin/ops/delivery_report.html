@@ -1,0 +1,90 @@
+{% extends "admin/ops/base.html" %}
+
+{% block crumbs %}&rsaquo; Delivery health{% endblock %}
+
+{% block ops_content %}
+<form method="get" class="ops-filters">
+  <p>
+    <label for="id_channel">Channel</label>{{ form.channel }}
+    <label for="id_status">Status</label>{{ form.status }}
+    <button type="submit" class="button">Filter</button>
+  </p>
+  <p class="ops-hint">The filters apply to the delivery list. The matrix always shows every channel and status.</p>
+</form>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Deliveries by channel and status</caption>
+    <thead>
+      <tr>
+        <th scope="col">Channel</th>
+        {% for column in matrix_columns %}<th scope="col" class="num">{{ column }}</th>{% endfor %}
+        <th scope="col" class="num">Total</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in matrix %}
+        <tr>
+          <td>{{ row.label }}</td>
+          {% for cell in row.cells %}<td class="num">{{ cell }}</td>{% endfor %}
+          <td class="num">{{ row.total }}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="{{ matrix_columns|length|add:2 }}" class="ops-empty">No deliveries recorded yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="ops-hint">
+    <strong>Pending</strong> rows are retried by <code>manage.py dispatch_notifications</code>;
+    a row becomes <strong>Failed</strong> when it exhausts its attempts. See the
+    <a href="{% url 'admin_ops:help_page' 'notification-troubleshooting' %}">troubleshooting page</a>.
+  </p>
+</section>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Delivery records</caption>
+    <thead>
+      <tr>
+        <th scope="col">Created</th>
+        <th scope="col">Recipient</th>
+        <th scope="col">Notification</th>
+        <th scope="col">Channel</th>
+        <th scope="col">Status</th>
+        <th scope="col" class="num">Attempts</th>
+        <th scope="col">Next attempt</th>
+        <th scope="col">Last error</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for delivery in page_obj %}
+        <tr>
+          <td>{{ delivery.created_at|date:"Y-m-d H:i" }}</td>
+          <td>{{ delivery.notification.recipient.email }}</td>
+          <td>{{ delivery.notification.title|truncatechars:60 }}</td>
+          <td>{{ delivery.get_channel_display }}</td>
+          <td>{{ delivery.get_status_display }}</td>
+          <td class="num">{{ delivery.attempts }} / {{ delivery.max_attempts }}</td>
+          <td>{{ delivery.next_attempt_at|date:"Y-m-d H:i" }}</td>
+          <td>{% if delivery.last_error %}{{ delivery.last_error|truncatechars:80 }}{% else %}<span class="ops-muted">&mdash;</span>{% endif %}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="8" class="ops-empty">No deliveries match these filters.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if page_obj.paginator.num_pages > 1 %}
+    <div class="ops-pagination">
+      <span class="ops-hint">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}
+        ({{ page_obj.paginator.count }} deliveries)</span>
+      {% if page_obj.has_previous %}
+        <a href="?{{ request.GET.urlencode }}&amp;page={{ page_obj.previous_page_number }}">Previous</a>
+      {% endif %}
+      {% if page_obj.has_next %}
+        <a href="?{{ request.GET.urlencode }}&amp;page={{ page_obj.next_page_number }}">Next</a>
+      {% endif %}
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

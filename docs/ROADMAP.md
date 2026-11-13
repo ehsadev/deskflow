@@ -25,7 +25,7 @@ activation is missing.
 | 13 | Telegram | `IMPLEMENTED` | Provider, token config, verified links, mocked-testable transport; no live credentials |
 | 14 | WhatsApp | `IMPLEMENTED` | Template-based provider, opt-in enforcement; no Meta account or approved template |
 | 15 | REST API | `COMPLETED` | v1, session auth, tenant-scoped viewsets, transitions, tests |
-| 16 | Custom Django admin | `IN_PROGRESS` | Useful list displays, filters, search, read-only activity, inlines. Custom dashboard/video pages not built |
+| 16 | Custom Django admin | `COMPLETED` | Model admin (list displays, filters, search, inlines), immutable activity ledger, and staff-only operational pages at `/admin/ops/`: overview with platform aggregates, task/ticket/delivery reports with filters and pagination, five help pages. 35 tests, exact query counts. Not clicked through in a browser; no charts, exports, or video |
 | 17 | Advanced testing and performance | `COMPLETED` | 170 tests; exact `assertNumQueries` guards on 6 views across 4 data shapes; behavioural dashboard tests for every task status; dashboard 15 → 11 queries; `EXPLAIN ANALYZE` plans recorded. No load testing |
 | 18 | Production readiness | `IN_PROGRESS` | Production settings and checklist written; never deployed or rehearsed |
 | 19 | Offline development | `IN_PROGRESS` | Docs + scripts written; bundle not yet generated and proven |
@@ -33,13 +33,13 @@ activation is missing.
 
 ## Immediate next steps (in order)
 
-1. **Phase 16**: custom admin dashboard with operational aggregates; decide
-   whether "embedded local video" help pages are still wanted.
-2. **Authentication hardening**: password reset, optional email verification, and
+1. **Authentication hardening**: password reset, optional email verification, and
    rate limiting (`django-axes` or proxy-level) before any internet exposure.
-3. **Phase 19**: actually generate and verify the offline bundle on this machine.
-4. **Web Push live check**: deliver a real notification to a subscribed browser on
+2. **Phase 19**: actually generate and verify the offline bundle on this machine.
+3. **Web Push live check**: deliver a real notification to a subscribed browser on
    a secure origin. The code path is tested; the push-service round trip is not.
+4. **Visual check of the admin pages**: `/admin/ops/` is covered by rendering
+   tests but has never been opened in a browser.
 5. **Measurement at scale**: re-run the query-count and `EXPLAIN` harness on a
    larger data volume (the current ceiling is 40 tasks) and decide then whether a
    `(organization, created_at)` index is warranted for list pages.
@@ -54,6 +54,8 @@ activation is missing.
 | OpenAPI schema | Nice-to-have; adds a dependency |
 | Multi-factor authentication | Out of scope for the current milestone |
 | File attachments | Not requested; adds storage/validation surface |
+| Admin charts and CSV exports | Tables and HTML answer the current questions; a charting/export dependency adds a download surface that needs its own tests |
+| Embedded video in admin help | No requirement established one, and it would add media handling to the admin |
 | Kubernetes | Explicitly out of scope |
 
 ## Rules for changing this roadmap

@@ -1,0 +1,57 @@
+{% extends "admin/ops/base.html" %}
+
+{% block crumbs %}&rsaquo; <a href="{% url 'admin_ops:help_index' %}">Help</a> &rsaquo; Tasks and tickets{% endblock %}
+
+{% block ops_content %}
+<h2>Task lifecycle</h2>
+<p>Tasks move through a fixed table of allowed transitions:</p>
+<p class="ops-muted">
+  backlog &rarr; todo &rarr; in progress &rarr; in review &rarr; done,
+  with blocked reachable from the working states and cancelled available until
+  work finishes. A finished task can be reopened: done &rarr; in progress and
+  cancelled &rarr; todo.
+</p>
+<p>
+  <strong>Open</strong> means every status except <code>done</code> and
+  <code>cancelled</code>. That definition is shared by the task queryset, the
+  transition table, and every count on this site, so backlog work is included in
+  open totals.
+</p>
+<p>
+  Status changes are applied by the task service, which also stamps
+  <code>completed_at</code> and writes an activity entry. Changing the status
+  field directly in the admin bypasses that bookkeeping. If you must correct a
+  record by hand, set <code>completed_at</code> consistently and expect the
+  activity ledger to show nothing for the change.
+</p>
+
+<h2>Assignees</h2>
+<p>
+  An assignee must hold an active membership in the task's organization, and a
+  task's project must belong to the same organization as the task. Both rules are
+  validated when the record is saved.
+</p>
+
+<h2>Ticket lifecycle</h2>
+<p class="ops-muted">
+  open &rarr; in progress &rarr; waiting on requester &rarr; resolved &rarr; closed,
+  with reopen paths back to open and in progress.
+</p>
+<p>
+  Ticket numbers are sequential per organization and are assigned under a row
+  lock on the organization, so two requests never receive the same number. The
+  number is read-only in the admin.
+</p>
+<p>
+  <code>resolved_at</code> and <code>closed_at</code> are maintained by the
+  transition service and are read-only in the admin for the same reason as
+  <code>completed_at</code>.
+</p>
+
+<h2>Comments and activity</h2>
+<p>
+  A comment belongs to exactly one task or one ticket; the database enforces it.
+  Activity entries are written by services and are read-only in the admin &mdash;
+  an audit trail an administrator can rewrite is not an audit trail.
+</p>
+{% endblock %}

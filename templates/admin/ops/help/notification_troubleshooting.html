@@ -1,0 +1,75 @@
+{% extends "admin/ops/base.html" %}
+
+{% block crumbs %}&rsaquo; <a href="{% url 'admin_ops:help_index' %}">Help</a> &rsaquo; Notification troubleshooting{% endblock %}
+
+{% block ops_content %}
+<h2>How delivery works</h2>
+<p>
+  A <strong>notification</strong> is the durable record a person sees in-app. Each
+  channel attempt is a separate <strong>delivery</strong> row with its own status,
+  attempt count, and next-attempt time. Delivering them is the job of a separate
+  process, never the request that created the notification, so a provider outage
+  cannot roll back a task or ticket change.
+</p>
+
+<h2>Read the delivery record first</h2>
+<table class="ops-table">
+  <thead>
+    <tr><th scope="col">Status</th><th scope="col">Meaning</th><th scope="col">What to do</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Pending</td>
+      <td>Waiting for its next attempt.</td>
+      <td>Check <em>Next attempt</em>; run the dispatcher if it is due.</td>
+    </tr>
+    <tr>
+      <td>Sent</td>
+      <td>The provider accepted it.</td>
+      <td>Nothing. If the user did not see it, the problem is at the provider or on the device.</td>
+    </tr>
+    <tr>
+      <td>Skipped</td>
+      <td>The provider is not configured, or the user's channel prerequisites are unmet.</td>
+      <td><em>Last error</em> names the reason. Usually missing credentials or an unverified link.</td>
+    </tr>
+    <tr>
+      <td>Failed</td>
+      <td>Attempts are exhausted, or the provider reported a permanent error.</td>
+      <td><em>Last error</em> holds the provider response. Fix the cause; the row will not retry by itself.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>Run the dispatcher</h2>
+<pre>python manage.py dispatch_notifications</pre>
+<p>
+  It processes the due rows in batches, one transaction per delivery. After each
+  failure a delivery backs off exponentially (30 seconds doubling, capped at one
+  hour) and becomes <em>Failed</em> once it reaches its attempt limit (5 by
+  default, <code>NOTIFICATION_MAX_ATTEMPTS</code>). Re-running the command is
+  safe: a delivery is only attempted while it is pending and due.
+</p>
+
+<h2>Common causes, in order of frequency</h2>
+<ol>
+  <li><strong>Provider not configured.</strong> Telegram and WhatsApp report themselves unconfigured without a bot token / Meta credentials, so deliveries are skipped rather than retried forever. Web Push needs the VAPID key pair.</li>
+  <li><strong>Web Push subscription gone.</strong> Rotating the VAPID keys invalidates every subscription; the user must enable browser notifications again. Check <em>Push subscriptions</em> for an active row.</li>
+  <li><strong>Link not verified.</strong> Telegram links only receive messages after the user has started a conversation with the bot; WhatsApp requires a recorded opt-in and a template configured with Meta.</li>
+  <li><strong>Preference turned off.</strong> Preferences are explicit opt-outs per user, channel, and event type. No row means enabled.</li>
+  <li><strong>Recipient inactive.</strong> Inactive users are not notified at all, so no delivery row exists to inspect.</li>
+  <li><strong>Provider-side rejection.</strong> An expired push endpoint or a rejected WhatsApp template shows up in <em>Last error</em>; it needs a provider console fix, not a retry.</li>
+</ol>
+
+<h2>What the delivery report adds</h2>
+<p>
+  <a href="{% url 'admin_ops:delivery_report' %}">Delivery health</a> shows a
+  channel-by-status matrix so a systematic failure (one channel, every row
+  failing) is distinguishable from an isolated one, plus the raw rows with
+  attempts and errors. Filter by channel or status to isolate a case.
+</p>
+<p class="ops-hint">
+  Log lines are emitted under the <code>apps.notifications</code> logger, one per
+  attempt, with the delivery id and channel.
+</p>
+{% endblock %}

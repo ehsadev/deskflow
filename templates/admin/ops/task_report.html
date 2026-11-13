@@ -1,0 +1,70 @@
+{% extends "admin/ops/base.html" %}
+
+{% block crumbs %}&rsaquo; Tasks{% endblock %}
+
+{% block ops_content %}
+<form method="get" class="ops-filters">
+  <p>
+    <label for="id_organization">Organization</label>{{ form.organization }}
+    <label for="id_status">Status</label>{{ form.status }}
+    <button type="submit" class="button">Filter</button>
+  </p>
+  <p class="ops-hint">Both filters apply to the workload table. The status breakdown always covers every status in the selected organization.</p>
+</form>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Tasks by status{% if organization %} in {{ organization.name }}{% else %} across all organizations{% endif %}</caption>
+    <thead>
+      <tr><th scope="col">Status</th><th scope="col" class="num">Tasks</th></tr>
+    </thead>
+    <tbody>
+      {% for row in status_breakdown %}
+        <tr>
+          <td>{{ row.label }}</td>
+          <td class="num">{{ row.total }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Workload by assignee{% if selected_status %} &mdash; {{ selected_status }} only{% endif %}</caption>
+    <thead>
+      <tr>
+        <th scope="col">Assignee</th>
+        <th scope="col" class="num">Tasks</th>
+        <th scope="col" class="num">Open</th>
+        <th scope="col" class="num">Overdue</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in page_obj %}
+        <tr>
+          <td>{% if row.assignee__email %}{{ row.assignee__email }}{% else %}<span class="ops-muted">Unassigned</span>{% endif %}</td>
+          <td class="num">{{ row.total }}</td>
+          <td class="num">{{ row.open }}</td>
+          <td class="num">{{ row.overdue }}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="4" class="ops-empty">No tasks match these filters.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if page_obj.paginator.num_pages > 1 %}
+    <div class="ops-pagination">
+      <span class="ops-hint">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}
+        ({{ page_obj.paginator.count }} assignees)</span>
+      {% if page_obj.has_previous %}
+        <a href="?{{ request.GET.urlencode }}&amp;page={{ page_obj.previous_page_number }}">Previous</a>
+      {% endif %}
+      {% if page_obj.has_next %}
+        <a href="?{{ request.GET.urlencode }}&amp;page={{ page_obj.next_page_number }}">Next</a>
+      {% endif %}
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

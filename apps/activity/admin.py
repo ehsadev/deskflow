@@ -30,6 +30,11 @@ class ActivityAdmin(admin.ModelAdmin):
     def has_change_permission(self, request, obj=None) -> bool:  # noqa: ARG002
         return False
 
+    def has_delete_permission(self, request, obj=None) -> bool:
+        # Deleting is editing with fewer steps: an audit row that can be
+        # removed proves as little as one that can be rewritten.
+        return False
+
 
 @admin.register(Comment)
 class CommentAdmin(admin.ModelAdmin):

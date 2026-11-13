@@ -1,0 +1,61 @@
+{% extends "admin/ops/base.html" %}
+
+{% block crumbs %}&rsaquo; Help{% endblock %}
+
+{% block ops_content %}
+<p>
+  These pages are internal notes for staff running DeskFlow. They describe what
+  the administration surfaces do and where the operational risks are. They are
+  prose only: no setting here changes behaviour.
+</p>
+
+<table class="ops-table">
+  <caption>Sections</caption>
+  <tbody>
+    <tr>
+      <td><a href="{% url 'admin_ops:overview' %}">Operational overview</a></td>
+      <td>Platform-wide totals, status breakdowns, and the latest activity entries.</td>
+    </tr>
+    <tr>
+      <td><a href="{% url 'admin_ops:task_report' %}">Tasks</a></td>
+      <td>Task counts per status and per assignee, including overdue work.</td>
+    </tr>
+    <tr>
+      <td><a href="{% url 'admin_ops:ticket_report' %}">Tickets</a></td>
+      <td>Ticket counts per status and the unresolved backlog per organization.</td>
+    </tr>
+    <tr>
+      <td><a href="{% url 'admin_ops:delivery_report' %}">Delivery health</a></td>
+      <td>Notification deliveries per channel and status, with failure details.</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>
+  Model records themselves are edited through the standard admin pages, linked
+  from the <a href="{% url 'admin:index' %}">admin index</a>. The model admin is
+  the only place that writes; the pages above only read.
+</p>
+
+<table class="ops-table">
+  <caption>Topic pages</caption>
+  <tbody>
+    <tr>
+      <td><a href="{% url 'admin_ops:help_page' 'users-and-organizations' %}">Users and organizations</a></td>
+      <td>Accounts, roles, membership, and invitations.</td>
+    </tr>
+    <tr>
+      <td><a href="{% url 'admin_ops:help_page' 'tasks-and-tickets' %}">Tasks and tickets</a></td>
+      <td>Status lifecycles and the rules that keep history consistent.</td>
+    </tr>
+    <tr>
+      <td><a href="{% url 'admin_ops:help_page' 'notification-troubleshooting' %}">Notification delivery troubleshooting</a></td>
+      <td>Reading delivery records, the dispatcher, and retry behaviour.</td>
+    </tr>
+    <tr>
+      <td><a href="{% url 'admin_ops:help_page' 'precautions' %}">Operational precautions</a></td>
+      <td>Actions that are hard to undo, and the read-only guarantees.</td>
+    </tr>
+  </tbody>
+</table>
+{% endblock %}

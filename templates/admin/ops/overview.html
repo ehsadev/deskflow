@@ -1,0 +1,119 @@
+{% extends "admin/ops/base.html" %}
+
+{% block ops_content %}
+<div class="ops-metrics">
+  <div class="ops-metric">
+    <span class="ops-metric-label">Users</span>
+    <span class="ops-metric-value">{{ user_totals.total }}</span>
+    <span class="ops-metric-note">{{ user_totals.active }} active &middot; {{ user_totals.staff }} staff</span>
+  </div>
+  <div class="ops-metric">
+    <span class="ops-metric-label">Organizations</span>
+    <span class="ops-metric-value">{{ organization_totals.total }}</span>
+    <span class="ops-metric-note">{{ organization_totals.active }} active</span>
+  </div>
+  <div class="ops-metric">
+    <span class="ops-metric-label">Open tasks</span>
+    <span class="ops-metric-value">{{ task_totals.open }}</span>
+    <span class="ops-metric-note">{{ task_totals.total }} total &middot; {{ task_totals.unassigned_open }} unassigned</span>
+  </div>
+  <div class="ops-metric">
+    <span class="ops-metric-label">Overdue tasks</span>
+    <span class="ops-metric-value">{{ task_totals.overdue }}</span>
+    <span class="ops-metric-note">open and past the due date</span>
+  </div>
+  <div class="ops-metric">
+    <span class="ops-metric-label">Open tickets</span>
+    <span class="ops-metric-value">{{ ticket_totals.open }}</span>
+    <span class="ops-metric-note">{{ ticket_totals.total }} total &middot; {{ ticket_totals.unassigned_open }} unassigned</span>
+  </div>
+  <div class="ops-metric">
+    <span class="ops-metric-label">Unread notifications</span>
+    <span class="ops-metric-value">{{ notification_totals.unread }}</span>
+    <span class="ops-metric-note">{{ notification_totals.total }} created in total</span>
+  </div>
+  <div class="ops-metric">
+    <span class="ops-metric-label">Failed deliveries</span>
+    <span class="ops-metric-value">{{ delivery_totals.failed }}</span>
+    <span class="ops-metric-note">{{ delivery_totals.due }} pending and due now</span>
+  </div>
+</div>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Projects by status</caption>
+    <thead>
+      <tr><th scope="col">Status</th><th scope="col" class="num">Projects</th></tr>
+    </thead>
+    <tbody>
+      {% for row in project_breakdown %}
+        <tr>
+          <td>{{ row.label }}</td>
+          <td class="num">{{ row.total }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Tasks by status</caption>
+    <thead>
+      <tr><th scope="col">Status</th><th scope="col" class="num">Tasks</th></tr>
+    </thead>
+    <tbody>
+      {% for row in task_breakdown %}
+        <tr>
+          <td>{{ row.label }}</td>
+          <td class="num">{{ row.total }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Tickets by status</caption>
+    <thead>
+      <tr><th scope="col">Status</th><th scope="col" class="num">Tickets</th></tr>
+    </thead>
+    <tbody>
+      {% for row in ticket_breakdown %}
+        <tr>
+          <td>{{ row.label }}</td>
+          <td class="num">{{ row.total }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Recent activity</caption>
+    <thead>
+      <tr>
+        <th scope="col">When</th>
+        <th scope="col">Organization</th>
+        <th scope="col">Actor</th>
+        <th scope="col">Summary</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in recent_activity %}
+        <tr>
+          <td>{{ entry.created_at|date:"Y-m-d H:i" }}</td>
+          <td>{{ entry.organization.name }}</td>
+          <td>{{ entry.actor.display_name|default:"system" }}</td>
+          <td>{{ entry.summary }}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="4" class="ops-empty">No activity recorded yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="ops-hint">Activity is an append-only ledger; it can be read here and in the admin, never edited.</p>
+</section>
+{% endblock %}

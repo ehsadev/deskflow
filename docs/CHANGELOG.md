@@ -5,6 +5,21 @@ versioning is Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Operational administration (Phase 16).** Staff-only pages under `/admin/ops/`:
+  an overview of platform totals, status breakdowns, and recent activity; task,
+  ticket, and notification-delivery reports with filters and pagination; and five
+  internal help pages. All are `GET`-only, so no report can change a record.
+- 35 tests in `tests/test_admin_ops.py`, including exact query-count assertions at
+  two data volumes; suite is now 205 tests.
+
+### Security
+
+- The activity ledger is now immutable through the admin:
+  `ActivityAdmin.has_delete_permission()` returns `False`, so audit rows can no
+  longer be deleted. Add and change were already refused.
+
 ### Fixed
 
 - **Dashboard open-task count.** `backlog` was treated as open everywhere except
