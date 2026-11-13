@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from django.contrib.auth import authenticate
+from django.core import mail
 from django.test import TestCase
 from django.urls import reverse
 
@@ -62,7 +63,7 @@ class AuthenticationTests(TestCase):
 
 
 class RegistrationTests(TestCase):
-    def test_registration_creates_user_and_signs_in(self):
+    def test_registration_creates_an_unverified_account_without_a_session(self):
         response = self.client.post(
             reverse("accounts:register"),
             {
@@ -72,11 +73,12 @@ class RegistrationTests(TestCase):
                 "password2": "a-very-long-passphrase",
             },
         )
-        self.assertEqual(response.status_code, 302)
-        self.assertTrue(User.objects.filter(email="new@example.com").exists())
-        self.assertIn("_auth_user_id", self.client.session)
-        # No organization yet, so the user is sent somewhere they can create one.
-        self.assertRedirects(response, reverse("organizations:list"))
+        self.assertRedirects(response, reverse("accounts:verify_sent"))
+        user = User.objects.get(email="new@example.com")
+        self.assertFalse(user.is_email_verified)
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["new@example.com"])
 
     def test_duplicate_email_is_rejected(self):
         make_user("taken@example.com")

@@ -10,6 +10,10 @@ urlpatterns = [
     path("login/", views.DeskFlowLoginView.as_view(), name="login"),
     path("logout/", views.DeskFlowLogoutView.as_view(), name="logout"),
     path("register/", views.register, name="register"),
+    path("verify/sent/", views.verification_sent, name="verify_sent"),
+    path("verify/pending/", views.verification_pending, name="verify_pending"),
+    path("verify/resend/", views.resend_verification, name="resend_verification"),
+    path("verify/<uidb64>/<token>/", views.verify_email, name="verify_email"),
     path("profile/", views.profile, name="profile"),
     path(
         "password-reset/",

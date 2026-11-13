@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Verify your email — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="auth-card">
+  <h1>Check your email</h1>
+  <p class="subtitle">We sent a verification link to the address you registered. Open it to activate the account, then sign in.</p>
+
+  <div class="card">
+    <h2>Didn't get it?</h2>
+    <p class="small muted">Enter the address again and we will send a new link. Links expire after 24 hours.</p>
+    <form method="post" action="{% url 'accounts:resend_verification' %}" novalidate>
+      {% csrf_token %}
+      {% include "partials/form_fields.html" with form=form %}
+      <button type="submit" class="btn">Send a new link</button>
+    </form>
+  </div>
+
+  <p class="small muted"><a href="{% url 'accounts:login' %}">Back to sign in</a></p>
+</div>
+{% endblock %}

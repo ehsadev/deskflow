@@ -28,7 +28,6 @@ ordinary web risks (CSRF, XSS, credential leakage).
 | Item | Status | Note |
 |---|---|---|
 | Multi-factor authentication | `DEFERRED` | Not required by current scope |
-| Email verification on registration | `DEFERRED` | Registration alone grants no data access |
 
 ### Login abuse protection
 
@@ -58,6 +57,26 @@ limit.
 Distributed credential stuffing from many addresses is **not** solved by
 per-IP counters alone. Keep a rate limit at the reverse proxy/CDN as the outer
 layer; the application limit is the second one.
+
+### Email verification
+
+Registration creates an **unverified** account and does not start a session.
+The account can sign in (the address is not a login credential beyond being
+the identifier), but it cannot create an organization until the link is
+opened.
+
+- The link carries a token from `EmailVerificationTokenGenerator`, a
+  `PasswordResetTokenGenerator` subclass whose hash includes
+  `email_verified_at`. It is therefore single-use, expires with the same
+  24-hour timeout, and is invalidated by a password change.
+- Tokens are bound to the account: a token issued for one user cannot verify
+  another user's id.
+- Resending uses the same address and always answers with the same page. The
+  send is throttled per IP and per address (`DJANGO_VERIFICATION_RESEND_MAX`,
+  `DJANGO_VERIFICATION_RESEND_WINDOW`) using the same database counters as
+  login throttling.
+- The invitation model is unchanged: an invitation is still addressed to an
+  email and can only be accepted by a signed-in user whose address matches.
 
 ### Password recovery
 

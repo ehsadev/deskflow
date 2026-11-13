@@ -32,6 +32,13 @@ def organization_list(request: HttpRequest) -> HttpResponse:
 
 @login_required
 def organization_create(request: HttpRequest) -> HttpResponse:
+    if not request.user.is_email_verified:
+        messages.error(
+            request,
+            "Verify your email address before creating an organization.",
+        )
+        return redirect("accounts:verify_pending")
+
     if request.method == "POST":
         form = OrganizationForm(request.POST)
         if form.is_valid():

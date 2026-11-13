@@ -1,0 +1,266 @@
+"""Email verification regression tests."""
+
+from __future__ import annotations
+
+import re
+
+from django.contrib.auth.tokens import default_token_generator
+from django.core import mail
+from django.test import TestCase, override_settings
+from django.urls import reverse
+from django.utils.encoding import force_bytes
+from django.utils.http import urlsafe_base64_encode
+
+from apps.accounts.models import User
+from apps.accounts.tokens import email_verification_token
+from apps.organizations.models import Invitation, Membership, Organization
+
+from .factories import PASSWORD, make_org, make_user
+
+
+def link_path(message) -> str:
+    match = re.search(
+        r"/accounts/verify/(?P<uid>[^/]+)/(?P<token>[^/\s]+)/", message.body
+    )
+    if match is None:  # pragma: no cover - assertion aid
+        raise AssertionError(f"no verification link in {message.body!r}")
+    return reverse(
+        "accounts:verify_email",
+        args=[match.group("uid"), match.group("token")],
+    )
+
+
+class RegistrationVerificationTests(TestCase):
+    def register(self, email: str = "new@example.com"):
+        return self.client.post(
+            reverse("accounts:register"),
+            {
+                "email": email,
+                "full_name": "New Person",
+                "password1": "a-very-long-passphrase",
+                "password2": "a-very-long-passphrase",
+            },
+        )
+
+    def test_registration_sends_a_link_and_does_not_verify_immediately(self):
+        response = self.register()
+
+        self.assertRedirects(response, reverse("accounts:verify_sent"))
+        user = User.objects.get(email="new@example.com")
+        self.assertFalse(user.is_email_verified)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_opening_the_link_verifies_the_account(self):
+        self.register()
+        user = User.objects.get(email="new@example.com")
+
+        response = self.client.get(link_path(mail.outbox[0]))
+
+        self.assertRedirects(response, reverse("accounts:login"))
+        user.refresh_from_db()
+        self.assertTrue(user.is_email_verified)
+        self.assertIsNotNone(user.email_verified_at)
+
+    def test_login_is_possible_after_verification(self):
+        self.register()
+        self.client.get(link_path(mail.outbox[0]))
+
+        response = self.client.post(
+            reverse("accounts:login"),
+            {"username": "new@example.com", "password": "a-very-long-passphrase"},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("_auth_user_id", self.client.session)
+
+    @override_settings(PASSWORD_RESET_TIMEOUT=-1)
+    def test_expired_link_is_rejected(self):
+        self.register()
+        user = User.objects.get(email="new@example.com")
+
+        response = self.client.get(link_path(mail.outbox[0]))
+
+        self.assertRedirects(response, reverse("accounts:login"))
+        user.refresh_from_db()
+        self.assertFalse(user.is_email_verified)
+
+    def test_link_cannot_be_reused(self):
+        self.register()
+        path = link_path(mail.outbox[0])
+        self.client.get(path)
+
+        response = self.client.get(path)
+
+        self.assertRedirects(response, reverse("accounts:login"))
+        user = User.objects.get(email="new@example.com")
+        self.assertTrue(user.is_email_verified)
+
+    def test_invalid_token_is_rejected(self):
+        user = make_user("waiting@example.com", verified=False)
+        uid = urlsafe_base64_encode(force_bytes(user.pk))
+
+        response = self.client.get(
+            reverse("accounts:verify_email", args=[uid, "not-a-token"])
+        )
+
+        self.assertRedirects(response, reverse("accounts:login"))
+        user.refresh_from_db()
+        self.assertFalse(user.is_email_verified)
+
+    def test_a_token_only_verifies_the_account_it_was_issued_for(self):
+        first = make_user("first@example.com", verified=False)
+        second = make_user("second@example.com", verified=False)
+        uid = urlsafe_base64_encode(force_bytes(second.pk))
+        token = email_verification_token.make_token(first)
+
+        self.client.get(reverse("accounts:verify_email", args=[uid, token]))
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertFalse(first.is_email_verified)
+        self.assertFalse(second.is_email_verified)
+
+    def test_password_reset_tokens_cannot_verify_an_address(self):
+        user = make_user("waiting@example.com", verified=False)
+        uid = urlsafe_base64_encode(force_bytes(user.pk))
+        token = default_token_generator.make_token(user)
+
+        self.client.get(reverse("accounts:verify_email", args=[uid, token]))
+
+        user.refresh_from_db()
+        self.assertFalse(user.is_email_verified)
+
+
+class ResendVerificationTests(TestCase):
+    def setUp(self):
+        self.user = make_user("waiting@example.com", verified=False)
+
+    def resend(self, email: str = "waiting@example.com"):
+        return self.client.post(
+            reverse("accounts:resend_verification"), {"email": email}
+        )
+
+    def test_unknown_address_gets_no_mail_and_the_same_response(self):
+        known = self.resend()
+        unknown = self.resend("ghost@example.com")
+
+        self.assertRedirects(known, reverse("accounts:verify_sent"))
+        self.assertEqual(known.status_code, unknown.status_code)
+        self.assertEqual(known["Location"], unknown["Location"])
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_verified_address_gets_no_mail(self):
+        make_user("done@example.com")
+        self.resend("done@example.com")
+        self.assertEqual(len(mail.outbox), 0)
+
+    @override_settings(VERIFICATION_RESEND_MAX=2)
+    def test_resends_are_rate_limited(self):
+        for _ in range(2):
+            self.resend()
+        self.assertEqual(len(mail.outbox), 2)
+
+        response = self.resend()
+
+        self.assertRedirects(response, reverse("accounts:verify_sent"))
+        self.assertEqual(len(mail.outbox), 2)
+
+    def test_resend_page_renders(self):
+        response = self.client.get(reverse("accounts:verify_sent"))
+        self.assertContains(response, "Didn't get it?")
+
+
+class OrganizationGateTests(TestCase):
+    def test_unverified_user_cannot_reach_the_creation_form(self):
+        user = make_user("waiting@example.com", verified=False)
+        self.client.force_login(user)
+
+        response = self.client.get(reverse("organizations:create"))
+
+        self.assertRedirects(response, reverse("accounts:verify_pending"))
+
+    def test_unverified_user_cannot_create_an_organization(self):
+        user = make_user("waiting@example.com", verified=False)
+        self.client.force_login(user)
+
+        self.client.post(
+            reverse("organizations:create"),
+            {"name": "Sneaky Org", "description": ""},
+        )
+
+        self.assertFalse(Organization.objects.filter(name="Sneaky Org").exists())
+        self.assertFalse(Membership.objects.filter(user=user).exists())
+
+    def test_verified_user_can_create_an_organization(self):
+        user = make_user("ready@example.com")
+        self.client.force_login(user)
+
+        response = self.client.post(
+            reverse("organizations:create"),
+            {"name": "Real Org", "description": ""},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        organization = Organization.objects.get(name="Real Org")
+        self.assertTrue(
+            Membership.objects.filter(user=user, organization=organization).exists()
+        )
+
+    def test_pending_page_is_available_to_the_unverified_user(self):
+        user = make_user("waiting@example.com", verified=False)
+        self.client.force_login(user)
+
+        response = self.client.get(reverse("accounts:verify_pending"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "not verified")
+
+
+class InvitationAfterVerificationTests(TestCase):
+    def test_a_newly_verified_user_can_accept_an_invitation(self):
+        owner = make_user("owner@example.com")
+        organization = make_org("Acme", owner)
+        Invitation.objects.create(
+            organization=organization,
+            email="new@example.com",
+            role="member",
+        )
+
+        self.client.post(
+            reverse("accounts:register"),
+            {
+                "email": "new@example.com",
+                "full_name": "",
+                "password1": "a-very-long-passphrase",
+                "password2": "a-very-long-passphrase",
+            },
+        )
+        self.client.get(link_path(mail.outbox[0]))
+        self.client.post(
+            reverse("accounts:login"),
+            {"username": "new@example.com", "password": "a-very-long-passphrase"},
+        )
+
+        response = self.client.get(
+            reverse(
+                "organizations:accept_invitation", args=[Invitation.objects.get().token]
+            )
+        )
+
+        self.assertRedirects(response, reverse("dashboard:index"))
+        self.assertTrue(
+            Membership.objects.filter(
+                organization=organization,
+                user__email="new@example.com",
+                is_active=True,
+            ).exists()
+        )
+
+    def test_verified_membership_stays_tenant_scoped(self):
+        owner = make_user("owner@example.com")
+        other = make_org("Other", make_user("other@example.com"))
+        self.client.force_login(owner)
+
+        response = self.client.get(reverse("organizations:detail", args=[other.slug]))
+
+        self.assertEqual(response.status_code, 403)

@@ -53,6 +53,9 @@ class UserManager(BaseUserManager["User"]):
         extra_fields.setdefault("is_staff", True)
         extra_fields.setdefault("is_superuser", True)
         extra_fields.setdefault("is_active", True)
+        # Created by an operator who already controls the account; there is no
+        # inbox to verify in this flow.
+        extra_fields.setdefault("email_verified_at", timezone.now())
         if extra_fields.get("is_staff") is not True:
             raise ValueError("A superuser must have is_staff=True.")
         if extra_fields.get("is_superuser") is not True:
@@ -100,6 +103,11 @@ class User(AbstractBaseUser, PermissionsMixin):
         help_text="Grants access to the Django admin site.",
     )
     date_joined = models.DateTimeField(default=timezone.now)
+    email_verified_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Set when the address owner opens the verification link.",
+    )
 
     objects = UserManager()
 
@@ -114,6 +122,10 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     def __str__(self) -> str:
         return self.email
+
+    @property
+    def is_email_verified(self) -> bool:
+        return self.email_verified_at is not None
 
     @property
     def display_name(self) -> str:

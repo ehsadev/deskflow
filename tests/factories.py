@@ -6,6 +6,8 @@ extra dependency would not buy anything here.
 
 from __future__ import annotations
 
+from django.utils import timezone
+
 from apps.accounts.models import User
 from apps.organizations.models import Membership, Organization
 from apps.organizations.roles import Role
@@ -19,7 +21,10 @@ from apps.tickets.services import create_ticket
 PASSWORD = "DeskFlow-test-pass-9284"
 
 
-def make_user(email: str, *, password: str = PASSWORD, **extra) -> User:
+def make_user(
+    email: str, *, password: str = PASSWORD, verified: bool = True, **extra
+) -> User:
+    extra.setdefault("email_verified_at", timezone.now() if verified else None)
     return User.objects.create_user(email=email, password=password, **extra)
 
 

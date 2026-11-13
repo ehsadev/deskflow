@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 SCOPE_LOGIN_PAIR = "login_pair"
 SCOPE_LOGIN_IP = "login_ip"
+SCOPE_VERIFY_RESEND_IP = "verify_resend_ip"
+SCOPE_VERIFY_RESEND_EMAIL = "verify_resend_email"
 
 
 def client_ip(request: HttpRequest | None) -> str | None:
@@ -87,7 +89,7 @@ def seconds_remaining(scope: str, identifier: str) -> int:
     return max(0, int(remaining))
 
 
-def register_failure(
+def record_attempt(
     scope: str,
     identifier: str,
     *,
@@ -95,7 +97,7 @@ def register_failure(
     window_seconds: int,
     lockout_seconds: int,
 ) -> None:
-    """Count one failure, starting a lockout once ``limit`` is reached."""
+    """Count one attempt, starting a lockout once ``limit`` is reached."""
     if limit <= 0:
         return
     now = timezone.now()
@@ -183,7 +185,7 @@ def record_login_failure(request: HttpRequest | None, email: str) -> None:
     if not _enabled():
         return
     ip = client_ip(request)
-    register_failure(
+    record_attempt(
         SCOPE_LOGIN_PAIR,
         pair_identifier(email, ip),
         limit=int(settings.LOGIN_MAX_FAILURES),
@@ -191,7 +193,7 @@ def record_login_failure(request: HttpRequest | None, email: str) -> None:
         lockout_seconds=int(settings.LOGIN_LOCKOUT_DURATION),
     )
     if ip:
-        register_failure(
+        record_attempt(
             SCOPE_LOGIN_IP,
             ip,
             limit=int(settings.LOGIN_IP_MAX_FAILURES),
@@ -207,3 +209,42 @@ def clear_login_failures(request: HttpRequest | None, email: str) -> None:
     clear(SCOPE_LOGIN_PAIR, pair_identifier(email, ip))
     if ip:
         clear(SCOPE_LOGIN_IP, ip)
+
+
+# --- Verification email resends ---------------------------------------------
+
+
+def verification_resend_allowed(request: HttpRequest | None, email: str) -> bool:
+    """Consume one resend allowance for this address and client.
+
+    The same counter table is reused; a resend is a bounded action rather than
+    a failure, but the mechanics (window, limit, temporary lockout) are the
+    same. The caller sends the same response whether or not this returns True.
+    """
+    if not _enabled():
+        return True
+
+    ip = client_ip(request) or "unknown"
+    limit = int(getattr(settings, "VERIFICATION_RESEND_MAX", 5))
+    window = int(getattr(settings, "VERIFICATION_RESEND_WINDOW", 3600))
+
+    if seconds_remaining(SCOPE_VERIFY_RESEND_IP, ip) > 0:
+        return False
+    if seconds_remaining(SCOPE_VERIFY_RESEND_EMAIL, normalize_email(email)) > 0:
+        return False
+
+    record_attempt(
+        SCOPE_VERIFY_RESEND_IP,
+        ip,
+        limit=limit,
+        window_seconds=window,
+        lockout_seconds=window,
+    )
+    record_attempt(
+        SCOPE_VERIFY_RESEND_EMAIL,
+        normalize_email(email),
+        limit=limit,
+        window_seconds=window,
+        lockout_seconds=window,
+    )
+    return True

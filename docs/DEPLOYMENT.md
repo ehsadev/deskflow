@@ -61,7 +61,9 @@ It enforces:
 | `DJANGO_EMAIL_USE_TLS` | no | Default `True`; set `False` when using implicit TLS |
 | `DJANGO_EMAIL_USE_SSL` | no | Default `False`; mutually exclusive with STARTTLS |
 | `DJANGO_DEFAULT_FROM_EMAIL` | no | Sender address; default `DeskFlow <no-reply@deskflow.local>` |
-| `DJANGO_PASSWORD_RESET_TIMEOUT` | no | Reset link lifetime in seconds; default 86400 |
+| `DJANGO_PASSWORD_RESET_TIMEOUT` | no | Reset and verification link lifetime in seconds; default 86400 |
+| `DJANGO_VERIFICATION_RESEND_MAX` | no | Resend requests per IP/address per window; default 5 |
+| `DJANGO_VERIFICATION_RESEND_WINDOW` | no | Resend window in seconds; default 3600 |
 
 Generate the key with:
 
@@ -91,8 +93,8 @@ uvicorn config.asgi:application --host 127.0.0.1 --port 8000 --workers 4
 
 ## Email
 
-Password recovery is the only feature that sends mail, and it needs a working
-SMTP relay in production. Set `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`,
+Password recovery and email verification are the features that send mail, and
+they need a working SMTP relay in production. Set `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`,
 `DJANGO_EMAIL_HOST_USER`, `DJANGO_EMAIL_HOST_PASSWORD`, and
 `DJANGO_DEFAULT_FROM_EMAIL`. Use either STARTTLS (`DJANGO_EMAIL_USE_TLS=True`,
 the default) or implicit TLS (`DJANGO_EMAIL_USE_SSL=True`), never both.

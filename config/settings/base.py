@@ -173,6 +173,11 @@ LOGIN_TRUST_X_FORWARDED_FOR = env.bool(
     "DJANGO_LOGIN_TRUST_X_FORWARDED_FOR", default=False
 )
 
+# Verification emails are throttled per IP and per address so the endpoint
+# cannot be used as a mail relay against one inbox.
+VERIFICATION_RESEND_MAX = env.int("DJANGO_VERIFICATION_RESEND_MAX", default=5)
+VERIFICATION_RESEND_WINDOW = env.int("DJANGO_VERIFICATION_RESEND_WINDOW", default=3600)
+
 # --- Internationalization ----------------------------------------------------
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = "UTC"

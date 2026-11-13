@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Verify your email — DeskFlow{% endblock %}
+
+{% block content %}
+<div class="auth-card">
+  <h1>Verify your email</h1>
+  <p class="subtitle">{{ user.email }} is not verified yet. Creating an organization requires a verified address.</p>
+
+  <div class="card">
+    <p class="small muted">Open the link in the verification email. If it expired, request a new one below.</p>
+    <form method="post" action="{% url 'accounts:resend_verification' %}" novalidate>
+      {% csrf_token %}
+      {% include "partials/form_fields.html" with form=form %}
+      <button type="submit" class="btn btn-primary">Send a new link</button>
+    </form>
+  </div>
+
+  <p class="small muted"><a href="{% url 'organizations:list' %}">Back to organizations</a></p>
+</div>
+{% endblock %}

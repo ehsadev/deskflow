@@ -57,6 +57,16 @@ class RegistrationForm(UserCreationForm):
         return email
 
 
+class ResendVerificationForm(forms.Form):
+    email = forms.EmailField(
+        label="Email address",
+        widget=forms.EmailInput(attrs={"autocomplete": "email", "class": "input"}),
+    )
+
+    def clean_email(self) -> str:
+        return User.objects.normalize_email_value(self.cleaned_data["email"])
+
+
 class ProfileForm(forms.ModelForm):
     class Meta:
         model = User

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
+
 from django.contrib import messages
-from django.contrib.auth import login, update_session_auth_hash
+from django.contrib.auth import update_session_auth_hash
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import (
     LoginView,
@@ -14,13 +16,24 @@ from django.contrib.auth.views import (
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse_lazy
+from django.utils import timezone
+from django.utils.encoding import force_str
+from django.utils.http import urlsafe_base64_decode
+from django.views.decorators.http import require_GET, require_POST
 
+from . import throttling
 from .forms import (
     EmailAuthenticationForm,
     PasswordChangeForm,
     ProfileForm,
     RegistrationForm,
+    ResendVerificationForm,
 )
+from .models import User
+from .services import send_verification_email
+from .tokens import email_verification_token
+
+logger = logging.getLogger(__name__)
 
 
 class DeskFlowLoginView(LoginView):
@@ -73,19 +86,79 @@ def register(request: HttpRequest) -> HttpResponse:
         form = RegistrationForm(request.POST)
         if form.is_valid():
             user = form.save()
-            login(request, user, backend="apps.accounts.backends.EmailBackend")
+            # No session yet: the address is unproven until the link is opened.
+            send_verification_email(request, user)
             messages.success(
                 request,
-                "Your account has been created. Create an organization to get "
-                "started, or ask a colleague to invite you to theirs.",
+                "Your account has been created. Check your inbox for a "
+                "verification link.",
             )
-            # A new account has no organization yet; send it where that can be
-            # resolved instead of to the dashboard, which needs one.
-            return redirect("organizations:list")
+            return redirect("accounts:verify_sent")
     else:
         form = RegistrationForm()
 
     return render(request, "accounts/register.html", {"form": form})
+
+
+@require_GET
+def verification_sent(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "accounts/verification_sent.html",
+        {"form": ResendVerificationForm()},
+    )
+
+
+@login_required
+def verification_pending(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "accounts/verification_pending.html",
+        {"form": ResendVerificationForm(initial={"email": request.user.email})},
+    )
+
+
+@require_GET
+def verify_email(request: HttpRequest, uidb64: str, token: str) -> HttpResponse:
+    user = None
+    try:
+        pk = force_str(urlsafe_base64_decode(uidb64))
+        user = User.objects.get(pk=pk)
+    except (TypeError, ValueError, OverflowError, User.DoesNotExist):
+        user = None
+
+    if (
+        user is not None
+        and not user.is_email_verified
+        and email_verification_token.check_token(user, token)
+    ):
+        user.email_verified_at = timezone.now()
+        user.save(update_fields=["email_verified_at"])
+        messages.success(request, "Your email address is verified. You can sign in.")
+        return redirect("accounts:login")
+
+    messages.error(request, "This verification link is invalid or has expired.")
+    return redirect("accounts:login")
+
+
+@require_POST
+def resend_verification(request: HttpRequest) -> HttpResponse:
+    form = ResendVerificationForm(request.POST)
+    if form.is_valid():
+        email = form.cleaned_data["email"]
+        if throttling.verification_resend_allowed(request, email):
+            user = User.objects.filter(
+                email__iexact=email,
+                is_active=True,
+                email_verified_at__isnull=True,
+            ).first()
+            if user is not None:
+                send_verification_email(request, user)
+        messages.info(
+            request,
+            "If that address still needs verification, a new link is on its way.",
+        )
+    return redirect("accounts:verify_sent")
 
 
 @login_required
