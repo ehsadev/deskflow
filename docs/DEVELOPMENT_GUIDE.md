@@ -73,9 +73,24 @@ python manage.py generate_vapid_keys --write-env .env   # Web Push keys
 python manage.py shell
 ```
 
-There is no lint configuration in the repository yet; formatting follows the
-existing files (double quotes, `from __future__ import annotations`, explicit
-type hints on services).
+## Formatting and lint
+
+`ruff==0.17.5` is pinned in `requirements/dev.txt` and the whole tree is
+formatted with it:
+
+```bash
+python -m ruff format .           # apply
+python -m ruff format --check .   # verify (166 files formatted)
+```
+
+There is **no** Ruff configuration file yet, so both commands run with defaults
+and `python -m ruff check .` reports findings that are not enforced. Do not
+reformat unrelated files in a feature commit: run `ruff format` on the files you
+changed, and keep repository-wide reformatting in its own `style:` commit.
+
+Conventions the formatter does not express (double quotes,
+`from __future__ import annotations`, explicit type hints on services) follow
+the existing files.
 
 ## Project conventions
 

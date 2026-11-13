@@ -29,7 +29,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **148 tests, OK** (114 before Phase 12; +34 web push) |
+| Test suite | `manage.py test tests` | **156 tests, OK** (114 before Phase 12; +34 web push; +8 VAPID subject) |
 | ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
 
 ## Technology actually in use
@@ -131,8 +131,9 @@ bugs" is a statement about coverage, not a guarantee.
    `select_related`, but a regression would not fail a test.
 2. **Provider HTTP has no per-request timeout tuning or circuit breaking** beyond
    a 10-second timeout; repeated failures rely on delivery backoff.
-3. **`requirements/dev.txt` is effectively a placeholder** (no lint/format tool
-   configured). No `ruff`/`black` config exists, so style is convention-only.
+3. **No Ruff configuration.** `requirements/dev.txt` pins `ruff==0.17.5` and the
+   tree is formatted with it, but there is no `[tool.ruff]` file, so lint runs on
+   defaults and reports findings that are deliberately not addressed yet.
 4. **Membership removal does not revoke pending invitations** for the same email.
 5. **`ProjectViewSet.perform_create` does not add the creator as a lead**, while
    the HTML view does — an inconsistency between the two surfaces.
@@ -169,9 +170,9 @@ Implementation history of this version:
 
 | Commit | Message |
 |---|---|
-| `f557e9a` | `feat(project): implement DeskFlow workflow and help desk platform` |
-| `73318a9` | `test(project): cover isolation, lifecycles and notification delivery` |
-| `ffd4689` | `docs(project): document architecture, decisions and operations` |
+| `3202cf7` | `feat(notifications): complete browser web push delivery` |
+| `08f960c` | `style: apply ruff formatting across the codebase` |
+| `f955558` | `style: format the web push additions` |
 
 For the current HEAD run `git log -1 --format='%h %s'`; status and report
 updates land in their own commits, so a hash written here would be stale before
@@ -185,5 +186,5 @@ the file is read.
    that is already automated.
 3. Add password reset and login rate limiting before any internet exposure.
 4. Generate and verify the offline bundle (`scripts/export_offline_bundle.sh`).
-5. Commit or revert the pending `ruff format` pass: 46 files are modified in the
-   working tree, formatting only, not yet committed.
+5. Decide on a Ruff rule set: there is no configuration file, so lint currently
+   runs on defaults and its findings are not enforced.

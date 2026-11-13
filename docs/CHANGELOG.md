@@ -5,6 +5,19 @@ versioning is Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- **VAPID subject validation** now matches RFC 8292: `normalize_subject()`
+  accepted `http://`, which the documentation and the provider's own error
+  message both excluded. `http:` is now rejected, along with malformed
+  `mailto:` addresses (no `@`, or carrying a query/fragment) and `https:`
+  values without a host. `generate_vapid_keys --subject` uses the same
+  validator, so the command and the provider cannot disagree again.
+- Documentation reconciled with the repository: the `ruff format` pass is
+  committed (`08f960c`, `f955558`) rather than pending, `requirements/dev.txt`
+  pins `ruff==0.17.5` instead of being a placeholder, and the commit history
+  table reflects the actual recent commits.
+
 ### Added
 
 - **Web Push completed (Phase 12).** `pywebpush` 2.5.0 and its direct

@@ -15,6 +15,8 @@ from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
 
+from apps.notifications.providers.webpush import normalize_subject
+
 ENV_KEYS = (
     "WEBPUSH_VAPID_PUBLIC_KEY",
     "WEBPUSH_VAPID_PRIVATE_KEY",
@@ -51,9 +53,11 @@ class Command(BaseCommand):
 
         from cryptography.hazmat.primitives import serialization
 
-        subject = options["subject"]
-        if not subject.startswith(("mailto:", "https://", "http://")):
-            raise CommandError("--subject must start with mailto: or https:")
+        subject = options["subject"].strip()
+        if not normalize_subject(subject):
+            raise CommandError(
+                "--subject must be a mailto: or https: URI (http: is not allowed)"
+            )
 
         vapid = Vapid02()
         vapid.generate_keys()

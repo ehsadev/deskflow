@@ -51,12 +51,27 @@ def _load_webpush() -> Any | None:
 def normalize_subject(raw: str | None) -> str:
     """Return a usable VAPID `sub` claim, or an empty string.
 
-    The spec requires a `mailto:` or `https:` URI. Anything else (a bare email,
-    a placeholder, empty) is rejected here rather than deep inside pywebpush.
+    RFC 8292 requires the `sub` claim to be a `mailto:` or `https:` URI, so
+    `http:` is rejected along with bare email addresses, placeholders and empty
+    values. Validating here keeps the failure legible and stops an unusable
+    claim from reaching pywebpush, where it would surface as an opaque signing
+    error.
     """
     value = (raw or "").strip()
-    if value.startswith(("mailto:", "https://", "http://")) and len(value) > 8:
+    if not value:
+        return ""
+
+    if value.startswith("mailto:"):
+        address = value[len("mailto:") :]
+        # A path, query or fragment means this is not a plain contact address.
+        if "@" not in address or any(ch in address for ch in "?#"):
+            return ""
         return value
+
+    if value.startswith("https://"):
+        parts = urlsplit(value)
+        return value if parts.netloc else ""
+
     return ""
 
 

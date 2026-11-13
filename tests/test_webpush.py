@@ -24,10 +24,12 @@ from apps.notifications.models import (
     Channel,
     DeliveryStatus,
     EventType,
+    Notification,
+    NotificationDelivery,
     PushSubscription,
 )
 from apps.notifications.providers.registry import register_provider, reset_providers
-from apps.notifications.providers.webpush import WebPushProvider
+from apps.notifications.providers.webpush import WebPushProvider, normalize_subject
 from apps.notifications.services import notify
 
 from .factories import make_org, make_user
@@ -38,11 +40,11 @@ SUBJECT = "mailto:ops@example.com"
 ENDPOINT = "https://push.example.com/send/abc123"
 SECOND_ENDPOINT = "https://push.example.com/send/def456"
 
-PUSH_SETTINGS = dict(
-    WEBPUSH_VAPID_PUBLIC_KEY=PUBLIC_KEY,
-    WEBPUSH_VAPID_PRIVATE_KEY=PRIVATE_KEY,
-    WEBPUSH_VAPID_SUBJECT=SUBJECT,
-)
+PUSH_SETTINGS = {
+    "WEBPUSH_VAPID_PUBLIC_KEY": PUBLIC_KEY,
+    "WEBPUSH_VAPID_PRIVATE_KEY": PRIVATE_KEY,
+    "WEBPUSH_VAPID_SUBJECT": SUBJECT,
+}
 
 
 class FakeWebPushError(Exception):
@@ -600,3 +602,78 @@ class VapidKeyCommandTests(TestCase):
                 "admin@example.com",
                 stdout=io.StringIO(),
             )
+
+    def test_http_subject_is_refused(self):
+        from django.core.management.base import CommandError
+
+        with self.assertRaises(CommandError):
+            call_command(
+                "generate_vapid_keys",
+                "--subject",
+                "http://deskflow.example.com",
+                stdout=io.StringIO(),
+            )
+
+
+class VapidSubjectTests(TestCase):
+    """RFC 8292 restricts the VAPID `sub` claim to `mailto:` and `https:` URIs."""
+
+    def test_mailto_uri_is_accepted(self):
+        self.assertEqual(
+            normalize_subject("mailto:ops@example.com"), "mailto:ops@example.com"
+        )
+
+    def test_https_uri_is_accepted(self):
+        self.assertEqual(
+            normalize_subject("https://deskflow.example.com/contact"),
+            "https://deskflow.example.com/contact",
+        )
+
+    def test_surrounding_whitespace_is_ignored(self):
+        self.assertEqual(
+            normalize_subject("  mailto:ops@example.com "), "mailto:ops@example.com"
+        )
+
+    def test_http_uri_is_rejected(self):
+        # `http:` parses as a URL but is not a permitted VAPID contact URI.
+        self.assertEqual(normalize_subject("http://deskflow.example.com"), "")
+
+    def test_bare_email_is_rejected(self):
+        self.assertEqual(normalize_subject("ops@example.com"), "")
+
+    def test_empty_and_malformed_values_are_rejected(self):
+        for value in (
+            None,
+            "",
+            "   ",
+            "mailto:",
+            "mailto:ops",
+            "mailto:ops@example.com?subject=x",
+            "https://",
+            "https:/deskflow.example.com",
+            "ftp://example.com",
+            "deskflow.example.com",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_subject(value), "")
+
+    def test_provider_with_http_subject_is_unconfigured(self):
+        with mock.patch(
+            "apps.notifications.providers.webpush._load_webpush",
+            return_value=build_fake_module([]),
+        ):
+            provider = WebPushProvider(
+                public_key=PUBLIC_KEY,
+                private_key=PRIVATE_KEY,
+                subject="http://deskflow.example.com",
+            )
+
+        self.assertFalse(provider.is_configured())
+        outcome = provider.send(
+            NotificationDelivery(
+                notification=Notification(
+                    title="x", recipient_id=1, event_type="task.assigned"
+                )
+            )
+        )
+        self.assertEqual(outcome.status, DeliveryStatus.SKIPPED)
