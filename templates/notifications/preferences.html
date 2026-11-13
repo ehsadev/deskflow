@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Notification preferences — DeskFlow{% endblock %}
 
 {% block content %}
@@ -42,4 +43,48 @@
   </p>
   <button type="submit" class="btn btn-primary">Save preferences</button>
 </form>
+
+<section class="card" id="web-push-settings"
+         data-vapid-public-key="{{ vapid_public_key }}"
+         data-configured="{{ webpush_configured|yesno:'1,0' }}"
+         data-subscribe-url="{% url 'notifications:push_subscribe' %}"
+         data-unsubscribe-url="{% url 'notifications:push_unsubscribe' %}"
+         data-sw-url="{% url 'service_worker' %}"
+         data-csrf="{{ csrf_token }}">
+  <h2>Browser notifications</h2>
+  <p class="small muted">
+    Push notifications can reach you while DeskFlow is closed, as long as this
+    browser stays subscribed and your Web push preferences stay enabled above.
+    {% if active_push_subscriptions %}
+      {{ active_push_subscriptions }} browser{{ active_push_subscriptions|pluralize }} currently subscribed
+      (limit {{ max_push_subscriptions }}).
+    {% endif %}
+  </p>
+
+  {% if not webpush_configured %}
+    <p class="alert alert-error small">
+      Web push is not configured on this server. An administrator must generate
+      VAPID keys (<code>python manage.py generate_vapid_keys --write-env .env</code>)
+      before browsers can subscribe.
+    </p>
+  {% endif %}
+
+  <p class="small">Status: <strong data-push-status>Checking this browser…</strong></p>
+
+  <div class="actions">
+    <button type="button" class="btn btn-primary" data-push-enable hidden>
+      Enable browser notifications
+    </button>
+    <button type="button" class="btn btn-danger" data-push-disable hidden>
+      Disable on this browser
+    </button>
+  </div>
+
+  <p class="small muted" data-push-feedback role="status" aria-live="polite"></p>
+
+  <noscript>
+    <p class="small muted">JavaScript is required to manage browser notifications.</p>
+  </noscript>
+</section>
+<script src="{% static 'js/push.js' %}" defer></script>
 {% endblock %}

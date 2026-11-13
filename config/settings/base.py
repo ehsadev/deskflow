@@ -34,8 +34,8 @@ SECRET_KEY = env.str("DJANGO_SECRET_KEY", default="")
 if not SECRET_KEY:
     raise ImproperlyConfigured(
         "DJANGO_SECRET_KEY is not set. Copy .env.example to .env and generate a "
-        "key with: python -c \"from django.core.management.utils import "
-        "get_random_secret_key as k; print(k())\""
+        'key with: python -c "from django.core.management.utils import '
+        'get_random_secret_key as k; print(k())"'
     )
 
 DEBUG = env.bool("DJANGO_DEBUG")
@@ -130,7 +130,9 @@ AUTHENTICATION_BACKENDS = [
 ]
 
 AUTH_PASSWORD_VALIDATORS = [
-    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
+    {
+        "NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"
+    },
     {
         "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
         "OPTIONS": {"min_length": 10},
@@ -163,9 +165,7 @@ MEDIA_ROOT = BASE_DIR / "media"
 
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
-    "staticfiles": {
-        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
-    },
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
 }
 
 # --- Logging -----------------------------------------------------------------
@@ -227,7 +227,9 @@ TELEGRAM_ENABLED = env.bool("TELEGRAM_ENABLED", default=False)
 WHATSAPP_PHONE_NUMBER_ID = env.str("WHATSAPP_PHONE_NUMBER_ID", default="")
 WHATSAPP_ACCESS_TOKEN = env.str("WHATSAPP_ACCESS_TOKEN", default="")
 WHATSAPP_VERIFY_TOKEN = env.str("WHATSAPP_VERIFY_TOKEN", default="")
-WHATSAPP_TEMPLATE_NAME = env.str("WHATSAPP_TEMPLATE_NAME", default="deskflow_notification")
+WHATSAPP_TEMPLATE_NAME = env.str(
+    "WHATSAPP_TEMPLATE_NAME", default="deskflow_notification"
+)
 WHATSAPP_ENABLED = env.bool("WHATSAPP_ENABLED", default=False)
 
 WEBPUSH_VAPID_PUBLIC_KEY = env.str("WEBPUSH_VAPID_PUBLIC_KEY", default="")
@@ -236,6 +238,15 @@ WEBPUSH_VAPID_SUBJECT = env.str(
     "WEBPUSH_VAPID_SUBJECT", default="mailto:admin@example.com"
 )
 
+# Lifetime the push service keeps an undelivered message (seconds).
+WEBPUSH_TTL = env.int("WEBPUSH_TTL", default=86400)
+# A user may have several browsers/devices; bound the fan-out per delivery.
+WEBPUSH_MAX_SUBSCRIPTIONS_PER_USER = env.int(
+    "WEBPUSH_MAX_SUBSCRIPTIONS_PER_USER", default=10
+)
+
 # Notification delivery policy (bounded retries, no unbounded queues).
 NOTIFICATION_MAX_ATTEMPTS = env.int("NOTIFICATION_MAX_ATTEMPTS", default=5)
-NOTIFICATION_DISPATCH_BATCH_SIZE = env.int("NOTIFICATION_DISPATCH_BATCH_SIZE", default=50)
+NOTIFICATION_DISPATCH_BATCH_SIZE = env.int(
+    "NOTIFICATION_DISPATCH_BATCH_SIZE", default=50
+)

@@ -5,6 +5,43 @@ versioning is Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Web Push completed (Phase 12).** `pywebpush` 2.5.0 and its direct
+  dependencies are pinned, closing the last optional channel.
+- `manage.py generate_vapid_keys` — generates a VAPID pair, can write it into an
+  env file in place, and never prints the private key.
+- `static/js/sw.js` served at `/sw.js` (`Service-Worker-Allowed: /`, `no-store`):
+  renders push payloads, tolerates malformed ones, and opens only same-origin
+  URLs from `notificationclick`.
+- `static/js/push.js` + a "Browser notifications" panel on
+  `/notifications/preferences/` with permission state, enable/disable, feedback,
+  and silent re-sync of an existing subscription.
+- `WEBPUSH_TTL` and `WEBPUSH_MAX_SUBSCRIPTIONS_PER_USER` settings.
+- 34 tests in `tests/test_webpush.py`; suite is now 148 tests.
+
+### Changed
+
+- `push_subscribe` returns `200` when it updates an existing endpoint and `201`
+  when it creates one; subscriptions carry the real user agent.
+- `push_unsubscribe` accepts JSON (used by the client) as well as form posts.
+- `WebPushProvider` records `last_success_at`, isolates per-subscription
+  failures, trims oversized payloads, and validates the VAPID subject.
+
+### Security
+
+- A subscription endpoint owned by another account is refused with `403`
+  instead of being reassigned.
+- Subscription payloads are validated (https, host, length, base64url keys) and
+  capped per user.
+- Service worker URL handling prevents open redirects from push payloads.
+
+### Known limitations (added)
+
+- Real push delivery to a browser has **not** been observed: it needs a reachable
+  push service and a browser with notifications allowed. Only automated tests and
+  a stubbed in-browser flow have been run.
+
 ## [0.1.0] — 2026-11-12
 
 First working version. Built in a single session on an empty repository.
@@ -81,8 +118,8 @@ First working version. Built in a single session on an empty repository.
 
 ### Known limitations
 
-- Web Push is implemented but inactive: no `pywebpush`, no VAPID keys, no
-  service worker.
+- Web Push was implemented but inactive at this version: no `pywebpush`, no
+  VAPID keys, no service worker. (Completed under Unreleased.)
 - Telegram and WhatsApp are implemented and tested only against fake providers;
   no live credentials were available.
 - No password reset, email verification, or rate limiting.

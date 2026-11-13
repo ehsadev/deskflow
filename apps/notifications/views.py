@@ -1,14 +1,24 @@
+"""Notification views.
+
+The push subscription endpoints are the only place a browser can register a push
+capability. They are deliberately narrow: authenticated, POST-only, CSRF
+protected, validating, and scoped to the requesting user.
+"""
+
 from __future__ import annotations
 
 import json
+import re
+from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 
 from .models import (
     EXTERNAL_CHANNELS,
@@ -18,6 +28,11 @@ from .models import (
     NotificationPreference,
     PushSubscription,
 )
+
+# Push subscription key material is base64url. Reject anything that is not, so
+# garbage cannot reach the push library and turn into a confusing failure.
+_SUBSCRIPTION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,200}={0,2}$")
+_ENDPOINT_MAX_LENGTH = 500
 
 
 @login_required
@@ -56,8 +71,10 @@ def open_notification(request: HttpRequest, pk: int) -> HttpResponse:
 @login_required
 @require_POST
 def mark_all_read(request: HttpRequest) -> HttpResponse:
-    updated = Notification.objects.for_user(request.user).unread().update(
-        is_read=True, read_at=timezone.now()
+    updated = (
+        Notification.objects.for_user(request.user)
+        .unread()
+        .update(is_read=True, read_at=timezone.now())
     )
     messages.success(request, f"{updated} notification(s) marked as read.")
     return redirect("notifications:list")
@@ -110,48 +127,174 @@ def preferences(request: HttpRequest) -> HttpResponse:
             }
         )
 
+    webpush_configured = bool(
+        settings.WEBPUSH_VAPID_PUBLIC_KEY and settings.WEBPUSH_VAPID_PRIVATE_KEY
+    )
+    active_subscriptions = PushSubscription.objects.filter(
+        user=request.user, is_active=True
+    ).count()
+
     return render(
         request,
         "notifications/preferences.html",
-        {"matrix": matrix, "channels": [Channel(c).label for c in channels]},
+        {
+            "matrix": matrix,
+            "channels": [Channel(c).label for c in channels],
+            # Only the public key ever reaches the template.
+            "vapid_public_key": (
+                settings.WEBPUSH_VAPID_PUBLIC_KEY if webpush_configured else ""
+            ),
+            "webpush_configured": webpush_configured,
+            "active_push_subscriptions": active_subscriptions,
+            "max_push_subscriptions": settings.WEBPUSH_MAX_SUBSCRIPTIONS_PER_USER,
+        },
     )
+
+
+@require_GET
+def service_worker(request: HttpRequest) -> HttpResponse:
+    """Serve the service worker from `/sw.js`.
+
+    A service worker's scope is limited by its own URL, so it cannot live under
+    `/static/` if it is to control pages. Serving the file this way keeps the
+    JavaScript in `static/js/` (no build step, one source of truth) while giving
+    it root scope.
+
+    Public on purpose: the response contains no user data, and a worker fetch is
+    same-origin. It must not be cached, or a browser can keep running old code
+    after a deployment.
+    """
+    source = settings.BASE_DIR / "static" / "js" / "sw.js"
+    try:
+        body = source.read_text(encoding="utf-8")
+    except OSError:  # pragma: no cover - only if static files are missing
+        return HttpResponse(
+            "/* service worker unavailable */",
+            status=404,
+            content_type="application/javascript",
+        )
+
+    response = HttpResponse(body, content_type="application/javascript")
+    response["Service-Worker-Allowed"] = "/"
+    response["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
+
+
+def _json_object(request: HttpRequest) -> dict | None:
+    try:
+        payload = json.loads(request.body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _valid_key(value: object) -> bool:
+    return isinstance(value, str) and bool(_SUBSCRIPTION_KEY_RE.match(value))
 
 
 @login_required
 @require_POST
 def push_subscribe(request: HttpRequest) -> JsonResponse:
-    try:
-        payload = json.loads(request.body.decode("utf-8"))
-        endpoint = payload["endpoint"]
-        keys = payload["keys"]
-        p256dh = keys["p256dh"]
-        auth = keys["auth"]
-    except (ValueError, KeyError, TypeError):
+    payload = _json_object(request)
+    if payload is None:
         return JsonResponse({"detail": "invalid subscription payload"}, status=400)
 
-    if not endpoint.startswith("https://"):
+    endpoint = payload.get("endpoint")
+    keys = payload.get("keys")
+    if not isinstance(endpoint, str) or not isinstance(keys, dict):
+        return JsonResponse({"detail": "invalid subscription payload"}, status=400)
+
+    p256dh = keys.get("p256dh")
+    auth = keys.get("auth")
+    if not _valid_key(p256dh) or not _valid_key(auth):
+        return JsonResponse({"detail": "invalid subscription keys"}, status=400)
+
+    if len(endpoint) > _ENDPOINT_MAX_LENGTH:
+        return JsonResponse({"detail": "endpoint is too long"}, status=400)
+
+    parts = urlsplit(endpoint)
+    if parts.scheme != "https" or not parts.netloc:
         return JsonResponse({"detail": "endpoint must be https"}, status=400)
 
-    subscription, created = PushSubscription.objects.update_or_create(
+    existing = PushSubscription.objects.filter(endpoint=endpoint).first()
+    if existing is not None and existing.user_id != request.user.pk:
+        # One endpoint belongs to exactly one account. Taking it over would let a
+        # user hijack another user's delivery, so refuse instead of reassigning.
+        return JsonResponse(
+            {"detail": "subscription belongs to another account"}, status=403
+        )
+
+    user_agent = request.META.get("HTTP_USER_AGENT", "")[:255]
+
+    if existing is not None:
+        existing.p256dh = p256dh
+        existing.auth = auth
+        existing.user_agent = user_agent
+        existing.is_active = True
+        existing.save(
+            update_fields=[
+                "p256dh",
+                "auth",
+                "user_agent",
+                "is_active",
+                "updated_at",
+            ]
+        )
+        return JsonResponse({"id": existing.pk, "created": False}, status=200)
+
+    active_count = PushSubscription.objects.filter(
+        user=request.user, is_active=True
+    ).count()
+    if active_count >= settings.WEBPUSH_MAX_SUBSCRIPTIONS_PER_USER:
+        return JsonResponse(
+            {"detail": "too many active subscriptions for this account"}, status=400
+        )
+
+    subscription = PushSubscription.objects.create(
+        user=request.user,
         endpoint=endpoint,
-        defaults={
-            "user": request.user,
-            "p256dh": p256dh,
-            "auth": auth,
-            "user_agent": request.META.get("HTTP_USER_AGENT", "")[:255],
-            "is_active": True,
-        },
+        p256dh=p256dh,
+        auth=auth,
+        user_agent=user_agent,
     )
-    return JsonResponse({"id": subscription.pk, "created": created}, status=201)
+    return JsonResponse({"id": subscription.pk, "created": True}, status=201)
 
 
 @login_required
 @require_POST
 def push_unsubscribe(request: HttpRequest) -> HttpResponse:
-    endpoint = request.POST.get("endpoint", "")
+    """Deactivate the requesting user's subscription for one endpoint.
+
+    Accepts JSON (used by `push.js`) and form posts (used without JavaScript).
+    """
+    content_type = (request.content_type or "").lower()
+    if content_type == "application/json":
+        payload = _json_object(request)
+        if payload is None:
+            return JsonResponse({"detail": "invalid payload"}, status=400)
+        endpoint = payload.get("endpoint", "")
+    else:
+        endpoint = request.POST.get("endpoint", "")
+
+    if not isinstance(endpoint, str) or not endpoint:
+        if content_type == "application/json":
+            return JsonResponse({"detail": "endpoint is required"}, status=400)
+        messages.error(request, "No push subscription was specified.")
+        return redirect("notifications:preferences")
+
+    # Scoped to the requesting user: this can never deactivate someone else's.
     updated = PushSubscription.objects.filter(
         user=request.user, endpoint=endpoint
     ).update(is_active=False)
+
+    wants_json = content_type == "application/json" or "application/json" in (
+        request.headers.get("Accept") or ""
+    )
+    if wants_json:
+        return JsonResponse({"deactivated": updated})
+
     if updated:
-        messages.success(request, "This browser will no longer receive push notifications.")
+        messages.success(
+            request, "This browser will no longer receive push notifications."
+        )
     return redirect("notifications:preferences")

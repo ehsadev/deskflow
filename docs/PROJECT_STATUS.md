@@ -3,21 +3,21 @@
 > **Single source of truth.** If this file and any other document disagree, this
 > file is correct. Update it at the end of every phase.
 
-**Last updated:** 2026-11-12
+**Last updated:** 2026-11-13
 **Version:** 0.1.0
-**Current phase:** 16–19 in progress (see `ROADMAP.md`)
+**Current phase:** 12 complete; 16–19 in progress (see `ROADMAP.md`)
 
 ## Overall progress
 
-**81% of the phase plan**, by phase weight:
+**83% of the phase plan**, by phase weight:
 
 | Status | Weight | Phases | Contribution |
 |---|---|---|---|
-| `COMPLETED` | 1.0 | 00–11, 15 (13 phases) | 13.0 |
+| `COMPLETED` | 1.0 | 00–12, 15 (14 phases) | 14.0 |
 | `IMPLEMENTED` | 0.75 | 13, 14 | 1.5 |
-| `BLOCKED` / `IN_PROGRESS` | 0.5 | 12, 16, 17, 18, 19 | 2.5 |
+| `IN_PROGRESS` | 0.5 | 16, 17, 18, 19 | 2.0 |
 | `NOT_STARTED` | 0.0 | 20 | 0.0 |
-| **Total** | | 21 phases | **17.0 / 21 = 81%** |
+| **Total** | | 21 phases | **17.5 / 21 = 83%** |
 
 This number measures progress against the phase plan. It is **not** a measure of
 production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.md`.
@@ -29,7 +29,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **114 tests, OK** (earlier run: 110 OK, then +4 smoke tests) |
+| Test suite | `manage.py test tests` | **148 tests, OK** (114 before Phase 12; +34 web push) |
 | ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
 
 ## Technology actually in use
@@ -60,6 +60,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | 09 Dashboard and reporting | `COMPLETED` |
 | 10 Notification core | `COMPLETED` |
 | 11 Notification reliability | `COMPLETED` |
+| 12 Web Push | `COMPLETED` (automated; live delivery unverified) |
 | 15 REST API | `COMPLETED` |
 
 ## Implemented features
@@ -103,7 +104,6 @@ and a read-only activity ledger. Custom dashboard/help pages are not built.
 
 | Feature | State | What is missing |
 |---|---|---|
-| Web Push | `BLOCKED` | `pywebpush` not installed, no VAPID keys, no service worker or browser subscribe script. Provider returns `SKIPPED`. |
 | Telegram | `IMPLEMENTED` | Provider and link model complete; no bot token, so live sending is unverified. Provider tested with fakes only. |
 | WhatsApp | `IMPLEMENTED` | Template-based provider complete; no Meta account or approved template. Tested with fakes only. |
 | Custom admin | `IN_PROGRESS` | Only model administration; no operational dashboard pages, report pages, or help pages. |
@@ -113,7 +113,6 @@ and a read-only activity ledger. Custom dashboard/help pages are not built.
 ## Missing / not started
 
 - Phase 20 final review.
-- Service worker and client-side push subscription.
 - Password reset and email verification.
 - Rate limiting and account lockout.
 - Token/JWT API authentication.
@@ -180,9 +179,11 @@ the file is read.
 
 ## Immediate next steps
 
-1. Add `.gitattributes` (`* text=auto eol=lf`, `*.sh text eol=lf`).
-2. Add `assertNumQueries` to dashboard/list tests to lock in query counts.
-3. Finish Phase 12: install `pywebpush`, generate VAPID keys, ship the service
-   worker and subscribe script, verify in a browser.
-4. Add password reset and login rate limiting before any internet exposure.
-5. Generate and verify the offline bundle (`scripts/export_offline_bundle.sh`).
+1. Add `assertNumQueries` to dashboard/list tests to lock in query counts.
+2. Observe a real push delivery end to end: a public HTTPS origin (or localhost
+   with notifications allowed) and a reachable push service. Everything short of
+   that is already automated.
+3. Add password reset and login rate limiting before any internet exposure.
+4. Generate and verify the offline bundle (`scripts/export_offline_bundle.sh`).
+5. Commit or revert the pending `ruff format` pass: 46 files are modified in the
+   working tree, formatting only, not yet committed.

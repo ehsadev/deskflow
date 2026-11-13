@@ -69,6 +69,7 @@ python manage.py migrate
 python manage.py test tests               # full suite (uses PostgreSQL)
 python manage.py test tests.test_tasks -v 2         # one module
 python manage.py dispatch_notifications   # drain the notification outbox
+python manage.py generate_vapid_keys --write-env .env   # Web Push keys
 python manage.py shell
 ```
 
@@ -103,6 +104,32 @@ python manage.py makemigrations --check --dry-run
 
 Name constraints and indexes explicitly. Keep index names under 30 characters
 (PostgreSQL limit; Django raises `models.E034` otherwise).
+
+## Web Push setup
+
+`pywebpush` is pinned in `requirements/base.txt`, so a normal install already has
+the dependency. Two steps remain — keys and a browser subscription:
+
+```bash
+python manage.py generate_vapid_keys --write-env .env
+python manage.py runserver 8000
+```
+
+Sign in, open **Notifications → Preferences → Browser notifications**, and press
+**Enable browser notifications**. The browser creates a `PushSubscription`; the
+server stores it, and the channel becomes eligible for delivery.
+
+Notes:
+
+- Web Push needs a **secure context**: `http://localhost` / `http://127.0.0.1` or
+  `https://`. A LAN IP over plain HTTP will not expose `PushManager`.
+- `--write-env` updates the three `WEBPUSH_VAPID_*` lines in place and preserves
+  the rest of the file. Without it, the command prints the pair to stdout.
+- Rotating the key pair invalidates every existing subscription; users must
+  enable again.
+- `cryptography` ships binary wheels. On a machine without wheels available the
+  install needs a compiler, so generate the offline wheelhouse on the target
+  platform rather than assuming a portable build.
 
 ## Adding a notification channel
 

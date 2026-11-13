@@ -12,8 +12,13 @@ from django.conf.urls.static import static
 from django.contrib import admin
 from django.urls import include, path
 
+from apps.notifications.views import service_worker
+
 urlpatterns = [
     path("admin/", admin.site.urls),
+    # A service worker controls only the paths below its own URL, so it must be
+    # served from the root. The source file stays in static/js/sw.js.
+    path("sw.js", service_worker, name="service_worker"),
     path("", include("apps.core.urls", namespace="core")),
     path("accounts/", include("apps.accounts.urls", namespace="accounts")),
     path("", include("apps.organizations.urls", namespace="organizations")),

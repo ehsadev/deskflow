@@ -18,7 +18,7 @@ recorded as `SKIPPED` and business operations continue unaffected.
 | In-app notifications | Full functionality |
 | Activity history, dashboards | Full functionality |
 | REST API | Full functionality |
-| Web Push / Telegram / WhatsApp | Deliveries marked `SKIPPED`; rows retained |
+| Web Push / Telegram / WhatsApp | `SKIPPED` when unconfigured; if configured, attempts fail and retry with backoff, ending `FAILED`; rows retained |
 | `pip install` | Only from a prepared wheelhouse |
 
 ## 1. Python dependencies
@@ -91,8 +91,33 @@ Backups are git-ignored. They contain user data and must be handled accordingly.
 | psycopg[binary] | 3.3.9 | PostgreSQL driver (psycopg 3) |
 | django-environ | 0.14.0 | Environment configuration |
 | uvicorn[standard] | 0.54.0 | ASGI server |
+| pywebpush | 2.5.0 | Web Push payload encryption + VAPID signing |
+| py-vapid | 1.9.6 | VAPID key generation and JWT signing |
+| http-ece | 1.2.1 | RFC 8188 content encoding |
+| cryptography | 50.0.2 | Elliptic-curve primitives (binary wheel) |
+| requests | 2.34.2 | HTTP transport used by `pywebpush` |
+| aiohttp | 3.14.5 | Declared by `pywebpush`; not used on our code path |
 
-Optional, not installed: `pywebpush` (Web Push only).
+Transitive packages pulled in by the above (not pinned individually): `cffi`,
+`pycparser`, `certifi`, `charset-normalizer`, `urllib3`, `multidict`, `yarl`,
+`frozenlist`, `aiosignal`, `attrs`, `propcache`, `aiohappyeyeballs`.
+
+`cryptography` and `cffi` are compiled wheels. A wheelhouse must be generated on
+the same OS and architecture as the offline machine.
+
+### Web Push offline
+
+With VAPID keys present and a user subscribed, the dispatcher will try to reach
+the browser's push service, fail with a connection error, and schedule retries
+until the delivery becomes `FAILED`. Nothing is lost: the notification and its
+delivery rows stay queryable. With no keys the delivery is `SKIPPED` immediately,
+which is the quieter and preferable default for a machine that is offline.
+
+Generate keys offline at any time — no network is needed:
+
+```bash
+python manage.py generate_vapid_keys --write-env .env
+```
 
 ## 5. Environment variables
 

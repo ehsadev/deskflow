@@ -94,7 +94,41 @@ See `tests/test_organizations.py`, `tests/test_tasks.py`,
   to a default.
 - Telegram/WhatsApp tokens and VAPID keys are read from the environment only.
   No integration credential is ever sent to the browser or logged.
+- `manage.py generate_vapid_keys --write-env` writes the private key to a file
+  and prints only the public key; the private key never appears in terminal
+  output, so it cannot reach a log or a transcript.
 - `manage.py check --deploy` is part of the production checklist.
+
+## Web Push
+
+A push subscription is a **capability URL**: whoever holds the endpoint and keys
+can trigger notifications in that browser. Three rules follow from that.
+
+1. **Ownership is enforced, not taken over.** `push_subscribe` looks up the
+   endpoint first. If it belongs to another account the request is refused with
+   `403`; it is never reassigned. Taking it over would divert another user's
+   notifications to the attacker's browser.
+2. **The endpoints are narrow.** Authentication, POST-only, CSRF-protected,
+   shape-validated, `https`-only endpoints, base64url keys, a per-user cap, and
+   deactivation scoped to `user=request.user`.
+3. **Data flows one way.** Only `WEBPUSH_VAPID_PUBLIC_KEY` reaches a page. The
+   private key stays in settings, and the provider records only a subscription id
+   and HTTP status on failure — never the endpoint or the push service's body.
+
+**Open-redirect protection.** The notification URL is untrusted input rendered
+into a privileged browser surface. `sw.js` resolves it against
+`self.location.origin` and discards anything that is not same-origin `http(s)`,
+falling back to `/notifications/`. `notificationclick` only focuses clients on
+the same origin and only calls `openWindow` with the sanitised path.
+
+**Service worker headers.** `/sw.js` is public (it contains no user data) and is
+served with `Service-Worker-Allowed: /` and `Cache-Control: no-store`, so a
+deployment cannot leave a browser running stale worker code.
+
+**Limitations.** Web Push requires a secure context. A `denied` browser
+permission cannot be undone by the application; the UI says so instead of
+re-prompting. Real delivery requires a reachable push service, which the test
+suite deliberately never contacts.
 
 ## Logging and privacy
 

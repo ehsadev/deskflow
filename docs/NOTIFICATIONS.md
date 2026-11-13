@@ -32,7 +32,7 @@ Idempotency comes from `unique_delivery_per_notification_channel`.
 | Channel | Status | Requirement to deliver |
 |---|---|---|
 | In-app | `TESTED` | Always available; the notification row is the message |
-| Web Push | `IMPLEMENTED`, not activated | VAPID keys **and** `pywebpush` installed |
+| Web Push | `COMPLETED` (automated) | VAPID keys **and** `pywebpush` installed, plus an active browser subscription |
 | Telegram | `IMPLEMENTED`, not activated | `TELEGRAM_BOT_TOKEN` + verified link |
 | WhatsApp | `IMPLEMENTED`, not activated | Phone number id, access token, approved template, verified opt-in |
 
@@ -102,20 +102,93 @@ platform rule, not an implementation shortcut. Requires a Meta business account
 and an approved template.
 
 ### Web Push
-Uses `pywebpush` if installed, VAPID keys from the environment, and the user's
-active subscriptions. 404/410 deactivates the subscription. Without the library
-or keys, `is_configured()` is false and deliveries are `SKIPPED`.
 
-To activate:
+Implements the browser Web Push protocol end to end on the server side, plus the
+browser half (service worker + client script) that was previously missing.
 
-```bash
-pip install pywebpush      # then pin it in requirements/base.txt
-# generate VAPID keys, set WEBPUSH_VAPID_PUBLIC_KEY / _PRIVATE_KEY / _SUBJECT
+**Payload** — `WebPushProvider._payload()` sends JSON:
+
+```json
+{ "title": "…", "body": "…", "url": "/tasks/12/", "notification_id": 42 }
 ```
 
-Browser registration endpoint: `POST /notifications/push/subscribe/` with
-`{"endpoint": "...", "keys": {"p256dh": "...", "auth": "..."}}`. The service
-worker and client-side subscription script are **not** included yet.
+Title and body are truncated, and the payload is re-trimmed if it would exceed
+3 KiB, because push services reject oversized messages with a permanent 413.
+
+**Provider behaviour**
+
+- `is_configured()` is false when the key pair, a valid subject (`mailto:` or
+  `https:`), or `pywebpush` is missing → the dispatcher records `SKIPPED`.
+- Every active subscription for the recipient is attempted independently. A
+  failure on one endpoint does not stop the others.
+- HTTP 404/410 marks that subscription `is_active=False`; it is not retried.
+  Other failures leave it active so a transient outage can recover.
+- A successful send stamps `last_success_at`.
+- Error text records the subscription id and HTTP status only — never the
+  endpoint (a capability URL) or the push service's response body.
+
+**Endpoints**
+
+| Endpoint | Body | Result |
+|---|---|---|
+| `POST /notifications/push/subscribe/` | `{"endpoint": "https://…", "keys": {"p256dh": "…", "auth": "…"}}` | `201` created, `200` updated |
+| `POST /notifications/push/unsubscribe/` | `{"endpoint": "https://…"}` (JSON, or `endpoint` form field) | `{"deactivated": 0|1}` |
+
+Both require authentication and a POST. Validation: endpoint must be `https`
+with a host and ≤ 500 characters; keys must be base64url; a payload of the wrong
+shape returns `400`. An endpoint already owned by another account returns `403`
+rather than being reassigned, and a user is limited to
+`WEBPUSH_MAX_SUBSCRIPTIONS_PER_USER` (default 10) active subscriptions.
+
+**Service worker** — `static/js/sw.js`, served at `/sw.js` by
+`apps.notifications.views.service_worker`.
+
+A service worker's scope is bounded by its own URL, so it cannot live under
+`/static/` and still control pages. The view serves the file from the static
+directory with `Service-Worker-Allowed: /` and `Cache-Control: no-store`, which
+keeps one source of truth and avoids a build step.
+
+- `push` → parses JSON, falls back to plain text, then to a default message;
+  shows a notification tagged `deskflow-<notification_id>`.
+- `notificationclick` → focuses an existing same-origin window and navigates it,
+  otherwise opens one.
+- `safeUrl()` reduces every URL to a same-origin path; absolute, scheme-relative,
+  `javascript:` and `data:` values fall back to `/notifications/`.
+
+**Browser client** — `static/js/push.js`, loaded on the preferences page.
+
+Registers the worker, reports capability and permission state, requests
+permission **only** on an explicit click, converts the VAPID public key from
+base64url to `applicationServerKey`, creates the `PushSubscription`, and POSTs
+it with `X-CSRFToken`. Disabling POSTs the endpoint and then calls
+`subscription.unsubscribe()`. On load with permission already granted it
+re-uploads the existing subscription so the server and browser cannot drift.
+A module-level guard prevents duplicate handler binding if the script is
+included twice, and the permission prompt is never re-triggered automatically.
+
+**Configuration**
+
+```bash
+python manage.py generate_vapid_keys --write-env .env
+```
+
+```env
+WEBPUSH_VAPID_PUBLIC_KEY=<87-char base64url>
+WEBPUSH_VAPID_PRIVATE_KEY=<43-char base64url>
+WEBPUSH_VAPID_SUBJECT=mailto:admin@example.com
+WEBPUSH_TTL=86400
+WEBPUSH_MAX_SUBSCRIPTIONS_PER_USER=10
+```
+
+Only the public key is rendered into a page. The private key is read in
+`providers/webpush.py` and passed to `pywebpush`; it is never in a template, an
+API response, a payload, or a log line. Rotating the pair invalidates every
+existing browser subscription.
+
+**Requirements** — `pywebpush==2.5.0` with its direct dependencies pinned in
+`requirements/base.txt`. Web Push requires a secure context: `https://` or
+`http://localhost`. A real subscription endpoint (FCM, Mozilla autopush, …) is
+only reachable with internet access.
 
 ## Offline behaviour
 
@@ -136,3 +209,16 @@ uniqueness, channel resolution with verified/unverified links, preference
 opt-out, `SKIPPED` for unconfigured providers, success, transient retry with
 backoff, exhaustion to `FAILED`, non-retryable failure, no duplicate sends,
 provider exceptions not aborting the batch, and recipient scoping of the UI.
+
+`tests/test_webpush.py` (34 tests) covers: the subscription endpoints
+(anonymous, authentication, payload validation, non-https rejection, ownership,
+limit, per-user unsubscribe, GET rejected), `/sw.js` serving and headers, the
+public key being rendered while the private key never is, the unconfigured page,
+the provider (missing keys, missing library, invalid subject, no subscription,
+payload contents, 404/410 deactivation, one dead endpoint among several,
+unexpected exceptions, no endpoint leakage in errors), dispatcher integration
+(`SENT`/`SKIPPED`), and the VAPID command (writes an env file, replaces stale
+values, never prints the private key).
+
+No test contacts a push service: `pywebpush` is replaced through the provider's
+`_load_webpush` seam.

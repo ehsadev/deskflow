@@ -21,28 +21,27 @@ activation is missing.
 | 09 | Dashboard and reporting | `COMPLETED` | Scoped aggregates, fixed query count |
 | 10 | Notification core | `COMPLETED` | Channel-independent models, preferences, event helpers |
 | 11 | Notification reliability | `COMPLETED` | Outbox, per-delivery status, bounded retry, idempotency, dispatcher |
-| 12 | Web Push | `BLOCKED` | Provider + subscription endpoint implemented; `pywebpush` and VAPID keys absent, service worker not written |
+| 12 | Web Push | `COMPLETED` | `pywebpush` pinned, VAPID command + keys, service worker at `/sw.js`, browser client and preferences panel, 34 tests. Real browser delivery still unobserved (needs a live push service) |
 | 13 | Telegram | `IMPLEMENTED` | Provider, token config, verified links, mocked-testable transport; no live credentials |
 | 14 | WhatsApp | `IMPLEMENTED` | Template-based provider, opt-in enforcement; no Meta account or approved template |
 | 15 | REST API | `COMPLETED` | v1, session auth, tenant-scoped viewsets, transitions, tests |
 | 16 | Custom Django admin | `IN_PROGRESS` | Useful list displays, filters, search, read-only activity, inlines. Custom dashboard/video pages not built |
-| 17 | Advanced testing and performance | `IN_PROGRESS` | 114 tests; no load or query-count measurement yet |
+| 17 | Advanced testing and performance | `IN_PROGRESS` | 148 tests; no load or query-count measurement yet |
 | 18 | Production readiness | `IN_PROGRESS` | Production settings and checklist written; never deployed or rehearsed |
 | 19 | Offline development | `IN_PROGRESS` | Docs + scripts written; bundle not yet generated and proven |
 | 20 | Final review | `NOT_STARTED` | |
 
 ## Immediate next steps (in order)
 
-1. **Close out Phase 12 properly**: add `pywebpush` (pinned), generate VAPID keys,
-   write the service worker and the browser subscribe script, then test
-   end-to-end in a real browser over HTTPS/localhost.
-2. **Phase 17 measurement**: use `assertNumQueries` on dashboard and list views to
+1. **Phase 17 measurement**: use `assertNumQueries` on dashboard and list views to
    lock in query counts and prevent N+1 regressions.
-3. **Phase 16**: custom admin dashboard with operational aggregates; decide
+2. **Phase 16**: custom admin dashboard with operational aggregates; decide
    whether "embedded local video" help pages are still wanted.
-4. **Authentication hardening**: password reset, optional email verification, and
+3. **Authentication hardening**: password reset, optional email verification, and
    rate limiting (`django-axes` or proxy-level) before any internet exposure.
-5. **Phase 19**: actually generate and verify the offline bundle on this machine.
+4. **Phase 19**: actually generate and verify the offline bundle on this machine.
+5. **Web Push live check**: deliver a real notification to a subscribed browser on
+   a secure origin. The code path is tested; the push-service round trip is not.
 
 ## Deliberately deferred (with reason)
 
