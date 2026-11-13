@@ -10,9 +10,15 @@ Register ──► account (no organization)
                   └─ accept invitation ──► membership with invited role
 ```
 
-Registration deliberately grants no data access. A user with no membership sees
-an empty state and cannot reach any tenant page: `organization_required` raises
-`PermissionDenied` when no organization is active.
+Registration deliberately grants no data access. A user with no membership
+cannot reach any tenant page: `organization_required` redirects them to the
+organization list, which offers both "create one" and "wait for an invitation".
+
+The redirect is intentional. An earlier version raised `PermissionDenied` here,
+which produced a bare 403 page immediately after signup — technically correct
+and practically a dead end, since the user had done nothing wrong and the page
+could not tell them what to do. Isolation is unchanged: with no membership there
+is no tenant data to scope to in the first place.
 
 ## 2. Organization selection
 

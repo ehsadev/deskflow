@@ -191,7 +191,9 @@ class InvitationTests(TestCase):
         )
         self.client.force_login(owner_of_nothing)
         response = self.client.get(
-            reverse("organizations:accept_invitation", kwargs={"token": invitation.token})
+            reverse(
+                "organizations:accept_invitation", kwargs={"token": invitation.token}
+            )
         )
         self.assertEqual(response.status_code, 403)
 
@@ -275,10 +277,15 @@ class MiddlewareTests(TestCase):
         )
         self.assertEqual(response.status_code, 404)
 
-    def test_no_membership_yields_no_active_organization(self):
+    def test_user_without_membership_is_sent_to_organization_list(self):
+        """A brand-new account must not hit a dead-end 403 on the dashboard."""
         user = make_user("lonely@example.com")
         self.client.force_login(user)
 
         response = self.client.get(reverse("dashboard:index"))
-        self.assertEqual(response.status_code, 403)
+        self.assertRedirects(response, reverse("organizations:list"))
         self.assertIsNone(self.client.session.get(SESSION_KEY))
+
+        # And the destination is reachable, unlike the dashboard.
+        listing = self.client.get(reverse("organizations:list"))
+        self.assertEqual(listing.status_code, 200)

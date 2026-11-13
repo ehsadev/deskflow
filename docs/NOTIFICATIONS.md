@@ -77,6 +77,7 @@ supervisor loop. There is no built-in scheduler, and none is pretended.
 ```python
 class NotificationProvider(Protocol):
     channel: str
+
     def is_configured(self) -> bool: ...
     def send(self, delivery: NotificationDelivery) -> DeliveryOutcome: ...
 ```

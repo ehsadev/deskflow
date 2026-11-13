@@ -51,7 +51,8 @@ unique constraint, two role CHECK constraints, one membership index.
 - last owner cannot be removed; removal deactivates and preserves the row;
   self-removal refused
 - middleware: first membership becomes active; switching requires membership
-  (foreign slug → 404); a user with no membership gets 403 and no session key
+  (foreign slug → 404); a user with no membership is redirected to the
+  organization list and has no session key
 
 ```
 Ran 114 tests in ~90s
@@ -66,6 +67,18 @@ OK
   `select_for_update`, so concurrent accepts cannot double-consume.
 - Role escalation is constrained: only an owner may grant or modify owner.
 - Foreign organization slugs return 404 from the switch view.
+
+## Correction applied after Phase 15
+
+The original `organization_required` raised `PermissionDenied` for a signed-in
+user with no membership. That was correct for authorization but wrong for the
+product: a freshly registered account was sent to `/dashboard/` and shown a bare
+403 with no way forward. It now redirects to the organization list. The test that
+asserted the 403 was updated to assert the redirect plus a reachable
+destination (`test_user_without_membership_is_sent_to_organization_list`).
+
+No isolation property changed: with no membership there is no tenant data in
+scope either way.
 
 ## Limitations
 

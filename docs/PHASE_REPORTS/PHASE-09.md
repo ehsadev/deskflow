@@ -35,7 +35,8 @@ which is logged as technical debt.
 - `tests/test_smoke_pages.py` renders `/dashboard/` for a user with an
   organization, a project, a task, and a ticket: **200**
 - `tests/test_organizations.py::MiddlewareTests` asserts the dashboard is the
-  landing page after login and that a user with no membership receives **403**
+  landing page after login and that a user with no membership is redirected to
+  the organization list (see the correction note in PHASE-03)
 - `/dashboard/` as an anonymous visitor returns **302** to
   `/accounts/login/?next=/dashboard/` (verified with `curl` against Uvicorn)
 

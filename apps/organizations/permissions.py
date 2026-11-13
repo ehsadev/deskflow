@@ -17,6 +17,7 @@ from typing import Any
 from django.contrib.auth.views import redirect_to_login
 from django.core.exceptions import PermissionDenied
 from django.http import HttpRequest, HttpResponse
+from django.shortcuts import redirect
 
 from .models import Membership, Organization
 from .roles import Role, role_at_least
@@ -52,8 +53,17 @@ def require_role(membership: Membership | None, minimum: str) -> Membership:
 # --- View decorators ---------------------------------------------------------
 
 
-def organization_required(view: Callable[..., HttpResponse]) -> Callable[..., HttpResponse]:
-    """Require an active organization context on the request."""
+def organization_required(
+    view: Callable[..., HttpResponse],
+) -> Callable[..., HttpResponse]:
+    """Require an active organization context on the request.
+
+    A signed-in user with no active membership is not an attacker: it is a new
+    account that has not created or joined an organization yet. Sending them to
+    the organization list (which offers both paths) is correct; a bare 403 there
+    is a dead end. Isolation is unaffected, because until a membership exists
+    there is no tenant data to scope to.
+    """
 
     @wraps(view)
     def _wrapped(request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
@@ -62,13 +72,15 @@ def organization_required(view: Callable[..., HttpResponse]) -> Callable[..., Ht
         organization = getattr(request, "organization", None)
         membership = getattr(request, "membership", None)
         if organization is None or membership is None:
-            raise PermissionDenied("No active organization is selected.")
+            return redirect("organizations:list")
         return view(request, *args, **kwargs)
 
     return _wrapped
 
 
-def role_required(minimum: str) -> Callable[[Callable[..., HttpResponse]], Callable[..., HttpResponse]]:
+def role_required(
+    minimum: str,
+) -> Callable[[Callable[..., HttpResponse]], Callable[..., HttpResponse]]:
     """Require at least `minimum` role in the active organization."""
 
     def decorator(view: Callable[..., HttpResponse]) -> Callable[..., HttpResponse]:
@@ -86,9 +98,11 @@ def role_required(minimum: str) -> Callable[[Callable[..., HttpResponse]], Calla
 
 def is_organization_member(user: Any, organization_id: int) -> bool:
     """Cheap membership probe for object-level API checks."""
-    return Membership.objects.active().filter(
-        user=user, organization_id=organization_id
-    ).exists()
+    return (
+        Membership.objects.active()
+        .filter(user=user, organization_id=organization_id)
+        .exists()
+    )
 
 
 __all__ = [

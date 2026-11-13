@@ -37,9 +37,12 @@ def register(request: HttpRequest) -> HttpResponse:
             login(request, user, backend="apps.accounts.backends.EmailBackend")
             messages.success(
                 request,
-                "Your account has been created. Ask an administrator to add you to an organization.",
+                "Your account has been created. Create an organization to get "
+                "started, or ask a colleague to invite you to theirs.",
             )
-            return redirect("core:home")
+            # A new account has no organization yet; send it where that can be
+            # resolved instead of to the dashboard, which needs one.
+            return redirect("organizations:list")
     else:
         form = RegistrationForm()
 

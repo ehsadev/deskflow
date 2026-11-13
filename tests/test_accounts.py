@@ -23,7 +23,9 @@ class UserModelTests(TestCase):
         self.assertEqual(user.display_name, "someone")
 
     def test_superuser_has_staff_and_superuser_flags(self):
-        user = User.objects.create_superuser(email="root@example.com", password=PASSWORD)
+        user = User.objects.create_superuser(
+            email="root@example.com", password=PASSWORD
+        )
         self.assertTrue(user.is_staff)
         self.assertTrue(user.is_superuser)
 
@@ -46,7 +48,9 @@ class AuthenticationTests(TestCase):
     def test_inactive_user_cannot_authenticate(self):
         self.user.is_active = False
         self.user.save(update_fields=["is_active"])
-        self.assertIsNone(authenticate(username="member@example.com", password=PASSWORD))
+        self.assertIsNone(
+            authenticate(username="member@example.com", password=PASSWORD)
+        )
 
     def test_login_view_authenticates_and_redirects(self):
         response = self.client.post(
@@ -71,6 +75,8 @@ class RegistrationTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertTrue(User.objects.filter(email="new@example.com").exists())
         self.assertIn("_auth_user_id", self.client.session)
+        # No organization yet, so the user is sent somewhere they can create one.
+        self.assertRedirects(response, reverse("organizations:list"))
 
     def test_duplicate_email_is_rejected(self):
         make_user("taken@example.com")
@@ -131,9 +137,7 @@ class ProfileTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password("another-long-passphrase"))
-        self.assertEqual(
-            int(self.client.session["_auth_user_id"]), self.user.pk
-        )
+        self.assertEqual(int(self.client.session["_auth_user_id"]), self.user.pk)
 
 
 class HealthCheckTests(TestCase):

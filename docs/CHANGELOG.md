@@ -71,6 +71,14 @@ First working version. Built in a single session on an empty repository.
   deployment, and offline documentation; six ADRs; four runbooks.
 - 114 automated tests.
 
+### Fixed
+
+- A newly registered account was redirected to `/dashboard/` and shown a bare
+  **403**, because no organization was active yet. `organization_required` now
+  redirects such users to the organization list (create or await an invitation),
+  and registration lands there directly. Isolation is unchanged — there is no
+  tenant data to scope to without a membership.
+
 ### Known limitations
 
 - Web Push is implemented but inactive: no `pywebpush`, no VAPID keys, no
