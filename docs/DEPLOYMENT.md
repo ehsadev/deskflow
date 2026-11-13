@@ -54,6 +54,14 @@ It enforces:
 | `DJANGO_LOGIN_FAILURE_WINDOW` | no | Counting window in seconds; default 900 |
 | `DJANGO_LOGIN_LOCKOUT_DURATION` | no | Temporary lockout in seconds; default 900 |
 | `DJANGO_LOGIN_TRUST_X_FORWARDED_FOR` | no | Set to `True` only behind a proxy that overwrites the header; default `False` |
+| `DJANGO_EMAIL_HOST` | yes | SMTP host used for password recovery |
+| `DJANGO_EMAIL_PORT` | no | Default 587 |
+| `DJANGO_EMAIL_HOST_USER` | yes | SMTP username |
+| `DJANGO_EMAIL_HOST_PASSWORD` | yes | SMTP password; keep it in the environment, never in a file in the repository |
+| `DJANGO_EMAIL_USE_TLS` | no | Default `True`; set `False` when using implicit TLS |
+| `DJANGO_EMAIL_USE_SSL` | no | Default `False`; mutually exclusive with STARTTLS |
+| `DJANGO_DEFAULT_FROM_EMAIL` | no | Sender address; default `DeskFlow <no-reply@deskflow.local>` |
+| `DJANGO_PASSWORD_RESET_TIMEOUT` | no | Reset link lifetime in seconds; default 86400 |
 
 Generate the key with:
 
@@ -80,6 +88,19 @@ uvicorn config.asgi:application --host 127.0.0.1 --port 8000 --workers 4
 - Run migrations as a discrete step (not on every application start) so a
   failure is visible and rollback is deliberate.
 - Backups: `scripts/backup_db.sh` (see `RUNBOOKS/DATABASE_BACKUP.md`).
+
+## Email
+
+Password recovery is the only feature that sends mail, and it needs a working
+SMTP relay in production. Set `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`,
+`DJANGO_EMAIL_HOST_USER`, `DJANGO_EMAIL_HOST_PASSWORD`, and
+`DJANGO_DEFAULT_FROM_EMAIL`. Use either STARTTLS (`DJANGO_EMAIL_USE_TLS=True`,
+the default) or implicit TLS (`DJANGO_EMAIL_USE_SSL=True`), never both.
+Sending is bounded by `DJANGO_EMAIL_TIMEOUT` (10 seconds).
+
+If mail cannot be delivered, the reset request still returns the same page; the
+failure is logged server-side and never discloses whether the address exists.
+Verify a real message to a real mailbox before announcing password recovery.
 
 ## Notification dispatcher
 

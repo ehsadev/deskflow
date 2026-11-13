@@ -3,7 +3,14 @@ from __future__ import annotations
 from django.contrib import messages
 from django.contrib.auth import login, update_session_auth_hash
 from django.contrib.auth.decorators import login_required
-from django.contrib.auth.views import LoginView, LogoutView
+from django.contrib.auth.views import (
+    LoginView,
+    LogoutView,
+    PasswordResetCompleteView,
+    PasswordResetConfirmView,
+    PasswordResetDoneView,
+    PasswordResetView,
+)
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse_lazy
@@ -24,6 +31,38 @@ class DeskFlowLoginView(LoginView):
 
 class DeskFlowLogoutView(LogoutView):
     next_page = reverse_lazy("accounts:login")
+
+
+class DeskFlowPasswordResetView(PasswordResetView):
+    """Request a reset link.
+
+    The response is the same redirect whether or not the address exists; the
+    stock form only sends mail for an active account with a usable password.
+    """
+
+    template_name = "accounts/password_reset_form.html"
+    email_template_name = "accounts/password_reset_email.txt"
+    subject_template_name = "accounts/password_reset_subject.txt"
+    success_url = reverse_lazy("accounts:password_reset_done")
+
+
+class DeskFlowPasswordResetDoneView(PasswordResetDoneView):
+    template_name = "accounts/password_reset_done.html"
+
+
+class DeskFlowPasswordResetConfirmView(PasswordResetConfirmView):
+    """Set a new password from a single-use, expiring token.
+
+    Completing the reset changes the password hash, which invalidates every
+    other session through Django's session auth hash check.
+    """
+
+    template_name = "accounts/password_reset_confirm.html"
+    success_url = reverse_lazy("accounts:password_reset_complete")
+
+
+class DeskFlowPasswordResetCompleteView(PasswordResetCompleteView):
+    template_name = "accounts/password_reset_complete.html"
 
 
 def register(request: HttpRequest) -> HttpResponse:

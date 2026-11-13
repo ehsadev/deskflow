@@ -29,7 +29,6 @@ ordinary web risks (CSRF, XSS, credential leakage).
 |---|---|---|
 | Multi-factor authentication | `DEFERRED` | Not required by current scope |
 | Email verification on registration | `DEFERRED` | Registration alone grants no data access |
-| Password reset flow | `DEFERRED` | Needs an SMTP backend; console backend is used locally |
 
 ### Login abuse protection
 
@@ -59,6 +58,28 @@ limit.
 Distributed credential stuffing from many addresses is **not** solved by
 per-IP counters alone. Keep a rate limit at the reverse proxy/CDN as the outer
 layer; the application limit is the second one.
+
+### Password recovery
+
+`/accounts/password-reset/` uses Django's own `PasswordResetView`,
+`PasswordResetConfirmView`, and token generator; nothing is hand-rolled.
+
+- The request form answers with the same redirect whether or not the address
+  exists, and mail is only generated for active accounts with a usable
+  password.
+- Tokens are single-use: the token hash covers the password and last-login
+  state, so completing a reset invalidates the link. They expire after 24 hours
+  (`DJANGO_PASSWORD_RESET_TIMEOUT`).
+- The `SetPasswordForm` runs the same `AUTH_PASSWORD_VALIDATORS` as the rest of
+  the application.
+- Completing a reset changes the password hash, which makes Django flush every
+  other session through its session auth hash check. The new password must then
+  be used to sign in.
+- The token is stored in the session and the browser is redirected to a
+  token-free URL, so it is not sent in a `Referer` header or rendered into the
+  page.
+- Production sends mail through the SMTP settings in `DEPLOYMENT.md`; the
+  development backend prints to the console.
 
 ## Authorization
 
