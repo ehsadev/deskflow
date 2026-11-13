@@ -3,3 +3,4 @@
 # Development-only tooling. Kept separate so production images can install
 # base.txt alone. DeskFlow uses Django's built-in test runner, so no test
 # framework extra is required.
+ruff==0.17.5

@@ -24,7 +24,9 @@ task_comments = views.TaskViewSet.as_view({"get": "comments", "post": "comments"
 task_transition = views.TaskViewSet.as_view({"post": "transition"})
 task_assign = views.TaskViewSet.as_view({"post": "assign"})
 ticket_list = views.TicketViewSet.as_view({"get": "list", "post": "create"})
-ticket_detail = views.TicketViewSet.as_view({"get": "retrieve", "patch": "partial_update"})
+ticket_detail = views.TicketViewSet.as_view(
+    {"get": "retrieve", "patch": "partial_update"}
+)
 ticket_transition = views.TicketViewSet.as_view({"post": "transition"})
 notification_list = views.NotificationViewSet.as_view({"get": "list"})
 notification_detail = views.NotificationViewSet.as_view({"get": "retrieve"})
@@ -39,7 +41,9 @@ urlpatterns = [
         name="membership-list",
     ),
     path("organizations/<slug:org_slug>/teams/", team_list, name="team-list"),
-    path("organizations/<slug:org_slug>/teams/<int:pk>/", team_detail, name="team-detail"),
+    path(
+        "organizations/<slug:org_slug>/teams/<int:pk>/", team_detail, name="team-detail"
+    ),
     path("organizations/<slug:org_slug>/projects/", project_list, name="project-list"),
     path(
         "organizations/<slug:org_slug>/projects/<int:pk>/",
@@ -47,7 +51,9 @@ urlpatterns = [
         name="project-detail",
     ),
     path("organizations/<slug:org_slug>/tasks/", task_list, name="task-list"),
-    path("organizations/<slug:org_slug>/tasks/<int:pk>/", task_detail, name="task-detail"),
+    path(
+        "organizations/<slug:org_slug>/tasks/<int:pk>/", task_detail, name="task-detail"
+    ),
     path(
         "organizations/<slug:org_slug>/tasks/<int:pk>/comments/",
         task_comments,

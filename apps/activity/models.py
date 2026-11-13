@@ -47,7 +47,11 @@ class Activity(TimeStampedModel):
     verb = models.CharField(max_length=32, choices=ActivityVerb.choices)
     summary = models.CharField(max_length=255)
     task = models.ForeignKey(
-        "tasks.Task", null=True, blank=True, on_delete=models.CASCADE, related_name="activities"
+        "tasks.Task",
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="activities",
     )
     ticket = models.ForeignKey(
         "tickets.Ticket",
@@ -69,9 +73,15 @@ class Activity(TimeStampedModel):
         verbose_name_plural = "activity"
         ordering = ["-created_at"]
         indexes = [
-            models.Index(fields=["organization", "-created_at"], name="activity_org_created_idx"),
-            models.Index(fields=["task", "-created_at"], name="activity_task_created_idx"),
-            models.Index(fields=["ticket", "-created_at"], name="activity_ticket_created_idx"),
+            models.Index(
+                fields=["organization", "-created_at"], name="activity_org_created_idx"
+            ),
+            models.Index(
+                fields=["task", "-created_at"], name="activity_task_created_idx"
+            ),
+            models.Index(
+                fields=["ticket", "-created_at"], name="activity_ticket_created_idx"
+            ),
         ]
         constraints = [
             models.CheckConstraint(
@@ -98,7 +108,11 @@ class Comment(TimeStampedModel):
     )
     body = models.TextField()
     task = models.ForeignKey(
-        "tasks.Task", null=True, blank=True, on_delete=models.CASCADE, related_name="comments"
+        "tasks.Task",
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="comments",
     )
     ticket = models.ForeignKey(
         "tickets.Ticket",
@@ -111,8 +125,12 @@ class Comment(TimeStampedModel):
     class Meta:
         ordering = ["created_at"]
         indexes = [
-            models.Index(fields=["task", "created_at"], name="comment_task_created_idx"),
-            models.Index(fields=["ticket", "created_at"], name="comment_ticket_created_idx"),
+            models.Index(
+                fields=["task", "created_at"], name="comment_task_created_idx"
+            ),
+            models.Index(
+                fields=["ticket", "created_at"], name="comment_ticket_created_idx"
+            ),
         ]
         constraints = [
             models.CheckConstraint(

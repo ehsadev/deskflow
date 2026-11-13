@@ -62,7 +62,10 @@ class Task(TimeStampedModel):
     title = models.CharField(max_length=200)
     description = models.TextField(blank=True)
     status = models.CharField(
-        max_length=16, choices=TaskStatus.choices, default=TaskStatus.BACKLOG, db_index=True
+        max_length=16,
+        choices=TaskStatus.choices,
+        default=TaskStatus.BACKLOG,
+        db_index=True,
     )
     priority = models.CharField(
         max_length=16, choices=TaskPriority.choices, default=TaskPriority.MEDIUM
@@ -105,7 +108,9 @@ class Task(TimeStampedModel):
         indexes = [
             models.Index(fields=["organization", "status"], name="task_org_status_idx"),
             models.Index(fields=["project", "status"], name="task_project_status_idx"),
-            models.Index(fields=["assignee", "status"], name="task_assignee_status_idx"),
+            models.Index(
+                fields=["assignee", "status"], name="task_assignee_status_idx"
+            ),
             models.Index(fields=["due_date"], name="task_due_date_idx"),
         ]
 
@@ -129,9 +134,11 @@ class Task(TimeStampedModel):
         if self.assignee_id and self.organization_id:
             from apps.organizations.models import Membership
 
-            if not Membership.objects.active().filter(
-                organization_id=self.organization_id, user_id=self.assignee_id
-            ).exists():
+            if (
+                not Membership.objects.active()
+                .filter(organization_id=self.organization_id, user_id=self.assignee_id)
+                .exists()
+            ):
                 raise ValidationError(
                     {"assignee": "The assignee must be an active organization member."}
                 )

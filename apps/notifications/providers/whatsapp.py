@@ -33,9 +33,7 @@ class WhatsAppProvider:
             else settings.WHATSAPP_PHONE_NUMBER_ID
         )
         self._access_token = (
-            access_token
-            if access_token is not None
-            else settings.WHATSAPP_ACCESS_TOKEN
+            access_token if access_token is not None else settings.WHATSAPP_ACCESS_TOKEN
         )
         self._template_name = template_name or settings.WHATSAPP_TEMPLATE_NAME
         self._post = transport
@@ -55,9 +53,7 @@ class WhatsAppProvider:
             return DeliveryOutcome.skipped("recipient has no recorded whatsapp opt-in")
 
         notification = delivery.notification
-        url = (
-            f"https://graph.facebook.com/v21.0/{self._phone_number_id}/messages"
-        )
+        url = f"https://graph.facebook.com/v21.0/{self._phone_number_id}/messages"
         payload = {
             "messaging_product": "whatsapp",
             "to": link.phone_number,

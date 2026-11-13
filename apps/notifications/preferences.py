@@ -47,6 +47,8 @@ def preference_enabled(user: User, channel: str, event_type: str) -> bool:
 def target_channels(user: User, event_type: str) -> list[str]:
     channels = [Channel.IN_APP]
     for channel in EXTERNAL_CHANNELS:
-        if user_has_channel(user, channel) and preference_enabled(user, channel, event_type):
+        if user_has_channel(user, channel) and preference_enabled(
+            user, channel, event_type
+        ):
             channels.append(channel)
     return channels

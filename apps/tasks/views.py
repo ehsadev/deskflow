@@ -181,4 +181,3 @@ def task_comment(request: HttpRequest, pk: int) -> HttpResponse:
     except ValidationError as exc:
         messages.error(request, "; ".join(exc.messages))
     return redirect("tasks:detail", pk=task.pk)
-

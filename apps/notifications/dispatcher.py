@@ -47,9 +47,9 @@ def dispatch_due(limit: int | None = None) -> DispatchReport:
     report = DispatchReport()
 
     due_ids = list(
-        NotificationDelivery.objects.due().order_by("next_attempt_at").values_list(
-            "pk", flat=True
-        )[:limit]
+        NotificationDelivery.objects.due()
+        .order_by("next_attempt_at")
+        .values_list("pk", flat=True)[:limit]
     )
 
     for delivery_id in due_ids:
@@ -79,7 +79,9 @@ def _attempt(delivery: NotificationDelivery, report: DispatchReport) -> None:
         delivery.last_error = "provider is not configured"
         delivery.save(update_fields=["status", "last_error", "updated_at"])
         report.skipped += 1
-        logger.info("notification.skipped channel=%s delivery=%s", delivery.channel, delivery.pk)
+        logger.info(
+            "notification.skipped channel=%s delivery=%s", delivery.channel, delivery.pk
+        )
         return
 
     outcome = provider.send(delivery)
@@ -93,7 +95,9 @@ def _attempt(delivery: NotificationDelivery, report: DispatchReport) -> None:
             update_fields=["status", "sent_at", "last_error", "attempts", "updated_at"]
         )
         report.sent += 1
-        logger.info("notification.sent channel=%s delivery=%s", delivery.channel, delivery.pk)
+        logger.info(
+            "notification.sent channel=%s delivery=%s", delivery.channel, delivery.pk
+        )
 
     elif outcome.status == DeliveryStatus.SKIPPED:
         delivery.status = DeliveryStatus.SKIPPED

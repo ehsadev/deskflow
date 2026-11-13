@@ -55,12 +55,16 @@ def add_comment(
     if not body:
         raise ValidationError("A comment cannot be empty.")
     if (task is None) == (ticket is None):
-        raise ValidationError("A comment must target exactly one of a task or a ticket.")
+        raise ValidationError(
+            "A comment must target exactly one of a task or a ticket."
+        )
 
     comment = Comment.objects.create(
         organization=organization, author=author, body=body, task=task, ticket=ticket
     )
-    target_label = f"task “{task.title}”" if task is not None else f"ticket #{ticket.number}"
+    target_label = (
+        f"task “{task.title}”" if task is not None else f"ticket #{ticket.number}"
+    )
     record_activity(
         organization=organization,
         actor=author,

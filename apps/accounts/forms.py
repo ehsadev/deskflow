@@ -37,7 +37,9 @@ class RegistrationForm(UserCreationForm):
         model = User
         fields = ("email", "full_name")
         widgets = {
-            "email": forms.EmailInput(attrs={"autocomplete": "email", "class": "input"}),
+            "email": forms.EmailInput(
+                attrs={"autocomplete": "email", "class": "input"}
+            ),
             "full_name": forms.TextInput(
                 attrs={"autocomplete": "name", "class": "input"}
             ),
@@ -64,10 +66,14 @@ class ProfileForm(forms.ModelForm):
 
 class PasswordChangeForm(forms.Form):
     current_password = forms.CharField(
-        widget=forms.PasswordInput(attrs={"class": "input", "autocomplete": "current-password"})
+        widget=forms.PasswordInput(
+            attrs={"class": "input", "autocomplete": "current-password"}
+        )
     )
     new_password = forms.CharField(
-        widget=forms.PasswordInput(attrs={"class": "input", "autocomplete": "new-password"})
+        widget=forms.PasswordInput(
+            attrs={"class": "input", "autocomplete": "new-password"}
+        )
     )
 
     def __init__(self, user: User, *args, **kwargs):

@@ -113,9 +113,9 @@ class ProjectViewSet(OrganizationScopedViewSet):
     serializer_class = ProjectSerializer
 
     def get_queryset(self):
-        qs = Project.objects.filter(organization=self.get_organization()).select_related(
-            "team"
-        )
+        qs = Project.objects.filter(
+            organization=self.get_organization()
+        ).select_related("team")
         status_filter = self.request.query_params.get("status")
         if status_filter:
             qs = qs.filter(status=status_filter)

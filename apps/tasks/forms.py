@@ -60,7 +60,9 @@ class TaskFilterForm(forms.Form):
         super().__init__(*args, **kwargs)
         self.fields["project"].choices = [
             ("", "All projects"),
-            *Project.objects.filter(organization=organization).values_list("pk", "name"),
+            *Project.objects.filter(organization=organization).values_list(
+                "pk", "name"
+            ),
         ]
         for field in self.fields.values():
             field.widget.attrs["class"] = "input"

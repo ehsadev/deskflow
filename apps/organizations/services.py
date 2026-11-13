@@ -42,7 +42,9 @@ def add_or_invite_member(
     """
     email = email.strip().lower()
     if role == Role.OWNER:
-        raise ValidationError("Transfer of ownership requires an explicit transfer action.")
+        raise ValidationError(
+            "Transfer of ownership requires an explicit transfer action."
+        )
 
     user = User.objects.filter(email__iexact=email).first()
     if user is not None:
@@ -53,8 +55,14 @@ def add_or_invite_member(
         )
         return ("membership", membership)
 
-    if Invitation.objects.pending().filter(organization=organization, email=email).exists():
-        raise ValidationError("An invitation for that email address is already pending.")
+    if (
+        Invitation.objects.pending()
+        .filter(organization=organization, email=email)
+        .exists()
+    ):
+        raise ValidationError(
+            "An invitation for that email address is already pending."
+        )
     invitation = Invitation.objects.create(
         organization=organization,
         email=email,

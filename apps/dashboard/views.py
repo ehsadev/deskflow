@@ -25,9 +25,7 @@ def index(request: HttpRequest) -> HttpResponse:
     today = timezone.localdate()
 
     my_tasks = Task.objects.filter(organization=organization, assignee=request.user)
-    my_open_tasks = my_tasks.exclude(
-        status__in=[TaskStatus.DONE, TaskStatus.CANCELLED]
-    )
+    my_open_tasks = my_tasks.exclude(status__in=[TaskStatus.DONE, TaskStatus.CANCELLED])
     overdue_tasks = my_open_tasks.filter(due_date__lt=today)
 
     my_tickets = Ticket.objects.filter(organization=organization, assignee=request.user)
@@ -58,17 +56,37 @@ def index(request: HttpRequest) -> HttpResponse:
         "overdue_task_count": overdue_tasks.count(),
         "open_ticket_count": my_open_tickets.count(),
         "requested_ticket_count": requested_tickets.count(),
-        "org_open_tasks": Task.objects.filter(organization=organization, status__in=[
-            TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED, TaskStatus.IN_REVIEW
-        ]).count(),
-        "org_open_tickets": Ticket.objects.filter(organization=organization, status__in=[
-            TicketStatus.OPEN, TicketStatus.IN_PROGRESS, TicketStatus.WAITING_ON_REQUESTER
-        ]).count(),
-        "overdue_tasks": overdue_tasks.select_related("project").order_by("due_date")[:10],
-        "my_tasks": my_open_tasks.select_related("project").order_by("due_date", "-priority")[:10],
-        "my_ticket_list": my_open_tickets.select_related("requester").order_by("-created_at")[:10],
+        "org_open_tasks": Task.objects.filter(
+            organization=organization,
+            status__in=[
+                TaskStatus.TODO,
+                TaskStatus.IN_PROGRESS,
+                TaskStatus.BLOCKED,
+                TaskStatus.IN_REVIEW,
+            ],
+        ).count(),
+        "org_open_tickets": Ticket.objects.filter(
+            organization=organization,
+            status__in=[
+                TicketStatus.OPEN,
+                TicketStatus.IN_PROGRESS,
+                TicketStatus.WAITING_ON_REQUESTER,
+            ],
+        ).count(),
+        "overdue_tasks": overdue_tasks.select_related("project").order_by("due_date")[
+            :10
+        ],
+        "my_tasks": my_open_tasks.select_related("project").order_by(
+            "due_date", "-priority"
+        )[:10],
+        "my_ticket_list": my_open_tickets.select_related("requester").order_by(
+            "-created_at"
+        )[:10],
         "status_breakdown": [
-            {"status": status_labels.get(row["status"], row["status"]), "total": row["total"]}
+            {
+                "status": status_labels.get(row["status"], row["status"]),
+                "total": row["total"],
+            }
             for row in status_breakdown
         ],
         "recent_activity": recent_activity,

@@ -27,13 +27,17 @@ def make_org(name: str, owner: User) -> Organization:
     return create_organization(name=name, description="", owner=owner)
 
 
-def add_member(organization: Organization, user: User, role: str = Role.MEMBER) -> Membership:
+def add_member(
+    organization: Organization, user: User, role: str = Role.MEMBER
+) -> Membership:
     return Membership.objects.create(
         organization=organization, user=user, role=role, is_active=True
     )
 
 
-def make_project(organization: Organization, creator: User, name: str = "Platform") -> Project:
+def make_project(
+    organization: Organization, creator: User, name: str = "Platform"
+) -> Project:
     project = Project(organization=organization, name=name, created_by=creator)
     project.full_clean()
     project.save()

@@ -27,7 +27,9 @@ class TeamMembershipTests(TestCase):
         membership = TeamMembership(team=self.team, user=member)
         membership.full_clean()
         membership.save()
-        self.assertTrue(TeamMembership.objects.filter(team=self.team, user=member).exists())
+        self.assertTrue(
+            TeamMembership.objects.filter(team=self.team, user=member).exists()
+        )
 
     def test_outsider_cannot_join_team(self):
         outsider = make_user("outsider@example.com")
@@ -83,9 +85,7 @@ class ProjectTests(TestCase):
         foreign_team = Team.objects.create(
             organization=self.other_org, name="Foreign", created_by=self.other_owner
         )
-        project = Project(
-            organization=self.organization, name="Bad", team=foreign_team
-        )
+        project = Project(organization=self.organization, name="Bad", team=foreign_team)
         with self.assertRaises(ValidationError):
             project.full_clean()
 

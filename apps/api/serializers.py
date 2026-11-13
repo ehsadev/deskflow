@@ -93,16 +93,20 @@ class TaskSerializer(serializers.ModelSerializer):
     def validate_project(self, project):
         organization = self.context["organization"]
         if project.organization_id != organization.pk:
-            raise serializers.ValidationError("Project belongs to another organization.")
+            raise serializers.ValidationError(
+                "Project belongs to another organization."
+            )
         return project
 
     def validate_assignee_id(self, user):
         organization = self.context["organization"]
         if user is None:
             return user
-        if not Membership.objects.active().filter(
-            organization=organization, user=user
-        ).exists():
+        if (
+            not Membership.objects.active()
+            .filter(organization=organization, user=user)
+            .exists()
+        ):
             raise serializers.ValidationError(
                 "Assignee must be an active member of the organization."
             )
@@ -145,7 +149,9 @@ class TicketSerializer(serializers.ModelSerializer):
         if category is None:
             return category
         if category.organization_id != self.context["organization"].pk:
-            raise serializers.ValidationError("Category belongs to another organization.")
+            raise serializers.ValidationError(
+                "Category belongs to another organization."
+            )
         return category
 
 

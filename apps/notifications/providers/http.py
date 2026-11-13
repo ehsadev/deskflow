@@ -17,9 +17,7 @@ logger = logging.getLogger("apps.notifications.http")
 HttpPost = Any  # Callable[[str, dict[str, Any], int], tuple[bool, str]]
 
 
-def post_json(
-    url: str, payload: dict[str, Any], timeout: int = 10
-) -> tuple[bool, str]:
+def post_json(url: str, payload: dict[str, Any], timeout: int = 10) -> tuple[bool, str]:
     """POST `payload` as JSON. Returns (ok, detail) and never raises."""
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(

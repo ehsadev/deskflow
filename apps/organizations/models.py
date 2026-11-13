@@ -115,7 +115,9 @@ class Membership(TimeStampedModel):
             ),
         ]
         indexes = [
-            models.Index(fields=["user", "is_active"], name="membership_user_active_idx"),
+            models.Index(
+                fields=["user", "is_active"], name="membership_user_active_idx"
+            ),
         ]
 
     def __str__(self) -> str:
@@ -197,9 +199,7 @@ class Invitation(TimeStampedModel):
     @property
     def is_actionable(self) -> bool:
         return (
-            self.accepted_at is None
-            and self.revoked_at is None
-            and not self.is_expired
+            self.accepted_at is None and self.revoked_at is None and not self.is_expired
         )
 
     def accept(self, user) -> Membership:
@@ -207,7 +207,9 @@ class Invitation(TimeStampedModel):
         if not self.is_actionable:
             raise ValidationError("This invitation is no longer valid.")
         if user.email.lower() != self.email.lower():
-            raise ValidationError("This invitation was issued to a different email address.")
+            raise ValidationError(
+                "This invitation was issued to a different email address."
+            )
 
         with transaction.atomic():
             locked = Invitation.objects.select_for_update().get(pk=self.pk)

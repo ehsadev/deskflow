@@ -66,7 +66,9 @@ class Project(TimeStampedModel):
             ),
         ]
         indexes = [
-            models.Index(fields=["organization", "status"], name="project_org_status_idx"),
+            models.Index(
+                fields=["organization", "status"], name="project_org_status_idx"
+            ),
         ]
 
     def __str__(self) -> str:
@@ -76,9 +78,13 @@ class Project(TimeStampedModel):
         from django.core.exceptions import ValidationError
 
         if self.team_id and self.team.organization_id != self.organization_id:
-            raise ValidationError({"team": "The team must belong to the same organization."})
+            raise ValidationError(
+                {"team": "The team must belong to the same organization."}
+            )
         if self.start_date and self.due_date and self.due_date < self.start_date:
-            raise ValidationError({"due_date": "Due date cannot precede the start date."})
+            raise ValidationError(
+                {"due_date": "Due date cannot precede the start date."}
+            )
 
 
 class ProjectMembership(TimeStampedModel):
@@ -90,7 +96,9 @@ class ProjectMembership(TimeStampedModel):
         on_delete=models.CASCADE,
         related_name="project_memberships",
     )
-    role = models.CharField(max_length=16, choices=ProjectRole.choices, default=ProjectRole.MEMBER)
+    role = models.CharField(
+        max_length=16, choices=ProjectRole.choices, default=ProjectRole.MEMBER
+    )
 
     class Meta:
         ordering = ["user__email"]

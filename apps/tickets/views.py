@@ -95,7 +95,9 @@ def ticket_detail(request: HttpRequest, pk: int) -> HttpResponse:
         {
             "ticket": ticket,
             "comments": ticket.comments.select_related("author").order_by("created_at"),
-            "activities": ticket.activities.select_related("actor").order_by("-created_at")[:30],
+            "activities": ticket.activities.select_related("actor").order_by(
+                "-created_at"
+            )[:30],
             "allowed_targets": allowed_targets(ticket.status),
             "assignees": assignees,
         },
@@ -106,7 +108,9 @@ def ticket_detail(request: HttpRequest, pk: int) -> HttpResponse:
 def ticket_update(request: HttpRequest, pk: int) -> HttpResponse:
     ticket = _get_ticket(request, pk)
     if request.method == "POST":
-        form = TicketForm(request.POST, instance=ticket, organization=request.organization)
+        form = TicketForm(
+            request.POST, instance=ticket, organization=request.organization
+        )
         if form.is_valid():
             form.save()
             messages.success(request, "Ticket updated.")

@@ -22,7 +22,9 @@ def organization_list(request: HttpRequest) -> HttpResponse:
         membership.organization for membership in getattr(request, "memberships", [])
     ]
     return render(
-        request, "organizations/organization_list.html", {"organizations": organizations}
+        request,
+        "organizations/organization_list.html",
+        {"organizations": organizations},
     )
 
 
@@ -47,9 +49,11 @@ def organization_create(request: HttpRequest) -> HttpResponse:
 @login_required
 def organization_detail(request: HttpRequest, slug: str) -> HttpResponse:
     organization = get_object_or_404(Organization, slug=slug, is_active=True)
-    membership = Membership.objects.active().filter(
-        organization=organization, user=request.user
-    ).first()
+    membership = (
+        Membership.objects.active()
+        .filter(organization=organization, user=request.user)
+        .first()
+    )
     if membership is None:
         raise PermissionDenied("You do not have access to this organization.")
 
@@ -126,7 +130,9 @@ def invite_member(request: HttpRequest, slug: str) -> HttpResponse:
 
 @login_required
 @require_POST
-def update_member_role(request: HttpRequest, slug: str, membership_id: int) -> HttpResponse:
+def update_member_role(
+    request: HttpRequest, slug: str, membership_id: int
+) -> HttpResponse:
     organization = get_object_or_404(Organization, slug=slug, is_active=True)
     acting = require_role(
         Membership.objects.active()
@@ -134,9 +140,7 @@ def update_member_role(request: HttpRequest, slug: str, membership_id: int) -> H
         .first(),
         Role.ADMIN,
     )
-    target = get_object_or_404(
-        Membership, pk=membership_id, organization=organization
-    )
+    target = get_object_or_404(Membership, pk=membership_id, organization=organization)
     if target.role == Role.OWNER and acting.role != Role.OWNER:
         raise PermissionDenied("Only an owner can change an owner's role.")
 
@@ -151,7 +155,9 @@ def update_member_role(request: HttpRequest, slug: str, membership_id: int) -> H
 
 @login_required
 @require_POST
-def remove_member_view(request: HttpRequest, slug: str, membership_id: int) -> HttpResponse:
+def remove_member_view(
+    request: HttpRequest, slug: str, membership_id: int
+) -> HttpResponse:
     organization = get_object_or_404(Organization, slug=slug, is_active=True)
     acting = require_role(
         Membership.objects.active()
@@ -176,7 +182,9 @@ def accept_invitation(request: HttpRequest, token) -> HttpResponse:
         messages.error(request, "This invitation is no longer valid.")
         return redirect("core:home")
     if request.user.email.lower() != invitation.email.lower():
-        raise PermissionDenied("This invitation was issued to a different email address.")
+        raise PermissionDenied(
+            "This invitation was issued to a different email address."
+        )
 
     try:
         membership = invitation.accept(request.user)
@@ -186,6 +194,7 @@ def accept_invitation(request: HttpRequest, token) -> HttpResponse:
 
     request.session[SESSION_KEY] = membership.organization_id
     messages.success(
-        request, f"You joined “{membership.organization.name}” as {membership.get_role_display()}."
+        request,
+        f"You joined “{membership.organization.name}” as {membership.get_role_display()}.",
     )
     return redirect("dashboard:index")

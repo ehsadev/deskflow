@@ -79,7 +79,10 @@ class Ticket(TimeStampedModel):
         related_name="tickets",
     )
     status = models.CharField(
-        max_length=24, choices=TicketStatus.choices, default=TicketStatus.OPEN, db_index=True
+        max_length=24,
+        choices=TicketStatus.choices,
+        default=TicketStatus.OPEN,
+        db_index=True,
     )
     priority = models.CharField(
         max_length=16, choices=TicketPriority.choices, default=TicketPriority.MEDIUM
@@ -115,11 +118,17 @@ class Ticket(TimeStampedModel):
                 condition=models.Q(priority__in=[p.value for p in TicketPriority]),
                 name="ticket_priority_valid",
             ),
-            models.CheckConstraint(condition=models.Q(number__gte=1), name="ticket_number_positive"),
+            models.CheckConstraint(
+                condition=models.Q(number__gte=1), name="ticket_number_positive"
+            ),
         ]
         indexes = [
-            models.Index(fields=["organization", "status"], name="ticket_org_status_idx"),
-            models.Index(fields=["assignee", "status"], name="ticket_assignee_status_idx"),
+            models.Index(
+                fields=["organization", "status"], name="ticket_org_status_idx"
+            ),
+            models.Index(
+                fields=["assignee", "status"], name="ticket_assignee_status_idx"
+            ),
             models.Index(fields=["requester"], name="ticket_requester_idx"),
         ]
 
@@ -138,9 +147,11 @@ class Ticket(TimeStampedModel):
         if self.assignee_id and self.organization_id:
             from apps.organizations.models import Membership
 
-            if not Membership.objects.active().filter(
-                organization_id=self.organization_id, user_id=self.assignee_id
-            ).exists():
+            if (
+                not Membership.objects.active()
+                .filter(organization_id=self.organization_id, user_id=self.assignee_id)
+                .exists()
+            ):
                 raise ValidationError(
                     {"assignee": "The assignee must be an active organization member."}
                 )

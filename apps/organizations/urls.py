@@ -30,5 +30,7 @@ urlpatterns = [
         name="remove_member",
     ),
     path("organizations/<slug:slug>/", views.organization_detail, name="detail"),
-    path("invitations/<uuid:token>/", views.accept_invitation, name="accept_invitation"),
+    path(
+        "invitations/<uuid:token>/", views.accept_invitation, name="accept_invitation"
+    ),
 ]

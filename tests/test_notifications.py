@@ -139,7 +139,9 @@ class ChannelResolutionTests(TestCase):
             actor=self.actor,
         )
         self.assertEqual(notification.deliveries.count(), 2)
-        self.assertTrue(notification.deliveries.filter(channel=Channel.TELEGRAM).exists())
+        self.assertTrue(
+            notification.deliveries.filter(channel=Channel.TELEGRAM).exists()
+        )
 
     def test_disabled_preference_removes_channel(self):
         TelegramLink.objects.create(

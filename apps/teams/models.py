@@ -44,15 +44,15 @@ class Team(TimeStampedModel):
 
 
 class TeamMembership(TimeStampedModel):
-    team = models.ForeignKey(
-        Team, on_delete=models.CASCADE, related_name="memberships"
-    )
+    team = models.ForeignKey(Team, on_delete=models.CASCADE, related_name="memberships")
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
         related_name="team_memberships",
     )
-    role = models.CharField(max_length=16, choices=TeamRole.choices, default=TeamRole.MEMBER)
+    role = models.CharField(
+        max_length=16, choices=TeamRole.choices, default=TeamRole.MEMBER
+    )
 
     class Meta:
         ordering = ["user__email"]
@@ -75,9 +75,11 @@ class TeamMembership(TimeStampedModel):
             return
         from apps.organizations.models import Membership
 
-        belongs = Membership.objects.active().filter(
-            organization_id=self.team.organization_id, user_id=self.user_id
-        ).exists()
+        belongs = (
+            Membership.objects.active()
+            .filter(organization_id=self.team.organization_id, user_id=self.user_id)
+            .exists()
+        )
         if not belongs:
             raise ValidationError(
                 "Team members must be active members of the organization."

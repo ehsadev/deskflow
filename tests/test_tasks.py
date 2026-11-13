@@ -37,9 +37,7 @@ class TaskServiceTests(TestCase):
 
     def test_creation_records_activity(self):
         task = make_task(self.organization, self.project, self.owner)
-        self.assertTrue(
-            Activity.objects.filter(task=task, verb="created").exists()
-        )
+        self.assertTrue(Activity.objects.filter(task=task, verb="created").exists())
 
     def test_valid_transition_updates_status_and_timestamp(self):
         task = make_task(self.organization, self.project, self.owner)
@@ -53,9 +51,13 @@ class TaskServiceTests(TestCase):
     def test_completing_sets_completed_at_and_reopening_clears_it(self):
         task = make_task(self.organization, self.project, self.owner)
         change_task_status(task=task, new_status=TaskStatus.TODO, actor=self.owner)
-        change_task_status(task=task, new_status=TaskStatus.IN_PROGRESS, actor=self.owner)
+        change_task_status(
+            task=task, new_status=TaskStatus.IN_PROGRESS, actor=self.owner
+        )
 
-        done = change_task_status(task=task, new_status=TaskStatus.DONE, actor=self.owner)
+        done = change_task_status(
+            task=task, new_status=TaskStatus.DONE, actor=self.owner
+        )
         self.assertIsNotNone(done.completed_at)
 
         reopened = change_task_status(
@@ -102,9 +104,7 @@ class TaskServiceTests(TestCase):
         assign_task(task=task, assignee=member, actor=self.owner)
         task.refresh_from_db()
         self.assertEqual(task.assignee, member)
-        self.assertTrue(
-            Activity.objects.filter(task=task, verb="assigned").exists()
-        )
+        self.assertTrue(Activity.objects.filter(task=task, verb="assigned").exists())
 
     def test_comment_requires_body(self):
         task = make_task(self.organization, self.project, self.owner)
@@ -125,9 +125,7 @@ class TaskServiceTests(TestCase):
             task=task,
         )
         self.assertTrue(Comment.objects.filter(pk=comment.pk).exists())
-        self.assertTrue(
-            Activity.objects.filter(task=task, verb="commented").exists()
-        )
+        self.assertTrue(Activity.objects.filter(task=task, verb="commented").exists())
 
 
 class TaskIsolationTests(TestCase):
@@ -137,7 +135,9 @@ class TaskIsolationTests(TestCase):
         self.org_a = make_org("Alpha", self.alice)
         self.org_b = make_org("Beta", self.bob)
         self.project_a = make_project(self.org_a, self.alice)
-        self.task_a = make_task(self.org_a, self.project_a, self.alice, title="Alpha only")
+        self.task_a = make_task(
+            self.org_a, self.project_a, self.alice, title="Alpha only"
+        )
 
     def _login_in(self, user, organization):
         self.client.force_login(user)
@@ -147,7 +147,9 @@ class TaskIsolationTests(TestCase):
 
     def test_other_organization_cannot_open_task(self):
         self._login_in(self.bob, self.org_b)
-        response = self.client.get(reverse("tasks:detail", kwargs={"pk": self.task_a.pk}))
+        response = self.client.get(
+            reverse("tasks:detail", kwargs={"pk": self.task_a.pk})
+        )
         self.assertEqual(response.status_code, 404)
 
     def test_task_list_only_contains_own_organization(self):
@@ -171,7 +173,9 @@ class TaskIsolationTests(TestCase):
         add_member(self.org_a, member, role=Role.MEMBER)
         self._login_in(member, self.org_a)
 
-        response = self.client.get(reverse("tasks:detail", kwargs={"pk": self.task_a.pk}))
+        response = self.client.get(
+            reverse("tasks:detail", kwargs={"pk": self.task_a.pk})
+        )
         self.assertEqual(response.status_code, 200)
 
         response = self.client.post(
@@ -201,16 +205,20 @@ class TaskQueryTests(TestCase):
         self.project = make_project(self.organization, self.owner)
 
     def test_open_excludes_done_and_cancelled(self):
-        pending = make_task(self.organization, self.project, self.owner, title="pending")
-        cancelled = make_task(self.organization, self.project, self.owner, title="cancelled")
+        pending = make_task(
+            self.organization, self.project, self.owner, title="pending"
+        )
+        cancelled = make_task(
+            self.organization, self.project, self.owner, title="cancelled"
+        )
         change_task_status(
             task=cancelled, new_status=TaskStatus.CANCELLED, actor=self.owner
         )
 
         open_titles = set(
-            Task.objects.for_organization(self.organization).open().values_list(
-                "title", flat=True
-            )
+            Task.objects.for_organization(self.organization)
+            .open()
+            .values_list("title", flat=True)
         )
         self.assertIn("pending", open_titles)
         self.assertNotIn("cancelled", open_titles)

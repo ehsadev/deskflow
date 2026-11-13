@@ -99,7 +99,9 @@ def team_add_member(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def team_update_member(request: HttpRequest, pk: int, membership_id: int) -> HttpResponse:
+def team_update_member(
+    request: HttpRequest, pk: int, membership_id: int
+) -> HttpResponse:
     team = _get_team(request, pk)
     require_role(request.membership, Role.ADMIN)
     membership = get_object_or_404(TeamMembership, pk=membership_id, team=team)
@@ -114,7 +116,9 @@ def team_update_member(request: HttpRequest, pk: int, membership_id: int) -> Htt
 
 @organization_required
 @require_POST
-def team_remove_member(request: HttpRequest, pk: int, membership_id: int) -> HttpResponse:
+def team_remove_member(
+    request: HttpRequest, pk: int, membership_id: int
+) -> HttpResponse:
     team = _get_team(request, pk)
     require_role(request.membership, Role.ADMIN)
     membership = get_object_or_404(TeamMembership, pk=membership_id, team=team)

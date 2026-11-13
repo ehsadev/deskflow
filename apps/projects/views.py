@@ -72,10 +72,7 @@ def _get_project(request: HttpRequest, pk: int) -> Project:
 @organization_required
 def project_detail(request: HttpRequest, pk: int) -> HttpResponse:
     project = _get_project(request, pk)
-    tasks = (
-        project.tasks.select_related("assignee")
-        .order_by("-created_at")[:25]
-    )
+    tasks = project.tasks.select_related("assignee").order_by("-created_at")[:25]
     memberships = project.memberships.select_related("user").order_by("user__email")
     return render(
         request,
@@ -95,14 +92,18 @@ def project_update(request: HttpRequest, pk: int) -> HttpResponse:
     require_role(request.membership, Role.ADMIN)
     project = _get_project(request, pk)
     if request.method == "POST":
-        form = ProjectForm(request.POST, instance=project, organization=request.organization)
+        form = ProjectForm(
+            request.POST, instance=project, organization=request.organization
+        )
         if form.is_valid():
             form.save()
             messages.success(request, "Project updated.")
             return redirect("projects:detail", pk=project.pk)
     else:
         form = ProjectForm(instance=project, organization=request.organization)
-    return render(request, "projects/project_form.html", {"form": form, "project": project})
+    return render(
+        request, "projects/project_form.html", {"form": form, "project": project}
+    )
 
 
 @organization_required

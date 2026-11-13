@@ -125,9 +125,7 @@ class TicketIsolationTests(TestCase):
         self.assertNotIn(self.ticket_a, response.context["tickets"])
 
     def test_ticket_creates_activity_entry(self):
-        self.assertTrue(
-            self.ticket_a.activities.filter(verb="created").exists()
-        )
+        self.assertTrue(self.ticket_a.activities.filter(verb="created").exists())
 
 
 class TicketViewTests(TestCase):
@@ -156,7 +154,13 @@ class TicketViewTests(TestCase):
         self.client.force_login(self.owner)
         response = self.client.post(
             reverse("tickets:create"),
-            {"subject": "", "description": "", "priority": "low", "category": "", "assignee": ""},
+            {
+                "subject": "",
+                "description": "",
+                "priority": "low",
+                "category": "",
+                "assignee": "",
+            },
         )
         self.assertEqual(response.status_code, 200)
         self.assertFalse(Ticket.objects.exists())

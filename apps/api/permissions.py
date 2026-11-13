@@ -19,9 +19,11 @@ class IsOrganizationMember(BasePermission):
         organization = view.get_organization()
         if organization is None:
             return False
-        membership = Membership.objects.active().filter(
-            user=request.user, organization=organization
-        ).first()
+        membership = (
+            Membership.objects.active()
+            .filter(user=request.user, organization=organization)
+            .first()
+        )
         if membership is None:
             return False
         request.membership = membership

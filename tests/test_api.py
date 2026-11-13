@@ -6,7 +6,14 @@ from django.urls import reverse
 from apps.activity.models import Activity
 from apps.tasks.models import TaskStatus
 
-from .factories import add_member, make_org, make_project, make_task, make_ticket, make_user
+from .factories import (
+    add_member,
+    make_org,
+    make_project,
+    make_task,
+    make_ticket,
+    make_user,
+)
 
 
 class ApiAuthTests(TestCase):
@@ -93,10 +100,14 @@ class ApiTaskTests(TestCase):
             kwargs={"org_slug": self.organization.slug, "pk": task.pk},
         )
 
-        invalid = self.client.post(url, {"status": TaskStatus.DONE}, content_type="application/json")
+        invalid = self.client.post(
+            url, {"status": TaskStatus.DONE}, content_type="application/json"
+        )
         self.assertEqual(invalid.status_code, 400)
 
-        valid = self.client.post(url, {"status": TaskStatus.TODO}, content_type="application/json")
+        valid = self.client.post(
+            url, {"status": TaskStatus.TODO}, content_type="application/json"
+        )
         self.assertEqual(valid.status_code, 200)
         self.assertEqual(valid.json()["status"], TaskStatus.TODO)
 
@@ -120,7 +131,9 @@ class ApiTaskTests(TestCase):
             "api-v1:task-comments",
             kwargs={"org_slug": self.organization.slug, "pk": task.pk},
         )
-        created = self.client.post(url, {"body": "via api"}, content_type="application/json")
+        created = self.client.post(
+            url, {"body": "via api"}, content_type="application/json"
+        )
         self.assertEqual(created.status_code, 201)
 
         listed = self.client.get(url)
@@ -138,8 +151,12 @@ class ApiTicketTests(TestCase):
         )
 
     def test_ticket_numbers_come_from_the_service(self):
-        first = self.client.post(self.list_url, {"subject": "One"}, content_type="application/json")
-        second = self.client.post(self.list_url, {"subject": "Two"}, content_type="application/json")
+        first = self.client.post(
+            self.list_url, {"subject": "One"}, content_type="application/json"
+        )
+        second = self.client.post(
+            self.list_url, {"subject": "Two"}, content_type="application/json"
+        )
 
         self.assertEqual(first.status_code, 201, first.content)
         self.assertEqual(first.json()["number"], 1)
@@ -200,5 +217,7 @@ class ApiTeamPermissionTests(TestCase):
         read = self.client.get(url)
         self.assertEqual(read.status_code, 200)
 
-        write = self.client.post(url, {"name": "Shadow"}, content_type="application/json")
+        write = self.client.post(
+            url, {"name": "Shadow"}, content_type="application/json"
+        )
         self.assertEqual(write.status_code, 403)
