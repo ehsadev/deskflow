@@ -6,11 +6,10 @@ import os
 import re
 import subprocess
 import sys
+from unittest import mock
 
 from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
-from unittest import mock
-
 from django.core import mail
 from django.core.exceptions import ValidationError
 from django.test import Client, SimpleTestCase, TestCase, override_settings

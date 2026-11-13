@@ -15,7 +15,7 @@ from apps.accounts.models import User
 from apps.accounts.tokens import email_verification_token
 from apps.organizations.models import Invitation, Membership, Organization
 
-from .factories import PASSWORD, make_org, make_user
+from .factories import make_org, make_user
 
 
 def link_path(message) -> str:
