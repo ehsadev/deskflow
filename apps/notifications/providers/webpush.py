@@ -135,7 +135,9 @@ class WebPushProvider:
             if not self._is_https(subscription.endpoint):
                 subscription.is_active = False
                 subscription.save(update_fields=["is_active", "updated_at"])
-                failures.append(f"subscription {subscription.pk}: endpoint is not https")
+                failures.append(
+                    f"subscription {subscription.pk}: endpoint is not https"
+                )
                 continue
 
             try:
@@ -158,11 +160,15 @@ class WebPushProvider:
                     # The push service dropped this endpoint: stop paying for it.
                     subscription.is_active = False
                     subscription.save(update_fields=["is_active", "updated_at"])
-                    failures.append(f"subscription {subscription.pk}: expired ({status})")
+                    failures.append(
+                        f"subscription {subscription.pk}: expired ({status})"
+                    )
                 else:
                     # Only the status code is recorded: response bodies can echo
                     # the endpoint back, which is a capability URL.
-                    failures.append(f"subscription {subscription.pk}: rejected ({status})")
+                    failures.append(
+                        f"subscription {subscription.pk}: rejected ({status})"
+                    )
                 logger.warning(
                     "webpush.subscription_failed subscription=%s status=%s",
                     subscription.pk,

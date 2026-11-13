@@ -275,9 +275,7 @@ class PreferencesUiTests(TestCase):
 
 
 class UnconfiguredPreferencesTests(TestCase):
-    @override_settings(
-        WEBPUSH_VAPID_PUBLIC_KEY="", WEBPUSH_VAPID_PRIVATE_KEY=""
-    )
+    @override_settings(WEBPUSH_VAPID_PUBLIC_KEY="", WEBPUSH_VAPID_PRIVATE_KEY="")
     def test_page_explains_that_push_is_unconfigured(self):
         user = make_user("no-keys@example.com")
         self.client.force_login(user)
@@ -536,7 +534,9 @@ class DispatcherIntegrationTests(TestCase):
             title="Skip me",
             actor=self.actor,
         )
-        with override_settings(WEBPUSH_VAPID_PUBLIC_KEY="", WEBPUSH_VAPID_PRIVATE_KEY=""):
+        with override_settings(
+            WEBPUSH_VAPID_PUBLIC_KEY="", WEBPUSH_VAPID_PRIVATE_KEY=""
+        ):
             dispatch_due()
 
         delivery = notification.deliveries.get(channel=Channel.WEB_PUSH)

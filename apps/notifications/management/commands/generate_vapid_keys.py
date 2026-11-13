@@ -46,8 +46,7 @@ class Command(BaseCommand):
             from py_vapid import Vapid02, b64urlencode
         except ImportError as exc:  # pragma: no cover - depends on install state
             raise CommandError(
-                "pywebpush is not installed. Run: "
-                "pip install -r requirements/base.txt"
+                "pywebpush is not installed. Run: pip install -r requirements/base.txt"
             ) from exc
 
         from cryptography.hazmat.primitives import serialization
@@ -107,11 +106,7 @@ class Command(BaseCommand):
         for line in lines:
             stripped = line.strip()
             matched = next(
-                (
-                    key
-                    for key in ENV_KEYS
-                    if stripped.startswith(f"{key}=")
-                ),
+                (key for key in ENV_KEYS if stripped.startswith(f"{key}=")),
                 None,
             )
             if matched is not None:
