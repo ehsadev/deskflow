@@ -5,19 +5,19 @@
 
 **Last updated:** 2026-11-13
 **Version:** 0.1.0
-**Current phase:** 12 complete; 16–19 in progress (see `ROADMAP.md`)
+**Current phase:** 12 and 17 complete; 16, 18, 19 in progress (see `ROADMAP.md`)
 
 ## Overall progress
 
-**83% of the phase plan**, by phase weight:
+**86% of the phase plan**, by phase weight:
 
 | Status | Weight | Phases | Contribution |
 |---|---|---|---|
-| `COMPLETED` | 1.0 | 00–12, 15 (14 phases) | 14.0 |
+| `COMPLETED` | 1.0 | 00–12, 15, 17 (15 phases) | 15.0 |
 | `IMPLEMENTED` | 0.75 | 13, 14 | 1.5 |
-| `IN_PROGRESS` | 0.5 | 16, 17, 18, 19 | 2.0 |
+| `IN_PROGRESS` | 0.5 | 16, 18, 19 | 1.5 |
 | `NOT_STARTED` | 0.0 | 20 | 0.0 |
-| **Total** | | 21 phases | **17.5 / 21 = 83%** |
+| **Total** | | 21 phases | **18.0 / 21 = 86%** |
 
 This number measures progress against the phase plan. It is **not** a measure of
 production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.md`.
@@ -29,7 +29,10 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **156 tests, OK** (114 before Phase 12; +34 web push; +8 VAPID subject) |
+| Test suite | `manage.py test tests` | **162 tests, OK** |
+| Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
+| Formatting | `ruff format --check .` | 167 files already formatted |
+| Lint | `ruff check .` | 124 findings on Ruff defaults, not enforced (no config file) |
 | ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
 
 ## Technology actually in use
@@ -62,6 +65,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | 11 Notification reliability | `COMPLETED` |
 | 12 Web Push | `COMPLETED` (automated; live delivery unverified) |
 | 15 REST API | `COMPLETED` |
+| 17 Advanced testing and performance | `COMPLETED` (measured list views; no load testing) |
 
 ## Implemented features
 
@@ -117,7 +121,7 @@ and a read-only activity ledger. Custom dashboard/help pages are not built.
 - Rate limiting and account lockout.
 - Token/JWT API authentication.
 - OpenAPI schema generation.
-- Load/performance measurement and `assertNumQueries` guards.
+- Load testing and timing measurement.
 - Custom admin dashboard pages.
 
 ## Known bugs
@@ -127,8 +131,9 @@ bugs" is a statement about coverage, not a guarantee.
 
 ## Technical debt
 
-1. **No query-count assertions.** Dashboard and list views are paginated and use
-   `select_related`, but a regression would not fail a test.
+1. **Query counts are guarded on six list/dashboard views only.** Detail pages,
+   the API, and the dispatcher can still regress silently, and nothing is measured
+   at production scale (the largest data set here is 40 tasks).
 2. **Provider HTTP has no per-request timeout tuning or circuit breaking** beyond
    a 10-second timeout; repeated failures rely on delivery backoff.
 3. **No Ruff configuration.** `requirements/dev.txt` pins `ruff==0.17.5` and the
@@ -180,11 +185,12 @@ the file is read.
 
 ## Immediate next steps
 
-1. Add `assertNumQueries` to dashboard/list tests to lock in query counts.
-2. Observe a real push delivery end to end: a public HTTPS origin (or localhost
+1. Observe a real push delivery end to end: a public HTTPS origin (or localhost
    with notifications allowed) and a reachable push service. Everything short of
    that is already automated.
-3. Add password reset and login rate limiting before any internet exposure.
-4. Generate and verify the offline bundle (`scripts/export_offline_bundle.sh`).
-5. Decide on a Ruff rule set: there is no configuration file, so lint currently
-   runs on defaults and its findings are not enforced.
+2. Add password reset and login rate limiting before any internet exposure.
+3. Generate and verify the offline bundle (`scripts/export_offline_bundle.sh`).
+4. Decide on a Ruff rule set: there is no configuration file, so lint currently
+   runs on defaults and its 124 findings are not enforced.
+5. Extend query-count guards to detail pages and the API, and measure once at a
+   larger data volume.

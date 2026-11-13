@@ -1,14 +1,16 @@
 """Dashboard.
 
 Every figure is scoped to the active organization and authorized by the
-middleware-resolved membership. Aggregates use `count()` on indexed filters
-rather than loading rows into Python, keeping the page a fixed number of
-queries regardless of data volume.
+middleware-resolved membership. Aggregates are computed by the database and
+requested in as few statements as possible: the six headline figures are a
+handful of conditional `COUNT`s, which PostgreSQL evaluates in two round trips
+instead of one per figure. The page therefore stays a fixed number of queries
+regardless of data volume.
 """
 
 from __future__ import annotations
 
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -18,24 +20,60 @@ from apps.organizations.permissions import organization_required
 from apps.tasks.models import Task, TaskStatus
 from apps.tickets.models import Ticket, TicketStatus
 
+# "Finished" work is excluded from the open counts; the two sets differ because
+# tasks and tickets have separate lifecycles.
+CLOSED_TASK_STATUSES = (TaskStatus.DONE, TaskStatus.CANCELLED)
+OPEN_TASK_STATUSES = (
+    TaskStatus.TODO,
+    TaskStatus.IN_PROGRESS,
+    TaskStatus.BLOCKED,
+    TaskStatus.IN_REVIEW,
+)
+CLOSED_TICKET_STATUSES = (TicketStatus.RESOLVED, TicketStatus.CLOSED)
+OPEN_TICKET_STATUSES = (
+    TicketStatus.OPEN,
+    TicketStatus.IN_PROGRESS,
+    TicketStatus.WAITING_ON_REQUESTER,
+)
+
 
 @organization_required
 def index(request: HttpRequest) -> HttpResponse:
     organization = request.organization
+    user = request.user
     today = timezone.localdate()
 
-    my_tasks = Task.objects.filter(organization=organization, assignee=request.user)
-    my_open_tasks = my_tasks.exclude(status__in=[TaskStatus.DONE, TaskStatus.CANCELLED])
-    overdue_tasks = my_open_tasks.filter(due_date__lt=today)
-
-    my_tickets = Ticket.objects.filter(organization=organization, assignee=request.user)
-    my_open_tickets = my_tickets.exclude(
-        status__in=[TicketStatus.RESOLVED, TicketStatus.CLOSED]
+    # One statement for three task figures, one for three ticket figures. Each
+    # `filter=` becomes a `COUNT(...) FILTER (WHERE ...)` inside that statement.
+    task_totals = Task.objects.filter(organization=organization).aggregate(
+        mine_open=Count(
+            "id", filter=Q(assignee=user) & ~Q(status__in=CLOSED_TASK_STATUSES)
+        ),
+        mine_overdue=Count(
+            "id",
+            filter=Q(assignee=user)
+            & ~Q(status__in=CLOSED_TASK_STATUSES)
+            & Q(due_date__lt=today),
+        ),
+        org_open=Count("id", filter=Q(status__in=OPEN_TASK_STATUSES)),
+    )
+    ticket_totals = Ticket.objects.filter(organization=organization).aggregate(
+        mine_open=Count(
+            "id", filter=Q(assignee=user) & ~Q(status__in=CLOSED_TICKET_STATUSES)
+        ),
+        mine_requested=Count(
+            "id", filter=Q(requester=user) & ~Q(status__in=CLOSED_TICKET_STATUSES)
+        ),
+        org_open=Count("id", filter=Q(status__in=OPEN_TICKET_STATUSES)),
     )
 
-    requested_tickets = Ticket.objects.filter(
-        organization=organization, requester=request.user
-    ).exclude(status__in=[TicketStatus.RESOLVED, TicketStatus.CLOSED])
+    my_open_tasks = Task.objects.filter(
+        organization=organization, assignee=user
+    ).exclude(status__in=CLOSED_TASK_STATUSES)
+    overdue_tasks = my_open_tasks.filter(due_date__lt=today)
+    my_open_tickets = Ticket.objects.filter(
+        organization=organization, assignee=user
+    ).exclude(status__in=CLOSED_TICKET_STATUSES)
 
     status_breakdown = (
         Task.objects.filter(organization=organization)
@@ -52,27 +90,12 @@ def index(request: HttpRequest) -> HttpResponse:
     )
 
     context = {
-        "open_task_count": my_open_tasks.count(),
-        "overdue_task_count": overdue_tasks.count(),
-        "open_ticket_count": my_open_tickets.count(),
-        "requested_ticket_count": requested_tickets.count(),
-        "org_open_tasks": Task.objects.filter(
-            organization=organization,
-            status__in=[
-                TaskStatus.TODO,
-                TaskStatus.IN_PROGRESS,
-                TaskStatus.BLOCKED,
-                TaskStatus.IN_REVIEW,
-            ],
-        ).count(),
-        "org_open_tickets": Ticket.objects.filter(
-            organization=organization,
-            status__in=[
-                TicketStatus.OPEN,
-                TicketStatus.IN_PROGRESS,
-                TicketStatus.WAITING_ON_REQUESTER,
-            ],
-        ).count(),
+        "open_task_count": task_totals["mine_open"],
+        "overdue_task_count": task_totals["mine_overdue"],
+        "open_ticket_count": ticket_totals["mine_open"],
+        "requested_ticket_count": ticket_totals["mine_requested"],
+        "org_open_tasks": task_totals["org_open"],
+        "org_open_tickets": ticket_totals["org_open"],
         "overdue_tasks": overdue_tasks.select_related("project").order_by("due_date")[
             :10
         ],

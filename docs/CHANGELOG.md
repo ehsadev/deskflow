@@ -33,6 +33,20 @@ versioning is Semantic Versioning.
 - `WEBPUSH_TTL` and `WEBPUSH_MAX_SUBSCRIPTIONS_PER_USER` settings.
 - 34 tests in `tests/test_webpush.py`; suite is now 148 tests.
 
+### Performance
+
+- **Query-count regression guards.** `tests/test_query_counts.py` asserts exact
+  measured counts for the dashboard, task, project, ticket, team and notification
+  lists — at 4 tasks and at 40, on an empty organization, on page 2, and from a
+  second tenant. Cost no longer depends on row count, and any new query fails a
+  test.
+- **Dashboard aggregate consolidation.** Six separate `COUNT(*)` statements
+  became two `aggregate()` calls rendered as `COUNT(...) FILTER (...)`, taking the
+  page from 15 queries to 11 with identical figures.
+- **Measured plans.** `EXPLAIN (ANALYZE, BUFFERS)` confirms the dashboard uses
+  `task_org_status_idx`, and that the status breakdown is a `GroupAggregate` over
+  that index with no sort step.
+
 ### Changed
 
 - `push_subscribe` returns `200` when it updates an existing endpoint and `201`

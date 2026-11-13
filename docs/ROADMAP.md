@@ -26,22 +26,23 @@ activation is missing.
 | 14 | WhatsApp | `IMPLEMENTED` | Template-based provider, opt-in enforcement; no Meta account or approved template |
 | 15 | REST API | `COMPLETED` | v1, session auth, tenant-scoped viewsets, transitions, tests |
 | 16 | Custom Django admin | `IN_PROGRESS` | Useful list displays, filters, search, read-only activity, inlines. Custom dashboard/video pages not built |
-| 17 | Advanced testing and performance | `IN_PROGRESS` | 148 tests; no load or query-count measurement yet |
+| 17 | Advanced testing and performance | `COMPLETED` | 162 tests; exact `assertNumQueries` guards on 6 views across 4 data shapes; dashboard 15 → 11 queries; `EXPLAIN ANALYZE` plans recorded. No load testing |
 | 18 | Production readiness | `IN_PROGRESS` | Production settings and checklist written; never deployed or rehearsed |
 | 19 | Offline development | `IN_PROGRESS` | Docs + scripts written; bundle not yet generated and proven |
 | 20 | Final review | `NOT_STARTED` | |
 
 ## Immediate next steps (in order)
 
-1. **Phase 17 measurement**: use `assertNumQueries` on dashboard and list views to
-   lock in query counts and prevent N+1 regressions.
-2. **Phase 16**: custom admin dashboard with operational aggregates; decide
+1. **Phase 16**: custom admin dashboard with operational aggregates; decide
    whether "embedded local video" help pages are still wanted.
-3. **Authentication hardening**: password reset, optional email verification, and
+2. **Authentication hardening**: password reset, optional email verification, and
    rate limiting (`django-axes` or proxy-level) before any internet exposure.
-4. **Phase 19**: actually generate and verify the offline bundle on this machine.
-5. **Web Push live check**: deliver a real notification to a subscribed browser on
+3. **Phase 19**: actually generate and verify the offline bundle on this machine.
+4. **Web Push live check**: deliver a real notification to a subscribed browser on
    a secure origin. The code path is tested; the push-service round trip is not.
+5. **Measurement at scale**: re-run the query-count and `EXPLAIN` harness on a
+   larger data volume (the current ceiling is 40 tasks) and decide then whether a
+   `(organization, created_at)` index is warranted for list pages.
 
 ## Deliberately deferred (with reason)
 
