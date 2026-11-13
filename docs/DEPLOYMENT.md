@@ -31,6 +31,10 @@ It enforces:
   `Referrer-Policy: same-origin`
 - `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, `HttpOnly`
 - `X_FRAME_OPTIONS = DENY`
+- A restrictive `Content-Security-Policy` (`script-src 'self'`, no inline
+  scripts, `frame-ancestors 'none'`); Django admin paths are exempt because the
+  admin uses inline script
+- A 12-hour session lifetime from sign-in (`DJANGO_SESSION_COOKIE_AGE`)
 - `ManifestStaticFilesStorage` by default (override with
   `DJANGO_STATICFILES_STORAGE`)
 - Rotating file log handler in addition to the console
@@ -64,6 +68,8 @@ It enforces:
 | `DJANGO_PASSWORD_RESET_TIMEOUT` | no | Reset and verification link lifetime in seconds; default 86400 |
 | `DJANGO_VERIFICATION_RESEND_MAX` | no | Resend requests per IP/address per window; default 5 |
 | `DJANGO_VERIFICATION_RESEND_WINDOW` | no | Resend window in seconds; default 3600 |
+| `DJANGO_SESSION_COOKIE_AGE` | no | Session lifetime in seconds from sign-in; default 43200 |
+| `DJANGO_CONTENT_SECURITY_POLICY` | no | Override the built-in CSP; leave unset unless the policy must change |
 
 Generate the key with:
 
@@ -143,6 +149,21 @@ A production image would need: a pinned base image, `requirements/base.txt` only
 PostgreSQL and publishes it on loopback.
 
 Do not run `manage.py runserver` in production.
+
+## Configuration status
+
+Separating what the repository can prove from what only a deployment can.
+
+| Area | Status |
+|---|---|
+| Security headers, secure cookies, HSTS, TLS redirect, CSP | **Implemented in code**; `manage.py check --deploy` is clean with production settings |
+| Login throttling, password recovery, email verification | **Implemented and covered by tests**; mail delivery itself is not exercised |
+| SMTP credentials, `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`, secret key | **Requires operator configuration** via environment variables |
+| `X-Forwarded-For` trust (`DJANGO_LOGIN_TRUST_X_FORWARDED_FOR`) | **Requires operator decision**; only enable behind a proxy that overwrites the header |
+| TLS termination, redirect and HSTS behaviour | **Requires a real deployment** to observe |
+| `collectstatic` and hashed asset names | **Requires a real deployment** |
+| Backup and restore | **Not performed**; a restore has not been rehearsed |
+| Notification dispatcher | **Requires a scheduled job** on the host |
 
 ## Pre-flight checklist
 

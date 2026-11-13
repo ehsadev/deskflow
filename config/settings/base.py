@@ -81,6 +81,7 @@ INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
 # --- Middleware --------------------------------------------------------------
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "apps.core.middleware.ContentSecurityPolicyMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -153,9 +154,19 @@ LOGIN_URL = "accounts:login"
 LOGIN_REDIRECT_URL = "core:home"
 LOGOUT_REDIRECT_URL = "accounts:login"
 
+# A session lasts 12 hours from sign-in (Django's default is two weeks).
+# `SESSION_SAVE_EVERY_REQUEST` is deliberately left off: refreshing the expiry
+# on every request would write the session row on every page view without
+# changing the policy, and the query-count guards treat it as a regression.
+SESSION_COOKIE_AGE = env.int("DJANGO_SESSION_COOKIE_AGE", default=12 * 60 * 60)
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SAMESITE = "Lax"
+
+# Empty here: local development serves the app without a policy. Production
+# sets a restrictive default; see `production.py`.
+CONTENT_SECURITY_POLICY = ""
+CONTENT_SECURITY_POLICY_EXEMPT_PREFIXES = ("/admin/",)
 
 # --- Login abuse protection --------------------------------------------------
 # Failed authentication is counted per (email, IP) pair and per IP address in

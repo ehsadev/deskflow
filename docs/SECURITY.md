@@ -161,6 +161,22 @@ See `tests/test_organizations.py`, `tests/test_tasks.py`,
   server log, never to the public response.
 - The REST API renders JSON only in production; the browsable API is enabled by
   `development.py` alone.
+- Production sends a `Content-Security-Policy` with `script-src 'self'`,
+  `object-src 'none'`, `base-uri 'self'`, `form-action 'self'` and
+  `frame-ancestors 'none'`. `style-src` still allows inline styles because the
+  templates use `style` attributes; extracting those rules into `app.css` is the
+  remaining step before that exception can be removed. Admin paths are exempt
+  because Django's admin depends on inline script.
+
+### Session lifetime
+
+A session is valid for 12 hours from sign-in (`DJANGO_SESSION_COOKIE_AGE`,
+configurable), instead of Django's two-week default. The expiry is not refreshed
+per request: that would add a session write to every page view for no policy
+benefit. Logout ends the session immediately, and a password change or reset
+invalidates other sessions through the session auth hash. Sessions are not tied
+to browser close, so reopening the browser within the window keeps the user
+signed in.
 
 ## Secrets
 

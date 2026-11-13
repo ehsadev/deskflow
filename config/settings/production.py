@@ -34,6 +34,26 @@ SESSION_COOKIE_HTTPONLY = True
 
 X_FRAME_OPTIONS = "DENY"
 
+# Scripts and connections are limited to this origin. `style-src` permits inline
+# styles because the templates use `style` attributes for small layout tweaks;
+# removing those attributes is the prerequisite for dropping `'unsafe-inline'`.
+# Django's admin is exempt in middleware because it relies on inline script.
+CONTENT_SECURITY_POLICY = env.str(
+    "DJANGO_CONTENT_SECURITY_POLICY",
+    default=(
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "font-src 'self'; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
+        "frame-ancestors 'none'"
+    ),
+)
+
 # --- Static files ------------------------------------------------------------
 # `collectstatic` must have run; a CDN/whitenoise layer serves STATIC_ROOT.
 STATICFILES_STORAGE_BACKEND = env.str(
