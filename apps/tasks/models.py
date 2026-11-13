@@ -17,6 +17,15 @@ class TaskStatus(models.TextChoices):
     CANCELLED = "cancelled", "Cancelled"
 
 
+# The single definition of "open" for tasks: everything that is not finished.
+# The queryset, the lifecycle, and the dashboard aggregates all derive from
+# these, so a second hand-written list cannot quietly disagree with them.
+CLOSED_TASK_STATUSES: tuple[str, ...] = (TaskStatus.DONE, TaskStatus.CANCELLED)
+OPEN_TASK_STATUSES: tuple[str, ...] = tuple(
+    status.value for status in TaskStatus if status.value not in CLOSED_TASK_STATUSES
+)
+
+
 class TaskPriority(models.TextChoices):
     LOW = "low", "Low"
     MEDIUM = "medium", "Medium"
@@ -29,7 +38,7 @@ class TaskQuerySet(models.QuerySet["Task"]):
         return self.filter(organization=organization)
 
     def open(self) -> "TaskQuerySet":
-        return self.exclude(status__in=[TaskStatus.DONE, TaskStatus.CANCELLED])
+        return self.exclude(status__in=CLOSED_TASK_STATUSES)
 
     def with_relations(self) -> "TaskQuerySet":
         return self.select_related("project", "assignee", "created_by")

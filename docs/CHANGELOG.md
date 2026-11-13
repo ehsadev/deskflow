@@ -7,6 +7,12 @@ versioning is Semantic Versioning.
 
 ### Fixed
 
+- **Dashboard open-task count.** `backlog` was treated as open everywhere except
+  the organization-wide figure, which carried its own status list and omitted it,
+  so the dashboard under-counted by every backlog task. Open/closed is now
+  defined once in `apps.tasks.models` and shared by the queryset, the lifecycle
+  constant, and the dashboard. `tests/test_dashboard.py` asserts the actual
+  values for all seven statuses instead of only counting queries.
 - **VAPID subject validation** now matches RFC 8292: `normalize_subject()`
   accepted `http://`, which the documentation and the provider's own error
   message both excluded. `http:` is now rejected, along with malformed

@@ -17,18 +17,17 @@ from django.utils import timezone
 
 from apps.activity.models import Activity
 from apps.organizations.permissions import organization_required
-from apps.tasks.models import Task, TaskStatus
+from apps.tasks.models import (
+    CLOSED_TASK_STATUSES,
+    OPEN_TASK_STATUSES,
+    Task,
+    TaskStatus,
+)
 from apps.tickets.models import Ticket, TicketStatus
 
-# "Finished" work is excluded from the open counts; the two sets differ because
-# tasks and tickets have separate lifecycles.
-CLOSED_TASK_STATUSES = (TaskStatus.DONE, TaskStatus.CANCELLED)
-OPEN_TASK_STATUSES = (
-    TaskStatus.TODO,
-    TaskStatus.IN_PROGRESS,
-    TaskStatus.BLOCKED,
-    TaskStatus.IN_REVIEW,
-)
+# Task open/closed comes from `apps.tasks.models` so the dashboard cannot hold a
+# different opinion from the queryset. Tickets have their own lifecycle and are
+# defined here.
 CLOSED_TICKET_STATUSES = (TicketStatus.RESOLVED, TicketStatus.CLOSED)
 OPEN_TICKET_STATUSES = (
     TicketStatus.OPEN,

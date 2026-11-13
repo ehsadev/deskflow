@@ -149,13 +149,37 @@ updates a documented number rather than a silent regression.
 
 No existing assertion was weakened.
 
+### Behavioural coverage added after this phase
+
+Query counts prove a page is cheap; they say nothing about whether its figures
+are right. That distinction is not academic: the organization-wide open-task
+count introduced in this phase used a hand-written status list that omitted
+`backlog` (every other definition — `TaskQuerySet.open()`, the transition
+constant — excludes only `done` and `cancelled`). The page stayed fast and
+started under-counting by every backlog task.
+
+Fixed in the follow-up commit `fix(dashboard): include backlog tasks in open
+counts`:
+
+- `OPEN_TASK_STATUSES` / `CLOSED_TASK_STATUSES` now live in `apps.tasks.models`
+  and are shared by the queryset, the lifecycle constant, and the dashboard, so a
+  third copy cannot drift from them.
+- `tests/test_dashboard.py` asserts rendered values rather than SQL shape: all
+  five open statuses count toward the organization total, `done` and `cancelled`
+  do not, the personal count applies the same rule, unassigned work counts for
+  the organization but not for a person, and another tenant's open tasks are
+  excluded.
+
+Query counts were unaffected by the fix — the same two aggregate statements, with
+one status added to a `WHERE` clause.
+
 ## Verification
 
 ```
 manage.py check                              → System check identified no issues (0 silenced).
 manage.py makemigrations --check --dry-run   → No changes detected
-manage.py test tests                         → 162 tests, OK
-ruff format --check .                        → 167 files already formatted
+manage.py test tests                         → 170 tests, OK
+ruff format --check .                        → 169 files already formatted
 ruff check .                                 → 124 findings (pre-existing, see below)
 ```
 

@@ -6,7 +6,7 @@ tested exhaustively and reused by forms and the API.
 
 from __future__ import annotations
 
-from .models import TaskStatus
+from .models import CLOSED_TASK_STATUSES, TaskStatus
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     TaskStatus.BACKLOG: {TaskStatus.TODO, TaskStatus.CANCELLED},
@@ -31,7 +31,9 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     TaskStatus.CANCELLED: {TaskStatus.TODO},
 }
 
-TERMINAL_STATUSES: frozenset[str] = frozenset({TaskStatus.DONE, TaskStatus.CANCELLED})
+# Terminal and closed are the same set: a task that cannot be open is finished.
+# Shared rather than restated so the lifecycle and the aggregates cannot drift.
+TERMINAL_STATUSES: frozenset[str] = frozenset(CLOSED_TASK_STATUSES)
 
 
 def can_transition(current: str, target: str) -> bool:

@@ -26,7 +26,7 @@ activation is missing.
 | 14 | WhatsApp | `IMPLEMENTED` | Template-based provider, opt-in enforcement; no Meta account or approved template |
 | 15 | REST API | `COMPLETED` | v1, session auth, tenant-scoped viewsets, transitions, tests |
 | 16 | Custom Django admin | `IN_PROGRESS` | Useful list displays, filters, search, read-only activity, inlines. Custom dashboard/video pages not built |
-| 17 | Advanced testing and performance | `COMPLETED` | 162 tests; exact `assertNumQueries` guards on 6 views across 4 data shapes; dashboard 15 → 11 queries; `EXPLAIN ANALYZE` plans recorded. No load testing |
+| 17 | Advanced testing and performance | `COMPLETED` | 170 tests; exact `assertNumQueries` guards on 6 views across 4 data shapes; behavioural dashboard tests for every task status; dashboard 15 → 11 queries; `EXPLAIN ANALYZE` plans recorded. No load testing |
 | 18 | Production readiness | `IN_PROGRESS` | Production settings and checklist written; never deployed or rehearsed |
 | 19 | Offline development | `IN_PROGRESS` | Docs + scripts written; bundle not yet generated and proven |
 | 20 | Final review | `NOT_STARTED` | |
