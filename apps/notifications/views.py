@@ -20,6 +20,8 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
+from apps.core.http import safe_redirect_target
+
 from .models import (
     EXTERNAL_CHANNELS,
     Channel,
@@ -56,7 +58,13 @@ def notification_list(request: HttpRequest) -> HttpResponse:
 def mark_read(request: HttpRequest, pk: int) -> HttpResponse:
     notification = get_object_or_404(Notification, pk=pk, recipient=request.user)
     notification.mark_read()
-    return redirect(request.POST.get("next") or "notifications:list")
+    return redirect(
+        safe_redirect_target(
+            request,
+            request.POST.get("next"),
+            fallback="notifications:list",
+        )
+    )
 
 
 @login_required

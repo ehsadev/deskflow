@@ -22,6 +22,12 @@ STORAGES["staticfiles"] = {  # noqa: F405
 
 EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
 
+# The browsable API is a development aid only; production renders JSON.
+REST_FRAMEWORK["DEFAULT_RENDERER_CLASSES"] = [  # noqa: F405
+    "rest_framework.renderers.JSONRenderer",
+    "rest_framework.renderers.BrowsableAPIRenderer",
+]
+
 # Cookies stay usable over plain HTTP on localhost.
 SESSION_COOKIE_SECURE = False
 CSRF_COOKIE_SECURE = False

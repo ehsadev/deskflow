@@ -149,6 +149,22 @@ SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SAMESITE = "Lax"
 
+# --- Login abuse protection --------------------------------------------------
+# Failed authentication is counted per (email, IP) pair and per IP address in
+# the database, so every application worker shares the same state. There is
+# deliberately no email-only lockout: that would let an attacker deny service
+# to an account they do not own.
+LOGIN_THROTTLE_ENABLED = env.bool("DJANGO_LOGIN_THROTTLE_ENABLED", default=True)
+LOGIN_MAX_FAILURES = env.int("DJANGO_LOGIN_MAX_FAILURES", default=5)
+LOGIN_IP_MAX_FAILURES = env.int("DJANGO_LOGIN_IP_MAX_FAILURES", default=20)
+LOGIN_FAILURE_WINDOW = env.int("DJANGO_LOGIN_FAILURE_WINDOW", default=900)
+LOGIN_LOCKOUT_DURATION = env.int("DJANGO_LOGIN_LOCKOUT_DURATION", default=900)
+# Only enable this when a trusted reverse proxy overwrites the header. With the
+# default, `X-Forwarded-For` from a client is ignored entirely.
+LOGIN_TRUST_X_FORWARDED_FOR = env.bool(
+    "DJANGO_LOGIN_TRUST_X_FORWARDED_FOR", default=False
+)
+
 # --- Internationalization ----------------------------------------------------
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = "UTC"
@@ -209,9 +225,10 @@ REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": "apps.api.pagination.StandardResultsSetPagination",
     "PAGE_SIZE": 20,
     "DEFAULT_FILTER_BACKENDS": [],
+    # JSON only. The browsable API is added in `development.py`; it is an
+    # interactive surface with no place in a production deployment.
     "DEFAULT_RENDERER_CLASSES": [
         "rest_framework.renderers.JSONRenderer",
-        "rest_framework.renderers.BrowsableAPIRenderer",
     ],
     "EXCEPTION_HANDLER": "apps.api.exceptions.api_exception_handler",
 }

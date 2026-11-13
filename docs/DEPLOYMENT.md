@@ -49,6 +49,11 @@ It enforces:
 | `WHATSAPP_*` | no | Enables WhatsApp deliveries when all are set |
 | `WEBPUSH_VAPID_*` | no | Enables Web Push (also needs `pywebpush`) |
 | `NOTIFICATION_MAX_ATTEMPTS` | no | Default 5 |
+| `DJANGO_LOGIN_MAX_FAILURES` | no | Failed logins per (email, IP) pair before a lockout; default 5 |
+| `DJANGO_LOGIN_IP_MAX_FAILURES` | no | Failed logins per IP before a lockout; default 20 |
+| `DJANGO_LOGIN_FAILURE_WINDOW` | no | Counting window in seconds; default 900 |
+| `DJANGO_LOGIN_LOCKOUT_DURATION` | no | Temporary lockout in seconds; default 900 |
+| `DJANGO_LOGIN_TRUST_X_FORWARDED_FOR` | no | Set to `True` only behind a proxy that overwrites the header; default `False` |
 
 Generate the key with:
 
@@ -90,8 +95,22 @@ simpler to reason about.
 
 ## Health check
 
-`GET /healthz/` returns `{"status":"ok","database":"ok"}` with 200, or 503 when
-the database is unreachable. Point the load balancer at it.
+`GET /healthz/` returns `{"status":"ok","database":"ok"}` with 200, or
+`{"status":"error","database":"unavailable"}` with 503 when the database is
+unreachable. Exception detail goes to the server log only. Point the load
+balancer at it.
+
+## Login throttling and proxy trust
+
+The application counts failed logins in the database, so it needs no cache
+service and behaves the same on every worker. Two deployment notes:
+
+- `X-Forwarded-For` is ignored by default. If the app is behind a proxy, set
+  `DJANGO_LOGIN_TRUST_X_FORWARDED_FOR=True` **and** make sure the proxy replaces
+  the header rather than appending client-supplied values. Only the last entry
+  is used.
+- Keep a request-rate limit at the proxy as well. Per-IP counters in the
+  application do not stop a distributed attack; they are the inner layer.
 
 ## Container strategy (documented, not implemented)
 

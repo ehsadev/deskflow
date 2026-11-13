@@ -8,6 +8,8 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
+from apps.core.http import safe_redirect_target
+
 from .forms import InvitationForm, MembershipRoleForm, OrganizationForm
 from .middleware import SESSION_KEY
 from .models import Invitation, Membership, Organization
@@ -84,10 +86,13 @@ def organization_switch(request: HttpRequest, slug: str) -> HttpResponse:
         user=request.user,
     )
     request.session[SESSION_KEY] = membership.organization_id
-    next_url = request.POST.get("next") or "dashboard:index"
-    if not next_url.startswith("/"):
-        next_url = "dashboard:index"
-    return redirect(next_url)
+    return redirect(
+        safe_redirect_target(
+            request,
+            request.POST.get("next"),
+            fallback="dashboard:index",
+        )
+    )
 
 
 @login_required

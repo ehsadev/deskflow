@@ -60,6 +60,34 @@ class UserManager(BaseUserManager["User"]):
         return self.create_user(email, password, **extra_fields)
 
 
+class ThrottleCounter(models.Model):
+    """A durable failed-attempt counter.
+
+    Stored in the database rather than ``LocMemCache`` so that every
+    application worker enforces the same limit. Rows are keyed by an abstract
+    scope (for example one login pair or one IP address) and are removed when
+    the corresponding operation succeeds.
+    """
+
+    scope = models.CharField(max_length=32)
+    identifier = models.CharField(max_length=320)
+    failures = models.PositiveIntegerField(default=0)
+    window_started_at = models.DateTimeField(default=timezone.now)
+    locked_until = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["scope", "identifier"],
+                name="unique_throttle_counter",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.scope}:{self.identifier}"
+
+
 class User(AbstractBaseUser, PermissionsMixin):
     email = models.EmailField("email address", unique=True, db_index=True)
     full_name = models.CharField(max_length=150, blank=True)

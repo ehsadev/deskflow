@@ -28,9 +28,37 @@ ordinary web risks (CSRF, XSS, credential leakage).
 | Item | Status | Note |
 |---|---|---|
 | Multi-factor authentication | `DEFERRED` | Not required by current scope |
-| Rate limiting / lockout | `DEFERRED` | Should be added at the proxy or with `django-axes` before exposure to the internet |
 | Email verification on registration | `DEFERRED` | Registration alone grants no data access |
 | Password reset flow | `DEFERRED` | Needs an SMTP backend; console backend is used locally |
+
+### Login abuse protection
+
+Failed authentication is counted in the database (`accounts.ThrottleCounter`),
+not in a process-local cache, so every application worker enforces the same
+limit.
+
+- Two counters are kept: the (normalised email, client IP) pair and the client
+  IP alone. A pair lockout stops one client guessing one password; an IP lockout
+  stops one client spraying many accounts.
+- **There is no email-only lockout** on purpose: it would let anyone lock a
+  victim out by submitting wrong passwords for their address.
+- Defaults: 5 failures per pair in 15 minutes, 20 per IP in 15 minutes, each
+  followed by a 15-minute temporary lockout. Every value is configurable
+  (`DJANGO_LOGIN_MAX_FAILURES`, `DJANGO_LOGIN_IP_MAX_FAILURES`,
+  `DJANGO_LOGIN_FAILURE_WINDOW`, `DJANGO_LOGIN_LOCKOUT_DURATION`).
+- A successful login deletes the counter, and every failure inside an active
+  lockout returns the same generic form error as a wrong password. The lockout
+  therefore cannot be used to test whether an address exists.
+- `X-Forwarded-For` is ignored unless `DJANGO_LOGIN_TRUST_X_FORWARDED_FOR` is
+  enabled for a proxy that overwrites the header; only the last entry is used
+  and it must parse as an IP literal. A missing or malformed address falls back
+  to `REMOTE_ADDR`.
+- Throttle infrastructure errors fail open and are logged: a broken counter
+  must not take the login page down with it.
+
+Distributed credential stuffing from many addresses is **not** solved by
+per-IP counters alone. Keep a rate limit at the reverse proxy/CDN as the outer
+layer; the application limit is the second one.
 
 ## Authorization
 
@@ -85,6 +113,14 @@ See `tests/test_organizations.py`, `tests/test_tasks.py`,
 - `X_FRAME_OPTIONS = "DENY"` and `SECURE_CONTENT_TYPE_NOSNIFF` in production.
 - Logout is POST-only (Django 5+ behaviour), so a link cannot sign users out.
 - The Django admin requires `is_staff`; it is not reachable by ordinary members.
+- Redirect targets taken from a request body (`next`) are validated with
+  Django's `url_has_allowed_host_and_scheme` through `apps.core.http`. Absolute
+  URLs for another host and protocol-relative values such as `//evil.example`
+  fall back to a safe default.
+- `/healthz/` reports only `ok`/`unavailable`. Exception text is written to the
+  server log, never to the public response.
+- The REST API renders JSON only in production; the browsable API is enabled by
+  `development.py` alone.
 
 ## Secrets
 
