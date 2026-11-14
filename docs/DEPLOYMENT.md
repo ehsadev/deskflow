@@ -123,6 +123,11 @@ failure is logged and never marks an address verified — the flow fails closed
 towards no new membership. Automated tests use Django's locmem backend and parse
 the captured message; a real relay is required before deployment.
 
+Changing a user's email clears their verification, including edits made in
+Django admin. Operators should expect the account to lose organization creation
+and invitation acceptance until the new address is verified, which again
+requires working SMTP.
+
 The response is identical for known and unknown addresses, but only the known
 address performs synchronous delivery. That timing difference is measurable and
 is **not** eliminated in-process; measure it against the real relay and keep an

@@ -477,3 +477,24 @@ Preserved-file SHA-256 values recorded during verification:
 .gitignore  0834e9f87d3e4ef500a3700476dff44e4c7e8ebf34853157f75d30e2aab42899
 CLAUDE.md   3142f90e7fb5bf6773b03c3b35d04d3140ae9c568dd12d96688696ece7564288
 ```
+
+## H. Master audit findings (2026-11-15)
+
+Independent audit at revision `41d6c4b`. These are new findings; sections A–G
+above are preserved as recorded.
+
+| ID | Area | Severity | Finding | Status |
+|---|---|---|---|---|
+| F-01 | Authentication | High | Changing an account's email kept `email_verified_at`, so Django admin could attach a verified state to an address nobody proved | **FIXED** — `User.save()` clears verification whenever the address changes |
+| F-02 | Invitations | Medium | `Invitation.accept()` re-read only `email_verified_at`; a stale user instance or a concurrent email change could pass the address check | **FIXED** — the account row is locked and both address and proof are re-read inside the transaction |
+| F-03 | Membership | Medium | `create_organization()` trusted its caller; the verified gate existed only in the HTTP view, so a direct service caller could create an owner membership for an unverified account | **FIXED** — the service now requires a verified owner |
+| F-04 | Comments | Low | `add_comment()` accepted a task or ticket from another organization when called directly | **FIXED** — the target's organization must match the service argument |
+| F-05 | API consistency | Low | API project creation omitted the creator's lead membership that the HTML path creates | **FIXED** — both surfaces now add the creator as lead |
+| F-06 | Admin | Informational | Django admin can create or activate a `Membership` for an unverified account | **ACCEPTED** — operator-trusted path; documented in `SECURITY.md` |
+| F-07 | Enumeration | Informational | Registration reports that an email is already registered | **ACCEPTED** — deliberate UX trade-off; reset and verification responses remain non-enumerating |
+| F-08 | Email delivery | Informational | No real SMTP is configured; verification, invitations, and reset depend on the console backend locally | **DEFERRED** — deployment prerequisite, documented in `DEPLOYMENT.md` |
+
+Verification for this audit: `manage.py check` clean, `makemigrations --check`
+clean, focused security suites 31 tests OK, full suite **296 tests, OK** in
+285.405 s. Ruff formatting clean; `ruff check .` still reports the 129
+pre-existing advisory findings, unchanged in category and count.

@@ -94,6 +94,11 @@ opened.
   `email_verified_at` inside the transaction. A rejected attempt leaves the
   invitation pending, and the HTTP view redirects an unverified user to
   `/accounts/verify/pending/`.
+- **Verification is bound to one address.** Changing an account's email
+  (including through Django admin) clears `email_verified_at`; the old token
+  also stops matching because its hash includes the address. The new address
+  must be verified before the account can create an organization or accept an
+  invitation.
 
 ### Password recovery
 
@@ -155,7 +160,14 @@ class so viewsets cannot accidentally skip the check.
 - The last owner cannot be removed, and nobody can remove themselves.
 - An invitation can only be accepted by the invited, **verified** email
   address; unverified, revoked, expired, and already-accepted invitations
-  create no membership.
+  create no membership. Acceptance locks the account row and re-reads both the
+  address and its proof, so a stale instance or a concurrent email change
+  cannot slip through.
+- Creating an organization requires a verified owner in the service, not only
+  in the view; direct service callers cannot create an owner membership for an
+  unverified account.
+- A comment target must belong to the organization passed to the service; a
+  cross-organization task or ticket is rejected before anything is written.
 
 See `tests/test_organizations.py`, `tests/test_tasks.py`,
 `tests/test_tickets.py`, `tests/test_api.py`.

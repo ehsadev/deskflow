@@ -185,12 +185,42 @@ silent registry fallback. Verified end to end with
 
 ## Decisions
 
-- Invitation tokens remain the proof of mailbox ownership; an unverified account
-  presenting a valid token may join, because possession of the token is the
-  evidence the direct-add path lacked.
+- Invitation tokens are **not** proof of mailbox ownership: the inviter shares
+the link. Acceptance therefore requires a verified, matching address (see the
+SV-01 follow-up above).
 - The membership gate lives in the service, so the HTML view, admin action, and
   any direct service caller share it. Django admin remains an operator-trusted
   path.
 - Session expiry is enforced in middleware rather than by lengthening
   `SESSION_COOKIE_AGE`; this keeps the policy absolute without a per-request
   session write on read-only pages.
+
+## Master audit follow-up (2026-11-15)
+
+A full independent audit at `41d6c4b` found five further issues. Details and
+evidence are also in `SECURITY_VERIFICATION.md` section H.
+
+- **F-01 (High), email change kept verification.** `User.save()` normalised the
+  address but never touched `email_verified_at`, so an admin edit marked an
+  unproven address verified. `save()` now clears verification whenever the
+  stored address changes, including when `update_fields` names `email`.
+- **F-02 (Medium), acceptance race.** `Invitation.accept()` re-read only the
+  verification timestamp. It now locks the account row and re-checks both the
+  address and its proof inside the transaction, so a stale instance or a
+  concurrent email change cannot pass.
+- **F-03 (Medium), organization service bypass.** `create_organization()`
+  trusted its caller while only the view enforced verification. The service now
+  requires a verified owner.
+- **F-04 (Low), comment target isolation.** `add_comment()` did not compare the
+  task/ticket organization with its own argument. It now rejects a mismatch
+  before writing anything.
+- **F-05 (Low), API/HTML parity.** API project creation omitted the creator's
+  lead membership; both paths now add it.
+
+Accepted or deferred: Django admin can still create memberships directly
+(operator-trusted, documented), registration discloses an existing address by
+design, and real SMTP remains a deployment prerequisite.
+
+Verification: `manage.py check` clean; migrations clean; full suite **296 tests,
+OK** in 285.405 s; formatting clean; the 129 advisory Ruff findings are
+unchanged and still outside the blocking subset.
