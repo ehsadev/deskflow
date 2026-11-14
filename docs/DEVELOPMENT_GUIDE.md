@@ -88,6 +88,14 @@ and `python -m ruff check .` reports findings that are not enforced. Do not
 reformat unrelated files in a feature commit: run `ruff format` on the files you
 changed, and keep repository-wide reformatting in its own `style:` commit.
 
+CI (`.github/workflows/ci.yml`) enforces formatting and a blocking subset of
+lint that is always a defect: `ruff check . --select E9,F63,F7,F82` (syntax
+errors and undefined names). The full default ruleset still reports advisory
+findings — mostly `RUF012` mutable class attributes, plus quoted annotations and
+stale `noqa` markers — and runs as a non-blocking step so the count is visible
+without disabling whole categories. Advisory findings are not evidence of a
+runtime bug; treat new ones in changed files as your responsibility.
+
 Conventions the formatter does not express (double quotes,
 `from __future__ import annotations`, explicit type hints on services) follow
 the existing files.
