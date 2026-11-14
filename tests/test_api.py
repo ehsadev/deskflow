@@ -4,6 +4,7 @@ from django.test import TestCase
 from django.urls import reverse
 
 from apps.activity.models import Activity
+from apps.projects.models import Project, ProjectMembership, ProjectRole
 from apps.tasks.models import TaskStatus
 
 from .factories import (
@@ -221,3 +222,21 @@ class ApiTeamPermissionTests(TestCase):
             url, {"name": "Shadow"}, content_type="application/json"
         )
         self.assertEqual(write.status_code, 403)
+
+
+class ApiProjectCreationTests(TestCase):
+    def test_creator_becomes_project_lead(self):
+        owner = make_user("owner@example.com")
+        organization = make_org("Acme", owner)
+        self.client.force_login(owner)
+
+        response = self.client.post(
+            reverse("api-v1:project-list", kwargs={"org_slug": organization.slug}),
+            {"name": "API project"},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.content)
+        project = Project.objects.get(organization=organization, name="API project")
+        membership = ProjectMembership.objects.get(project=project, user=owner)
+        self.assertEqual(membership.role, ProjectRole.LEAD)

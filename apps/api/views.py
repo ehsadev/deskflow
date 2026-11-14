@@ -20,7 +20,7 @@ from apps.activity.services import add_comment
 from apps.accounts.models import User
 from apps.notifications.models import Notification
 from apps.organizations.models import Membership, Organization
-from apps.projects.models import Project
+from apps.projects.models import Project, ProjectMembership, ProjectRole
 from apps.tasks.models import Task
 from apps.tasks.services import assign_task, change_task_status, create_task
 from apps.tasks.transitions import allowed_targets as task_allowed_targets
@@ -127,8 +127,14 @@ class ProjectViewSet(OrganizationScopedViewSet):
         return [IsAuthenticated(), IsOrganizationMember()]
 
     def perform_create(self, serializer):
-        serializer.save(
+        project = serializer.save(
             organization=self.get_organization(), created_by=self.request.user
+        )
+        # Match the HTML create path: the creator leads the project.
+        ProjectMembership.objects.get_or_create(
+            project=project,
+            user=self.request.user,
+            defaults={"role": ProjectRole.LEAD},
         )
 
 
