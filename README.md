@@ -17,7 +17,7 @@ PostgreSQL from day one, and authorization enforced on the server.
 | Django | 6.1.3 |
 | Python | 3.13 |
 | Database | PostgreSQL 17 (Docker, host port 5433) |
-| Tests | 114 automated tests, all passing |
+| Tests | 264 automated tests, all passing |
 
 Detailed, always-current status lives in [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md).
 That file — not this README — is the source of truth for what works.
@@ -56,8 +56,17 @@ python -m venv .venv
 .venv/Scripts/python.exe manage.py runserver 8000
 ```
 
-Open <http://127.0.0.1:8000/>, register an account, and create an organization —
-the creator becomes its owner.
+Open <http://127.0.0.1:8000/> and follow the onboarding flow:
+
+1. **Register** an account with your email address and name.
+2. **Open the verification link** sent to that address. Registration does not
+   sign you in.
+3. **Sign in** after verifying. An unverified address can sign in but cannot
+   create an organization.
+4. **Create an organization** — the creator becomes its owner — or open the
+   invitation link an existing member shares with you.
+
+Once you belong to an organization, `/` takes you to its dashboard.
 
 The ASGI application runs under Uvicorn:
 
