@@ -12,13 +12,15 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.accounts.models import User
-from apps.organizations.models import Invitation, Membership
+from apps.activity.models import Comment
+from apps.activity.services import add_comment
+from apps.organizations.models import Invitation, Membership, Organization
 from apps.organizations.roles import Role
-from apps.organizations.services import add_or_invite_member
+from apps.organizations.services import add_or_invite_member, create_organization
 from apps.projects.models import Project
 from apps.teams.models import Team
 
-from .factories import add_member, make_org, make_project, make_user
+from .factories import add_member, make_org, make_project, make_task, make_user
 
 
 class UnverifiedMembershipTests(TestCase):
@@ -322,3 +324,122 @@ class MembershipRevocationTests(TestCase):
             reverse("organizations:detail", args=[organization.slug])
         )
         self.assertEqual(response.status_code, 403)
+
+
+class EmailChangeInvalidationTests(TestCase):
+    """Verification proves one address and must not survive an address change."""
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.user = make_user("member@example.com")
+
+    def test_changing_the_email_clears_verification(self):
+        self.assertTrue(self.user.is_email_verified)
+
+        self.user.email = "changed@example.com"
+        self.user.save()
+
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.email, "changed@example.com")
+        self.assertIsNone(self.user.email_verified_at)
+        self.assertFalse(self.user.is_email_verified)
+
+    def test_changing_only_the_name_keeps_verification(self):
+        self.user.full_name = "Still Verified"
+        self.user.save()
+
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_email_verified)
+
+    def test_new_address_cannot_accept_an_invitation_after_a_change(self):
+        invitation = Invitation.objects.create(
+            organization=self.organization,
+            email="victim@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        # A verified account moves its address onto the invitation target; the
+        # change must discard the old proof.
+        self.user.email = "victim@example.com"
+        self.user.save()
+
+        with self.assertRaises(ValidationError):
+            invitation.accept(self.user)
+
+        self.assertFalse(
+            Membership.objects.filter(
+                organization=self.organization, user=self.user
+            ).exists()
+        )
+        invitation.refresh_from_db()
+        self.assertIsNone(invitation.accepted_at)
+
+    def test_stale_verified_instance_cannot_accept_after_a_concurrent_change(self):
+        invitation = Invitation.objects.create(
+            organization=self.organization,
+            email="member@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        stale = User.objects.get(pk=self.user.pk)
+        User.objects.filter(pk=self.user.pk).update(
+            email="moved@example.com", email_verified_at=None
+        )
+
+        with self.assertRaises(ValidationError):
+            invitation.accept(stale)
+
+        self.assertFalse(
+            Membership.objects.filter(
+                organization=self.organization, user=self.user
+            ).exists()
+        )
+        invitation.refresh_from_db()
+        self.assertIsNone(invitation.accepted_at)
+
+
+class OrganizationCreationInvariantTests(TestCase):
+    """Owner membership requires a verified address at the service boundary."""
+
+    def test_unverified_owner_cannot_create_an_organization(self):
+        user = make_user("unverified@example.com", verified=False)
+
+        with self.assertRaises(ValidationError):
+            create_organization(name="Shadow", description="", owner=user)
+
+        self.assertFalse(Organization.objects.filter(name="Shadow").exists())
+        self.assertFalse(Membership.objects.filter(user=user, role=Role.OWNER).exists())
+
+    def test_verified_owner_still_creates_an_organization(self):
+        user = make_user("verified@example.com")
+
+        organization = create_organization(name="Real", description="", owner=user)
+
+        self.assertTrue(
+            Membership.objects.filter(
+                organization=organization, user=user, role=Role.OWNER, is_active=True
+            ).exists()
+        )
+
+
+class CommentServiceIsolationTests(TestCase):
+    """The comment service rejects a target from another organization."""
+
+    def test_cross_organization_target_is_rejected(self):
+        owner = make_user("owner@example.com")
+        organization = make_org("Acme", owner)
+        other_owner = make_user("other@example.com")
+        other_organization = make_org("Globex", other_owner)
+        foreign_project = make_project(other_organization, other_owner)
+        foreign_task = make_task(other_organization, foreign_project, other_owner)
+
+        with self.assertRaises(ValidationError):
+            add_comment(
+                author=owner,
+                organization=organization,
+                body="should not persist",
+                task=foreign_task,
+            )
+
+        self.assertFalse(Comment.objects.filter(task=foreign_task).exists())

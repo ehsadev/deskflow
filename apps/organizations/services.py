@@ -18,6 +18,12 @@ def create_organization(*, name: str, description: str, owner: User) -> Organiza
     An organization with no owner would be unmanageable, so both rows are
     written inside one transaction.
     """
+    # The HTTP view already redirects unverified users; enforcing it here keeps
+    # the invariant true for every caller, including admin and future APIs.
+    if not owner.is_email_verified:
+        raise ValidationError(
+            "Verify your email address before creating an organization."
+        )
     organization = Organization(name=name, description=description, created_by=owner)
     organization.full_clean(exclude=["slug"])
     organization.save()

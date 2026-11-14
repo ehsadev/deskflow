@@ -12,6 +12,7 @@ import uuid
 from datetime import timedelta
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.utils import timezone
@@ -225,16 +226,21 @@ class Invitation(TimeStampedModel):
             locked = Invitation.objects.select_for_update().get(pk=self.pk)
             if not locked.is_actionable:
                 raise ValidationError("This invitation is no longer valid.")
-            # Re-read under the transaction: verification could have been
-            # revoked, or the caller could hold a stale user instance.
-            user.refresh_from_db(fields=["email_verified_at"])
-            if not user.is_email_verified:
+            # Lock the account row and re-read both the address and its proof:
+            # the caller may hold a stale instance, and an email change could
+            # land between the checks above and membership creation.
+            account = get_user_model().objects.select_for_update().get(pk=user.pk)
+            if account.email.lower() != locked.email.lower():
+                raise ValidationError(
+                    "This invitation was issued to a different email address."
+                )
+            if not account.is_email_verified:
                 raise ValidationError(
                     "Verify your email address before accepting this invitation."
                 )
             membership, _ = Membership.objects.get_or_create(
                 organization=locked.organization,
-                user=user,
+                user=account,
                 defaults={"role": locked.role},
             )
             if not membership.is_active:

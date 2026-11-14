@@ -58,6 +58,9 @@ def add_comment(
         raise ValidationError(
             "A comment must target exactly one of a task or a ticket."
         )
+    target = task if task is not None else ticket
+    if target.organization_id != organization.pk:
+        raise ValidationError("The comment target belongs to another organization.")
 
     comment = Comment.objects.create(
         organization=organization, author=author, body=body, task=task, ticket=ticket

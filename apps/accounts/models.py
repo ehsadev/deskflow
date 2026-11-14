@@ -140,4 +140,25 @@ class User(AbstractBaseUser, PermissionsMixin):
     def save(self, *args: Any, **kwargs: Any) -> None:
         if self.email:
             self.email = UserManager.normalize_email_value(self.email)
+
+        # Verification proves ownership of one specific address. Changing the
+        # address discards that proof; otherwise an administrator editing an
+        # email would silently mark an unproven address verified.
+        update_fields = kwargs.get("update_fields")
+        email_written = update_fields is None or "email" in update_fields
+        if self.pk and email_written:
+            previous_email = (
+                type(self)
+                .objects.filter(pk=self.pk)
+                .values_list("email", flat=True)
+                .first()
+            )
+            if (
+                previous_email is not None
+                and previous_email.lower() != self.email.lower()
+            ):
+                self.email_verified_at = None
+                if update_fields is not None:
+                    kwargs["update_fields"] = set(update_fields) | {"email_verified_at"}
+
         super().save(*args, **kwargs)
