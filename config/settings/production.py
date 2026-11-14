@@ -82,3 +82,8 @@ LOGGING["handlers"]["file"] = {  # noqa: F405
     "formatter": "verbose",
 }
 LOGGING["root"]["handlers"] = ["console", "file"]  # noqa: F405
+# The base configuration gives these loggers console handlers with
+# `propagate = False`, so attaching the file handler to root alone would leave
+# application and security diagnostics out of `deskflow.log`.
+for _logger_name in ("apps", "django", "django.db.backends"):
+    LOGGING["loggers"][_logger_name]["handlers"] = ["console", "file"]  # noqa: F405
