@@ -28,7 +28,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **284 tests, OK** |
+| Test suite | `manage.py test tests` | **288 tests, OK** |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
@@ -106,15 +106,17 @@ Database-backed login throttling (per email+IP and per IP, temporary lockout,
 no email-only lockout, opt-in `X-Forwarded-For`); Django-native password
 recovery with single-use expiring tokens, SMTP configuration, and per-IP/address
 request limits; email verification that gates organization creation, direct
-membership addition, and cannot be reused; atomic resend admission; explicit
+membership addition, and invitation acceptance, and cannot be reused; atomic
+resend admission; explicit
 retention for expired throttle counters; absolute 12-hour session lifetime;
 validated `next` redirects; JSON-only API rendering in production; sanitized
 health check; CSP.
 
 Membership now requires proof of the mailbox: an existing but unverified
-account is invited rather than added. The project API validates `team` against
-the active organization on create and update, closing a cross-tenant relation
-and name-disclosure path.
+account is invited rather than added, and an invitation can only be accepted by
+an account that has verified the matching address. The project API validates
+`team` against the active organization on create and update, closing a
+cross-tenant relation and name-disclosure path.
 
 ### API — `TESTED`
 `/api/v1/` with session authentication, slug-scoped organizations, membership and

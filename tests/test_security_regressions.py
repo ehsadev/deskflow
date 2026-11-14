@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
-from django.test import TestCase
-from django.urls import reverse
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
+from django.core.exceptions import ValidationError
+from django.db import connections
+from django.test import TestCase, TransactionTestCase
+from django.urls import reverse
+from django.utils import timezone
+
+from apps.accounts.models import User
 from apps.organizations.models import Invitation, Membership
 from apps.organizations.roles import Role
 from apps.organizations.services import add_or_invite_member
@@ -88,7 +95,8 @@ class UnverifiedMembershipTests(TestCase):
         self.assertEqual(obj.role, Role.ADMIN)
         self.assertTrue(obj.is_active)
 
-    def test_unverified_account_can_join_with_an_invitation_token(self):
+    def test_unverified_account_cannot_accept_an_invitation(self):
+        """An unproven address claim cannot turn a shared token into access."""
         attacker = make_user("victim@example.com", verified=False)
         _, invitation = add_or_invite_member(
             organization=self.organization,
@@ -97,10 +105,121 @@ class UnverifiedMembershipTests(TestCase):
             invited_by=self.owner,
         )
 
-        membership = invitation.accept(attacker)
+        with self.assertRaises(ValidationError):
+            invitation.accept(attacker)
 
-        self.assertEqual(membership.organization, self.organization)
-        self.assertTrue(membership.is_active)
+        self.assertFalse(
+            Membership.objects.filter(
+                organization=self.organization, user=attacker
+            ).exists()
+        )
+        invitation.refresh_from_db()
+        self.assertIsNone(invitation.accepted_at)
+        self.assertTrue(invitation.is_actionable)
+
+    def test_unverified_http_acceptance_is_redirected_to_verification(self):
+        attacker = make_user("victim@example.com", verified=False)
+        _, invitation = add_or_invite_member(
+            organization=self.organization,
+            email="victim@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        self.client.force_login(attacker)
+
+        response = self.client.get(
+            reverse("organizations:accept_invitation", args=[invitation.token])
+        )
+
+        self.assertRedirects(response, reverse("accounts:verify_pending"))
+        self.assertFalse(
+            Membership.objects.filter(
+                organization=self.organization, user=attacker
+            ).exists()
+        )
+        invitation.refresh_from_db()
+        self.assertIsNone(invitation.accepted_at)
+
+    def test_revoked_invitation_cannot_be_accepted_even_when_verified(self):
+        member = make_user("member@example.com")
+        # Built directly: the account is already verified, so the service would
+        # add it instead of creating an invitation.
+        invitation = Invitation.objects.create(
+            organization=self.organization,
+            email="member@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        invitation.revoked_at = timezone.now()
+        invitation.save(update_fields=["revoked_at"])
+
+        with self.assertRaises(ValidationError):
+            invitation.accept(member)
+
+        self.assertFalse(
+            Membership.objects.filter(
+                organization=self.organization, user=member
+            ).exists()
+        )
+
+    def test_accepted_invitation_cannot_be_reused(self):
+        member = make_user("member@example.com")
+        invitation = Invitation.objects.create(
+            organization=self.organization,
+            email="member@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        invitation.accept(member)
+
+        with self.assertRaises(ValidationError):
+            invitation.accept(member)
+
+        self.assertEqual(
+            Membership.objects.filter(
+                organization=self.organization, user=member
+            ).count(),
+            1,
+        )
+
+
+class ConcurrentInvitationAcceptanceTests(TransactionTestCase):
+    """Concurrent acceptance consumes the invitation exactly once."""
+
+    def test_two_acceptances_create_one_membership(self):
+        owner = make_user("owner@example.com")
+        organization = make_org("Acme", owner)
+        member = make_user("member@example.com")
+        invitation = Invitation.objects.create(
+            organization=organization,
+            email="member@example.com",
+            role=Role.MEMBER,
+            invited_by=owner,
+        )
+        barrier = threading.Barrier(2)
+
+        def attempt() -> str:
+            try:
+                fresh_user = User.objects.get(pk=member.pk)
+                fresh_invitation = Invitation.objects.get(pk=invitation.pk)
+                barrier.wait(timeout=20)
+                fresh_invitation.accept(fresh_user)
+                return "accepted"
+            except ValidationError:
+                return "rejected"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _index: attempt(), range(2)))
+
+        self.assertEqual(sorted(outcomes), ["accepted", "rejected"])
+        self.assertEqual(
+            Membership.objects.filter(organization=organization, user=member).count(),
+            1,
+        )
+        invitation.refresh_from_db()
+        self.assertIsNotNone(invitation.accepted_at)
 
 
 class ProjectTeamIsolationTests(TestCase):

@@ -85,11 +85,15 @@ opened.
 - **Membership requires a verified address.** `add_or_invite_member()` adds an
   existing account directly only when that account has verified its email. An
   unverified account claiming an address is an unproven claim on it, so the
-  action produces an invitation instead. Membership (and therefore access to
-  organization data) then requires the token that only the mailbox receives.
-- The invitation model is unchanged: an invitation is still addressed to an
-  email and can only be accepted by a signed-in user whose address matches.
-  Possession of the token is the proof of mailbox ownership.
+  action produces an invitation instead. Membership is granted only after the
+  account verifies that address **and** presents the invitation.
+- **Invitation acceptance requires a verified address.** The invitation link is
+  created for the inviter to share; the application does not email it, so the
+  token is not proof of mailbox ownership. `Invitation.accept()` requires the
+  signed-in user's address to match and that address to be verified, re-reading
+  `email_verified_at` inside the transaction. A rejected attempt leaves the
+  invitation pending, and the HTTP view redirects an unverified user to
+  `/accounts/verify/pending/`.
 
 ### Password recovery
 
@@ -149,7 +153,9 @@ class so viewsets cannot accidentally skip the check.
 - A foreign user cannot switch the session to an organization they do not
   belong to (404).
 - The last owner cannot be removed, and nobody can remove themselves.
-- An invitation can only be accepted by the invited email address.
+- An invitation can only be accepted by the invited, **verified** email
+  address; unverified, revoked, expired, and already-accepted invitations
+  create no membership.
 
 See `tests/test_organizations.py`, `tests/test_tasks.py`,
 `tests/test_tickets.py`, `tests/test_api.py`.

@@ -114,6 +114,15 @@ If mail cannot be delivered, the reset request still returns the same page; the
 failure is logged server-side and never discloses whether the address exists.
 Verify a real message to a real mailbox before announcing password recovery.
 
+**Invitations and verification.** The application does not email invitations;
+the inviter receives the link in the UI and shares it out of band. Acceptance
+still requires the account's email to be verified, so verification delivery is a
+hard prerequisite: without working SMTP nobody can verify an address and
+therefore nobody can accept an invitation or create an organization. Delivery
+failure is logged and never marks an address verified — the flow fails closed
+towards no new membership. Automated tests use Django's locmem backend and parse
+the captured message; a real relay is required before deployment.
+
 The response is identical for known and unknown addresses, but only the known
 address performs synchronous delivery. That timing difference is measurable and
 is **not** eliminated in-process; measure it against the real relay and keep an

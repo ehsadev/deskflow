@@ -17,7 +17,7 @@ PostgreSQL from day one, and authorization enforced on the server.
 | Django | 6.1.3 |
 | Python | 3.13 |
 | Database | PostgreSQL 17 (Docker, host port 5433) |
-| Tests | 284 automated tests, all passing |
+| Tests | 288 automated tests, all passing |
 
 Detailed, always-current status lives in [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md).
 That file — not this README — is the source of truth for what works.

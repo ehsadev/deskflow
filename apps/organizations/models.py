@@ -203,18 +203,35 @@ class Invitation(TimeStampedModel):
         )
 
     def accept(self, user) -> Membership:
-        """Consume the invitation and create the membership atomically."""
+        """Consume the invitation and create the membership atomically.
+
+        Membership requires both a matching address and a verified one. The
+        invitation link is shared by the inviter rather than delivered to the
+        mailbox by the application, so holding the token does not prove the
+        account owner controls the address.
+        """
         if not self.is_actionable:
             raise ValidationError("This invitation is no longer valid.")
         if user.email.lower() != self.email.lower():
             raise ValidationError(
                 "This invitation was issued to a different email address."
             )
+        if not user.is_email_verified:
+            raise ValidationError(
+                "Verify your email address before accepting this invitation."
+            )
 
         with transaction.atomic():
             locked = Invitation.objects.select_for_update().get(pk=self.pk)
             if not locked.is_actionable:
                 raise ValidationError("This invitation is no longer valid.")
+            # Re-read under the transaction: verification could have been
+            # revoked, or the caller could hold a stale user instance.
+            user.refresh_from_db(fields=["email_verified_at"])
+            if not user.is_email_verified:
+                raise ValidationError(
+                    "Verify your email address before accepting this invitation."
+                )
             membership, _ = Membership.objects.get_or_create(
                 organization=locked.organization,
                 user=user,

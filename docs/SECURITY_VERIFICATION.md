@@ -448,6 +448,7 @@ code and remediated in Phase 20; evidence is in `PHASE_REPORTS/PHASE-20.md`.
 | Finding | Status | Change | Regression tests |
 |---|---|---|---|
 | SV-01 unverified membership | **FIXED** | `add_or_invite_member()` requires a verified address before direct addition; unverified claims receive an invitation | `tests/test_security_regressions.py::UnverifiedMembershipTests` (5) |
+| SV-01 follow-up: invitation acceptance | **FIXED** | The initial remediation assumed the token proved mailbox ownership, but the link is shared by the inviter, not emailed. `Invitation.accept()` now requires `is_email_verified` as well as an address match, inside the locked transaction | `UnverifiedMembershipTests` acceptance cases, `ConcurrentInvitationAcceptanceTests` (1); full suite 288 tests |
 | SV-02 foreign team in project API | **FIXED** | `ProjectSerializer.validate_team()` scopes `team` to the active organization on create and update | `ProjectTeamIsolationTests` (4) |
 | SV-03 session renewed by writes | **FIXED** | `AbsoluteSessionTimeoutMiddleware` + `user_logged_in` stamp enforce an absolute deadline | `tests/test_auth_hardening.py::AbsoluteSessionTests` (3) |
 | SV-04 concurrent resend admission | **FIXED** | `consume_attempts()` checks and increments both scopes under row locks in one transaction | `ResendAdmissionTests`, `ConcurrentResendTests` (2) |

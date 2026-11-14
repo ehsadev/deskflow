@@ -197,6 +197,11 @@ def accept_invitation(request: HttpRequest, token) -> HttpResponse:
         raise PermissionDenied(
             "This invitation was issued to a different email address."
         )
+    if not request.user.is_email_verified:
+        messages.error(
+            request, "Verify your email address before accepting this invitation."
+        )
+        return redirect("accounts:verify_pending")
 
     try:
         membership = invitation.accept(request.user)

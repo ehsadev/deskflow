@@ -37,6 +37,24 @@ unchanged.
 - accepting the invitation token still creates the membership;
 - revoked memberships remain denied.
 
+**Follow-up (2026-11-15).** The first remediation assumed the invitation token
+proved mailbox ownership. That was wrong: the invite view shows the link to the
+inviter for sharing and no invitation email is sent, so a token can reach an
+account that never proved the address. `Invitation.accept()` checked only an
+email match, and a regression test asserted that vulnerable behaviour, which is
+why the suite stayed green.
+
+Acceptance now requires `user.is_email_verified` as well as a matching address.
+The check runs before locking and is re-read with `refresh_from_db()` inside the
+locked transaction, so a stale instance or a concurrent change cannot bypass
+it. The HTTP view redirects an unverified user to the verification-pending page;
+the service raises `ValidationError`, which leaves the invitation pending.
+
+Tests: unverified service and HTTP acceptance create no membership and leave
+the invitation pending; revoked and already-accepted invitations are rejected;
+verified matching acceptance still works; two concurrent acceptances produce
+exactly one membership. Full suite: 288 tests, OK.
+
 ### SV-02 — project API attached a foreign team
 
 **Root cause.** `ProjectSerializer` exposed `team` with an unscoped queryset,
