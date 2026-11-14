@@ -49,8 +49,29 @@ else
   echo ".env already exists; leaving it untouched"
 fi
 
+if [ "${OFFLINE:-0}" = "1" ]; then
+  # The bundle must be proven intact and the database image must already be on
+  # the machine before Compose is asked to start anything: offline mode must
+  # never depend on a registry pull.
+  echo "== verifying offline bundle =="
+  bash scripts/verify_offline_bundle.sh --checksums-only
+
+  echo "== ensuring bundled PostgreSQL image =="
+  archive="offline/docker-images/postgres-17-alpine.tar"
+  [ -f "$archive" ] || die "missing $archive; regenerate the bundle online"
+  if docker image inspect postgres:17-alpine >/dev/null 2>&1; then
+    echo "postgres:17-alpine already loaded"
+  else
+    docker load -i "$archive" || die "could not load $archive"
+  fi
+fi
+
 echo "== starting PostgreSQL =="
-docker compose up -d
+if [ "${OFFLINE:-0}" = "1" ]; then
+  docker compose up -d --pull never
+else
+  docker compose up -d
+fi
 for _ in $(seq 1 30); do
   [ "$(docker inspect --format '{{.State.Health.Status}}' deskflow-db 2>/dev/null || echo missing)" = "healthy" ] && break
   sleep 2

@@ -115,7 +115,12 @@ After copying, verify checksums **on the target** before installing anything.
 
 ```bash
 ./scripts/verify_offline_bundle.sh
+./scripts/verify_offline_bundle.sh --checksums-only   # before a venv exists
 ```
+
+`--checksums-only` skips the pip resolution step, so it works on a fresh
+machine; the setup script runs it before touching Docker or installing
+anything, then runs the full check once a virtual environment exists.
 
 It checks:
 
@@ -158,7 +163,15 @@ migrations and checks:
 OFFLINE=1 ./scripts/setup_local.sh
 ```
 
+In offline mode the script now verifies the bundle's checksums **first**, then
+ensures `postgres:17-alpine` is present — loading the bundled archive only when
+`docker image inspect` says it is missing — and only then starts Compose with
+`--pull never`. A missing, empty, or unreadable archive fails before the
+database is touched; there is no fallback registry pull.
+
 ## 6. Load the PostgreSQL image offline
+
+`setup_local.sh` does this automatically in offline mode; the manual steps are:
 
 ```bash
 docker load -i offline/docker-images/postgres-17-alpine.tar
