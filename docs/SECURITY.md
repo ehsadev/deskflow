@@ -51,8 +51,15 @@ limit.
   enabled for a proxy that overwrites the header; only the last entry is used
   and it must parse as an IP literal. A missing or malformed address falls back
   to `REMOTE_ADDR`.
+- Resend and password-reset allowances are consumed atomically: the admission
+  check and the increment share one transaction and the same row locks, so
+  concurrent requests cannot all pass the check.
 - Throttle infrastructure errors fail open and are logged: a broken counter
   must not take the login page down with it.
+- Expired counters do not block anyone but still occupy rows. Retention is
+  explicit: `manage.py purge_throttle_counters --retention-days 7` deletes only
+  rows whose lockout has ended and whose last update is older than the window.
+  Schedule it (see `DEPLOYMENT.md`); it is safe to re-run.
 
 Distributed credential stuffing from many addresses is **not** solved by
 per-IP counters alone. Keep a rate limit at the reverse proxy/CDN as the outer
@@ -75,8 +82,14 @@ opened.
   send is throttled per IP and per address (`DJANGO_VERIFICATION_RESEND_MAX`,
   `DJANGO_VERIFICATION_RESEND_WINDOW`) using the same database counters as
   login throttling.
+- **Membership requires a verified address.** `add_or_invite_member()` adds an
+  existing account directly only when that account has verified its email. An
+  unverified account claiming an address is an unproven claim on it, so the
+  action produces an invitation instead. Membership (and therefore access to
+  organization data) then requires the token that only the mailbox receives.
 - The invitation model is unchanged: an invitation is still addressed to an
   email and can only be accepted by a signed-in user whose address matches.
+  Possession of the token is the proof of mailbox ownership.
 
 ### Password recovery
 
@@ -97,8 +110,17 @@ opened.
 - The token is stored in the session and the browser is redirected to a
   token-free URL, so it is not sent in a `Referer` header or rendered into the
   page.
+- Requests are bounded per IP and per address
+  (`DJANGO_PASSWORD_RESET_REQUEST_MAX`, `DJANGO_PASSWORD_RESET_REQUEST_WINDOW`).
+  Over-limit requests still receive the same redirect and no mail.
 - Production sends mail through the SMTP settings in `DEPLOYMENT.md`; the
   development backend prints to the console.
+- **Residual, not solved in-process:** known and unknown addresses execute
+  different work (one delivers mail synchronously, the other does not), so a
+  timing observer can still distinguish them even though the response is
+  identical. Measure this against the real relay and keep an edge request
+  limit; moving delivery off the request path would close it and is not
+  implemented here.
 
 ## Authorization
 
@@ -171,12 +193,15 @@ See `tests/test_organizations.py`, `tests/test_tasks.py`,
 ### Session lifetime
 
 A session is valid for 12 hours from sign-in (`DJANGO_SESSION_COOKIE_AGE`,
-configurable), instead of Django's two-week default. The expiry is not refreshed
-per request: that would add a session write to every page view for no policy
-benefit. Logout ends the session immediately, and a password change or reset
-invalidates other sessions through the session auth hash. Sessions are not tied
-to browser close, so reopening the browser within the window keeps the user
-signed in.
+configurable), instead of Django's two-week default. This is an **absolute**
+deadline: Django rewrites the session row's expiry whenever the session is
+modified, so `AbsoluteSessionTimeoutMiddleware` stamps the sign-in time in the
+session and ends it once the configured age has elapsed, regardless of later
+writes such as switching organizations. Sessions created before the stamp
+existed start their clock on the next request rather than being logged out.
+Logout ends the session immediately, and a password change or reset invalidates
+other sessions through the session auth hash. Sessions are not tied to browser
+close, so reopening the browser within the window keeps the user signed in.
 
 ## Secrets
 
@@ -224,6 +249,10 @@ suite deliberately never contacts.
 
 ## Logging and privacy
 
+- Production attaches the rotating file handler to the `apps`, `django`, and
+  `django.db.backends` loggers as well as root; those loggers set
+  `propagate = False`, so a root-only file handler would have hidden
+  application and security diagnostics from `deskflow.log`.
 - Notification logging records event type, recipient id, and channels — never
   message bodies or credentials.
 - HTTP transport failures log the URL and exception type; provider error bodies

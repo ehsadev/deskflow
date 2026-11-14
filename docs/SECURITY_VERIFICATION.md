@@ -440,6 +440,27 @@ regression tests before deployment. Resolve the session-policy discrepancy and
 abuse-control findings, then complete representative staging verification. Passing
 264 existing tests does not override reproduced identity and tenant-boundary flaws.
 
+## G. Remediation status (2026-11-15)
+
+The findings above are preserved as recorded. They were re-checked against the
+code and remediated in Phase 20; evidence is in `PHASE_REPORTS/PHASE-20.md`.
+
+| Finding | Status | Change | Regression tests |
+|---|---|---|---|
+| SV-01 unverified membership | **FIXED** | `add_or_invite_member()` requires a verified address before direct addition; unverified claims receive an invitation | `tests/test_security_regressions.py::UnverifiedMembershipTests` (5) |
+| SV-02 foreign team in project API | **FIXED** | `ProjectSerializer.validate_team()` scopes `team` to the active organization on create and update | `ProjectTeamIsolationTests` (4) |
+| SV-03 session renewed by writes | **FIXED** | `AbsoluteSessionTimeoutMiddleware` + `user_logged_in` stamp enforce an absolute deadline | `tests/test_auth_hardening.py::AbsoluteSessionTests` (3) |
+| SV-04 concurrent resend admission | **FIXED** | `consume_attempts()` checks and increments both scopes under row locks in one transaction | `ResendAdmissionTests`, `ConcurrentResendTests` (2) |
+| SV-05 expired counter retention | **FIXED** | `purge_throttle_counters` with retention, dry-run, and active-lockout preservation | `ThrottleRetentionTests` (2) |
+| SV-06 reset abuse and timing | **PARTIALLY FIXED** | Per-IP/address reset limits added, same public response; synchronous-delivery timing branch remains | `PasswordResetThrottleTests` (3) |
+| SV-07 CSP exemption | **ACCEPTED** | Not changed; needs browser evidence before narrowing | — |
+| SV-08 throttle fail-open | **ACCEPTED** | Unchanged by design; edge limits still required | — |
+| SV-09 log routing | **FIXED** | Production file handler attached to `apps`, `django`, `django.db.backends` | configuration check only |
+| SV-10 quality gates | **PARTIALLY FIXED** | CI added with blocking format + error-level lint; 129 advisory findings documented, not suppressed | workflow not yet run on GitHub |
+
+Production is still not claimed ready: the external verification gaps in
+section E remain open, and no deployment was performed.
+
 ### Change integrity
 
 No application source, dependency version, installed Django package, user ignore

@@ -34,7 +34,9 @@ It enforces:
 - A restrictive `Content-Security-Policy` (`script-src 'self'`, no inline
   scripts, `frame-ancestors 'none'`); Django admin paths are exempt because the
   admin uses inline script
-- A 12-hour session lifetime from sign-in (`DJANGO_SESSION_COOKIE_AGE`)
+- An absolute 12-hour session lifetime from sign-in
+  (`DJANGO_SESSION_COOKIE_AGE`), enforced by middleware so later session writes
+  cannot extend it
 - `ManifestStaticFilesStorage` by default (override with
   `DJANGO_STATICFILES_STORAGE`)
 - Rotating file log handler in addition to the console
@@ -68,7 +70,9 @@ It enforces:
 | `DJANGO_PASSWORD_RESET_TIMEOUT` | no | Reset and verification link lifetime in seconds; default 86400 |
 | `DJANGO_VERIFICATION_RESEND_MAX` | no | Resend requests per IP/address per window; default 5 |
 | `DJANGO_VERIFICATION_RESEND_WINDOW` | no | Resend window in seconds; default 3600 |
-| `DJANGO_SESSION_COOKIE_AGE` | no | Session lifetime in seconds from sign-in; default 43200 |
+| `DJANGO_PASSWORD_RESET_REQUEST_MAX` | no | Reset requests per IP/address per window; default 5 |
+| `DJANGO_PASSWORD_RESET_REQUEST_WINDOW` | no | Reset-request window in seconds; default 3600 |
+| `DJANGO_SESSION_COOKIE_AGE` | no | Absolute session lifetime in seconds from sign-in; default 43200 |
 | `DJANGO_CONTENT_SECURITY_POLICY` | no | Override the built-in CSP; leave unset unless the policy must change |
 
 Generate the key with:
@@ -110,17 +114,29 @@ If mail cannot be delivered, the reset request still returns the same page; the
 failure is logged server-side and never discloses whether the address exists.
 Verify a real message to a real mailbox before announcing password recovery.
 
+The response is identical for known and unknown addresses, but only the known
+address performs synchronous delivery. That timing difference is measurable and
+is **not** eliminated in-process; measure it against the real relay and keep an
+edge rate limit. Reset requests themselves are bounded per IP and address
+(`DJANGO_PASSWORD_RESET_REQUEST_MAX`, default 5 per hour).
+
 ## Notification dispatcher
 
 There is no in-process scheduler. Schedule:
 
 ```cron
 * * * * * cd /srv/deskflow && .venv/bin/python manage.py dispatch_notifications
+15 3 * * * cd /srv/deskflow && .venv/bin/python manage.py purge_throttle_counters --retention-days 7
 ```
 
 One-minute cadence is fine: retries carry their own `next_attempt_at`. Multiple
 concurrent runs are safe because each delivery is locked, but a single runner is
 simpler to reason about.
+
+`purge_throttle_counters` deletes only counters whose lockout has ended and
+whose last update is older than the retention period; active lockouts are never
+removed. It is idempotent, supports `--dry-run`, and exists because failed
+logins and resend requests would otherwise accumulate rows indefinitely.
 
 ## Health check
 
@@ -157,7 +173,10 @@ Separating what the repository can prove from what only a deployment can.
 | Area | Status |
 |---|---|
 | Security headers, secure cookies, HSTS, TLS redirect, CSP | **Implemented in code**; `manage.py check --deploy` is clean with production settings |
-| Login throttling, password recovery, email verification | **Implemented and covered by tests**; mail delivery itself is not exercised |
+| Login throttling, password reset limits, email verification | **Implemented and covered by tests**; mail delivery and reset-response timing are not exercised against a real relay |
+| Membership identity gate (verified email before direct add) | **Implemented and covered by HTTP and service regression tests** |
+| Project API team scoping | **Implemented and covered by create/update cross-tenant tests** |
+| Absolute session lifetime | **Implemented and covered by middleware regression tests** |
 | SMTP credentials, `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`, secret key | **Requires operator configuration** via environment variables |
 | `X-Forwarded-For` trust (`DJANGO_LOGIN_TRUST_X_FORWARDED_FOR`) | **Requires operator decision**; only enable behind a proxy that overwrites the header |
 | TLS termination, redirect and HSTS behaviour | **Requires a real deployment** to observe |
@@ -176,6 +195,9 @@ Separating what the repository can prove from what only a deployment can.
 - [ ] Database credentials are not the development defaults
 - [ ] Backups configured **and a restore has been rehearsed**
 - [ ] Dispatcher scheduled and its output monitored
+- [ ] `purge_throttle_counters` scheduled
+- [ ] Production log file collection, retention, and access controls confirmed
+- [ ] Password-reset response timing measured against the real relay
 - [ ] `/healthz/` wired to monitoring
 - [ ] Log destination configured and checked for secret leakage
 - [ ] External integrations either configured or intentionally disabled

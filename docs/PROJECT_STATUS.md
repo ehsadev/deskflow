@@ -3,21 +3,20 @@
 > **Single source of truth.** If this file and any other document disagree, this
 > file is correct. Update it at the end of every phase.
 
-**Last updated:** 2026-11-13
+**Last updated:** 2026-11-15
 **Version:** 0.1.0
-**Current phase:** 12, 16, 17 and 19 complete; 18 in progress (see `ROADMAP.md`)
+**Current phase:** 00–17, 19 and 20 complete; 18 has every application-level item
+complete with deployment verification still outstanding (see `ROADMAP.md`)
 
 ## Overall progress
 
-**90% of the phase plan**, by phase weight:
+**96% of the phase plan**, by phase weight:
 
 | Status | Weight | Phases | Contribution |
 |---|---|---|---|
-| `COMPLETED` | 1.0 | 00–12, 15, 16, 17, 19 (17 phases) | 17.0 |
-| `IMPLEMENTED` | 0.75 | 13, 14 | 1.5 |
-| `IN_PROGRESS` | 0.5 | 18 | 0.5 |
-| `NOT_STARTED` | 0.0 | 20 | 0.0 |
-| **Total** | | 21 phases | **19.0 / 21 = 90%** |
+| `COMPLETED` | 1.0 | 00–12, 15, 16, 17, 19, 20 (18 phases) | 18.0 |
+| `IMPLEMENTED` | 0.75 | 13, 14, 18 | 2.25 |
+| **Total** | | 21 phases | **20.25 / 21 = 96%** |
 
 This number measures progress against the phase plan. It is **not** a measure of
 production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.md`.
@@ -29,12 +28,13 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **264 tests, OK** |
+| Test suite | `manage.py test tests` | **284 tests, OK** |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
-| Formatting | `ruff format --check .` | 173 files already formatted |
-| Lint | `ruff check .` | 124 findings on Ruff defaults, not enforced (no config file) |
+| Formatting | `ruff format --check .` | 191 files already formatted |
+| Lint | `ruff check .` | 129 advisory findings on Ruff defaults (RUF012 83, UP037 20, RUF100 13, F401 6, I001 4, BLE001/SIM102/SIM117 3); CI blocks only E9/F63/F7/F82 |
+| CI workflow | `.github/workflows/ci.yml` | PostgreSQL 17 service, checks, `check --deploy`, migration drift, full suite, Ruff format + blocking subset. Not yet executed by GitHub; validated by running each step locally |
 | ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
 
 ## Technology actually in use
@@ -70,6 +70,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | 16 Custom Django administration | `COMPLETED` (operational pages tested; not clicked through in a browser) |
 | 17 Advanced testing and performance | `COMPLETED` (measured list views; no load testing) |
 | 19 Offline development | `COMPLETED` for Windows x86_64 / Python 3.13 (bundle, offline install, image load, isolated restore verified; other platforms require their own bundle) |
+| 20 Final review | `COMPLETED` (review performed; production deployment remains unverified, as recorded in `DEPLOYMENT.md`) |
 
 ## Implemented features
 
@@ -103,10 +104,17 @@ owning user.
 ### Security hardening — `TESTED`
 Database-backed login throttling (per email+IP and per IP, temporary lockout,
 no email-only lockout, opt-in `X-Forwarded-For`); Django-native password
-recovery with single-use expiring tokens and SMTP configuration; email
-verification that gates organization creation and cannot be reused; validated
-`next` redirects; JSON-only API rendering in production; sanitized health
-check; CSP and a 12-hour session lifetime in production.
+recovery with single-use expiring tokens, SMTP configuration, and per-IP/address
+request limits; email verification that gates organization creation, direct
+membership addition, and cannot be reused; atomic resend admission; explicit
+retention for expired throttle counters; absolute 12-hour session lifetime;
+validated `next` redirects; JSON-only API rendering in production; sanitized
+health check; CSP.
+
+Membership now requires proof of the mailbox: an existing but unverified
+account is invited rather than added. The project API validates `team` against
+the active organization on create and update, closing a cross-tenant relation
+and name-disclosure path.
 
 ### API — `TESTED`
 `/api/v1/` with session authentication, slug-scoped organizations, membership and
@@ -126,11 +134,10 @@ query counts are asserted exactly at two data volumes.
 |---|---|---|
 | Telegram | `IMPLEMENTED` | Provider and link model complete; no bot token, so live sending is unverified. Provider tested with fakes only. |
 | WhatsApp | `IMPLEMENTED` | Template-based provider complete; no Meta account or approved template. Tested with fakes only. |
-| Production readiness | `IN_PROGRESS` | Settings and checklist written; never deployed. |
+| Production readiness | `IMPLEMENTED` | Application-level configuration, checks, logging routing and documentation complete; no real deployment, SMTP delivery, TLS, proxy or restore has been exercised. |
 
 ## Missing / not started
 
-- Phase 20 final review.
 - Token/JWT API authentication.
 - OpenAPI schema generation.
 - Load testing and timing measurement.
@@ -150,7 +157,9 @@ bugs" is a statement about coverage, not a guarantee.
    a 10-second timeout; repeated failures rely on delivery backoff.
 3. **No Ruff configuration.** `requirements/dev.txt` pins `ruff==0.17.5` and the
    tree is formatted with it, but there is no `[tool.ruff]` file, so lint runs on
-   defaults and reports findings that are deliberately not addressed yet.
+   defaults. 129 advisory findings remain (mostly `RUF012`); CI enforces syntax
+   errors and undefined names, reports the rest without failing, and documents
+   the policy in `DEVELOPMENT_GUIDE.md` rather than suppressing whole rules.
 4. **Membership removal does not revoke pending invitations** for the same email.
 5. **`ProjectViewSet.perform_create` does not add the creator as a lead**, while
    the HTML view does — an inconsistency between the two surfaces.
@@ -165,6 +174,17 @@ bugs" is a statement about coverage, not a guarantee.
 - No multi-factor authentication.
 - Distributed credential stuffing is only partly addressed: per-IP counters
   live in the application, so a proxy/CDN rate limit is still required.
+- Password-reset responses are identical for known and unknown addresses, but
+  known addresses still perform synchronous delivery, so timing can differ.
+  Measure against the real relay; moving delivery off the request path would
+  close it.
+- Throttle reads and writes fail open when the counter table is unavailable;
+  external request limits remain the outer defence.
+- Django admin and direct `Membership` writes are operator-trusted paths and do
+  not repeat the verified-email gate that `add_or_invite_member()` enforces.
+- Admin pages are exempt from the application CSP pending browser-verified
+  compatibility work; inline `style` attributes keep `style-src` permissive on
+  application pages.
 - `DATA` implications: backups contain personal data and are git-ignored but
   unencrypted at rest.
 - **Local environment only:** `.venv/Lib/site-packages/django/contrib/auth/`

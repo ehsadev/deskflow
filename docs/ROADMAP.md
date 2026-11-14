@@ -27,9 +27,9 @@ activation is missing.
 | 15 | REST API | `COMPLETED` | v1, session auth, tenant-scoped viewsets, transitions, tests |
 | 16 | Custom Django admin | `COMPLETED` | Model admin (list displays, filters, search, inlines), immutable activity ledger, and staff-only operational pages at `/admin/ops/`: overview with platform aggregates, task/ticket/delivery reports with filters and pagination, five help pages. 35 tests, exact query counts. Not clicked through in a browser; no charts, exports, or video |
 | 17 | Advanced testing and performance | `COMPLETED` | 170 tests; exact `assertNumQueries` guards on 6 views across 4 data shapes; behavioural dashboard tests for every task status; dashboard 15 → 11 queries; `EXPLAIN ANALYZE` plans recorded. No load testing |
-| 18 | Production readiness | `IN_PROGRESS` | Production settings and checklist written; never deployed or rehearsed |
+| 18 | Production readiness | `IMPLEMENTED` | Production settings, checks, log routing, log-hygiene docs and env validation complete; no deployment, SMTP, TLS, proxy or restore rehearsed |
 | 19 | Offline development | `COMPLETED` | Wheelhouse + `postgres:17-alpine` archive built and checksummed; offline install, image load, setup and isolated backup/restore verified on Windows x86_64 / Python 3.13. Linux/macOS bundles require generation on that platform (documented, not executed) |
-| 20 | Final review | `NOT_STARTED` | |
+| 20 | Final review | `COMPLETED` | Security remediation (SV-01…SV-06), offline image ordering, CI, documentation reconciliation and a 284-test suite. Deployment verification remains external |
 
 ## Post-audit security hardening
 
@@ -40,7 +40,13 @@ Delivered after the authentication/security audit, in four reviewed commits.
 | Login abuse protection | `COMPLETED` | Database-backed per-(email, IP) and per-IP counters, temporary lockout, no email-only lockout, opt-in proxy header trust |
 | Password recovery | `COMPLETED` | Django reset views, single-use expiring tokens, SMTP configuration, session invalidation |
 | Email verification | `COMPLETED` | Unverified accounts cannot create organizations; single-use token; throttled resend |
-| Production hardening | `COMPLETED` | CSP, explicit session lifetime, JSON-only API, sanitized health check, safe redirects |
+| Production hardening | `COMPLETED` | CSP, absolute session lifetime, JSON-only API, sanitized health check, safe redirects |
+| SV-01 verified membership | `COMPLETED` | Unverified email claims receive an invitation instead of membership; regression tests cover the service, the invite view, and access denial |
+| SV-02 project team isolation | `COMPLETED` | API create and update reject a foreign team with 400; same-organization assignment preserved |
+| SV-04 atomic resend admission | `COMPLETED` | Admission and increment share row locks; concurrent probe allows exactly the configured limit |
+| SV-05 throttle retention | `COMPLETED` | `purge_throttle_counters` with retention, dry-run, and active-lockout preservation |
+| SV-06 reset request limits | `COMPLETED` | Per-IP/address reset limits; identical public response; timing residual documented |
+| CI quality gates | `COMPLETED` | GitHub Actions with PostgreSQL, checks, deploy checks, migrations, tests, formatting and a blocking lint subset |
 
 Not included: multi-factor authentication, distributed-attack protection beyond
 per-IP counters (proxy rate limiting remains the outer layer), and removal of
