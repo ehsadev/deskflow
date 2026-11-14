@@ -86,6 +86,7 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "apps.accounts.middleware.AbsoluteSessionTimeoutMiddleware",
     "apps.organizations.middleware.CurrentOrganizationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
@@ -188,6 +189,13 @@ LOGIN_TRUST_X_FORWARDED_FOR = env.bool(
 # cannot be used as a mail relay against one inbox.
 VERIFICATION_RESEND_MAX = env.int("DJANGO_VERIFICATION_RESEND_MAX", default=5)
 VERIFICATION_RESEND_WINDOW = env.int("DJANGO_VERIFICATION_RESEND_WINDOW", default=3600)
+
+# Password reset requests are bounded per IP and per address for the same
+# reason: an unauthenticated endpoint must not be an outbound mail amplifier.
+PASSWORD_RESET_REQUEST_MAX = env.int("DJANGO_PASSWORD_RESET_REQUEST_MAX", default=5)
+PASSWORD_RESET_REQUEST_WINDOW = env.int(
+    "DJANGO_PASSWORD_RESET_REQUEST_WINDOW", default=3600
+)
 
 # --- Internationalization ----------------------------------------------------
 LANGUAGE_CODE = "en-us"

@@ -32,6 +32,8 @@ SCOPE_LOGIN_PAIR = "login_pair"
 SCOPE_LOGIN_IP = "login_ip"
 SCOPE_VERIFY_RESEND_IP = "verify_resend_ip"
 SCOPE_VERIFY_RESEND_EMAIL = "verify_resend_email"
+SCOPE_PASSWORD_RESET_IP = "password_reset_ip"
+SCOPE_PASSWORD_RESET_EMAIL = "password_reset_email"
 
 
 def client_ip(request: HttpRequest | None) -> str | None:
@@ -157,6 +159,72 @@ def record_attempt(
         logger.exception("throttle.write_failed scope=%s", scope)
 
 
+def _ensure_locked_counter(scope: str, identifier: str, now) -> ThrottleCounter:
+    """Return the counter row locked for update, creating it if necessary."""
+    ThrottleCounter.objects.get_or_create(
+        scope=scope,
+        identifier=identifier,
+        defaults={"window_started_at": now},
+    )
+    return ThrottleCounter.objects.select_for_update().get(
+        scope=scope, identifier=identifier
+    )
+
+
+def consume_attempts(
+    keys: list[tuple[str, str]],
+    *,
+    limit: int,
+    window_seconds: int,
+    lockout_seconds: int,
+) -> bool:
+    """Atomically decide and record one bounded action across ``keys``.
+
+    The admission check and the increment happen under the same row locks, so
+    concurrent callers cannot all pass the check before any increment lands.
+    Rows are locked in sorted order to keep a consistent lock order.
+
+    Returns True when the action is allowed (and has now been counted), False
+    when any scope is locked out.
+    """
+    if limit <= 0:
+        return True
+    now = timezone.now()
+    ordered = sorted(set(keys))
+    try:
+        with transaction.atomic():
+            counters = [
+                _ensure_locked_counter(scope, identifier, now)
+                for scope, identifier in ordered
+            ]
+            if any(
+                counter.locked_until is not None and counter.locked_until > now
+                for counter in counters
+            ):
+                return False
+            for counter in counters:
+                if counter.window_started_at < now - timedelta(seconds=window_seconds):
+                    counter.failures = 0
+                    counter.window_started_at = now
+                counter.failures += 1
+                if counter.failures >= limit:
+                    counter.locked_until = now + timedelta(seconds=lockout_seconds)
+                counter.save(
+                    update_fields=[
+                        "failures",
+                        "window_started_at",
+                        "locked_until",
+                        "updated_at",
+                    ]
+                )
+            return True
+    except DatabaseError:  # pragma: no cover - infrastructure failure
+        logger.exception("throttle.consume_failed scopes=%s", ordered)
+        # Fail open like the login path: a counter outage must not deny the
+        # whole action. External edge limits remain required.
+        return True
+
+
 def clear(scope: str, identifier: str) -> None:
     try:
         ThrottleCounter.objects.filter(scope=scope, identifier=identifier).delete()
@@ -228,23 +296,37 @@ def verification_resend_allowed(request: HttpRequest | None, email: str) -> bool
     limit = int(getattr(settings, "VERIFICATION_RESEND_MAX", 5))
     window = int(getattr(settings, "VERIFICATION_RESEND_WINDOW", 3600))
 
-    if seconds_remaining(SCOPE_VERIFY_RESEND_IP, ip) > 0:
-        return False
-    if seconds_remaining(SCOPE_VERIFY_RESEND_EMAIL, normalize_email(email)) > 0:
-        return False
+    return consume_attempts(
+        [
+            (SCOPE_VERIFY_RESEND_IP, ip),
+            (SCOPE_VERIFY_RESEND_EMAIL, normalize_email(email)),
+        ],
+        limit=limit,
+        window_seconds=window,
+        lockout_seconds=window,
+    )
 
-    record_attempt(
-        SCOPE_VERIFY_RESEND_IP,
-        ip,
+
+# --- Password reset requests -------------------------------------------------
+
+
+def password_reset_allowed(request: HttpRequest | None, email: str) -> bool:
+    """Consume one reset-request allowance for this address and client.
+
+    The public response is identical whether or not the address exists or the
+    request was allowed, so this only bounds outbound mail and abuse.
+    """
+    if not _enabled():
+        return True
+    ip = client_ip(request) or "unknown"
+    limit = int(getattr(settings, "PASSWORD_RESET_REQUEST_MAX", 5))
+    window = int(getattr(settings, "PASSWORD_RESET_REQUEST_WINDOW", 3600))
+    return consume_attempts(
+        [
+            (SCOPE_PASSWORD_RESET_IP, ip),
+            (SCOPE_PASSWORD_RESET_EMAIL, normalize_email(email)),
+        ],
         limit=limit,
         window_seconds=window,
         lockout_seconds=window,
     )
-    record_attempt(
-        SCOPE_VERIFY_RESEND_EMAIL,
-        normalize_email(email),
-        limit=limit,
-        window_seconds=window,
-        lockout_seconds=window,
-    )
-    return True

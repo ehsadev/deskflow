@@ -13,7 +13,7 @@ from django.contrib.auth.views import (
     PasswordResetDoneView,
     PasswordResetView,
 )
-from django.http import HttpRequest, HttpResponse
+from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.shortcuts import redirect, render
 from django.urls import reverse_lazy
 from django.utils import timezone
@@ -49,14 +49,22 @@ class DeskFlowLogoutView(LogoutView):
 class DeskFlowPasswordResetView(PasswordResetView):
     """Request a reset link.
 
-    The response is the same redirect whether or not the address exists; the
-    stock form only sends mail for an active account with a usable password.
+    The response is the same redirect whether or not the address exists or the
+    request is over the allowance; the stock form only sends mail for an active
+    account with a usable password.
     """
 
     template_name = "accounts/password_reset_form.html"
     email_template_name = "accounts/password_reset_email.txt"
     subject_template_name = "accounts/password_reset_subject.txt"
     success_url = reverse_lazy("accounts:password_reset_done")
+
+    def form_valid(self, form):
+        if not throttling.password_reset_allowed(
+            self.request, form.cleaned_data["email"]
+        ):
+            return HttpResponseRedirect(self.get_success_url())
+        return super().form_valid(form)
 
 
 class DeskFlowPasswordResetDoneView(PasswordResetDoneView):
