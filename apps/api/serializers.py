@@ -59,6 +59,19 @@ class ProjectSerializer(serializers.ModelSerializer):
         )
         read_only_fields = ("id", "created_at")
 
+    def validate_team(self, team):
+        """Reject a team from another organization on create and update.
+
+        `Project.clean()` enforces the same invariant, but serializer saves do
+        not call `full_clean()`, so the relationship must be scoped here too.
+        """
+        if team is None:
+            return team
+        organization = self.context.get("organization")
+        if organization is None or team.organization_id != organization.pk:
+            raise serializers.ValidationError("Team belongs to another organization.")
+        return team
+
 
 class TaskSerializer(serializers.ModelSerializer):
     assignee = UserBriefSerializer(read_only=True)

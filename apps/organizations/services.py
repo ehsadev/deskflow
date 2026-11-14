@@ -47,7 +47,7 @@ def add_or_invite_member(
         )
 
     user = User.objects.filter(email__iexact=email).first()
-    if user is not None:
+    if user is not None and user.is_email_verified:
         if Membership.objects.filter(organization=organization, user=user).exists():
             raise ValidationError("That user is already a member of this organization.")
         membership = Membership.objects.create(
@@ -55,6 +55,10 @@ def add_or_invite_member(
         )
         return ("membership", membership)
 
+    # An account that has not verified the address is only an unproven claim on
+    # it: whoever registered first would otherwise receive access intended for
+    # the mailbox owner. Send the claim through the same invitation token as an
+    # unknown address, so membership requires proof of the mailbox.
     if (
         Invitation.objects.pending()
         .filter(organization=organization, email=email)
