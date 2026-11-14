@@ -1,31 +1,52 @@
 #!/usr/bin/env bash
 # Bootstrap a local DeskFlow environment. Safe to re-run.
+#
+#   ./scripts/setup_local.sh              # install from the network
+#   OFFLINE=1 ./scripts/setup_local.sh    # install from offline/wheels only
+#
+# VENV_DIR overrides the virtual environment location (default: .venv).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-PYTHON="${PYTHON:-./.venv/Scripts/python.exe}"
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
 
-echo "== checking Docker =="
-docker info >/dev/null 2>&1 || { echo "error: start Docker Desktop first" >&2; exit 1; }
+VENV_DIR="${VENV_DIR:-.venv}"
+
+command -v docker >/dev/null 2>&1 || die "docker is not installed"
+docker info >/dev/null 2>&1 || die "start Docker Desktop first"
+
+if command -v python3 >/dev/null 2>&1; then
+  BOOTSTRAP_PYTHON=python3
+elif command -v python >/dev/null 2>&1; then
+  BOOTSTRAP_PYTHON=python
+else
+  die "python is not on PATH"
+fi
 
 echo "== checking .env =="
 if [ ! -f .env ]; then
   cp .env.example .env
-  if command -v python >/dev/null 2>&1; then
-    key="$(python -c 'from django.core.management.utils import get_random_secret_key as k; print(k())' 2>/dev/null || true)"
-  fi
-  if [ -n "${key:-}" ]; then
-    # Replace the placeholder without printing the key.
-    python - "$key" <<'PY'
-import pathlib, sys
+  # Generated without Django so this works before the venv exists and offline.
+  key="$("$BOOTSTRAP_PYTHON" -c 'import secrets; print(secrets.token_urlsafe(64))')"
+  # Replace the placeholder without printing the key.
+  "$BOOTSTRAP_PYTHON" - "$key" <<'PY'
+import pathlib
+import sys
+
 path = pathlib.Path(".env")
-path.write_text(path.read_text().replace("DJANGO_SECRET_KEY=change-me", f"DJANGO_SECRET_KEY={sys.argv[1]}"))
+path.write_text(
+    path.read_text().replace(
+        "DJANGO_SECRET_KEY=change-me", f"DJANGO_SECRET_KEY={sys.argv[1]}"
+    )
+)
 PY
-    echo "generated DJANGO_SECRET_KEY in .env"
-  else
-    echo "warning: .env created but DJANGO_SECRET_KEY is still 'change-me'; set it manually" >&2
-  fi
+  echo "created .env with a generated DJANGO_SECRET_KEY"
+else
+  echo ".env already exists; leaving it untouched"
 fi
 
 echo "== starting PostgreSQL =="
@@ -35,18 +56,32 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 [ "$(docker inspect --format '{{.State.Health.Status}}' deskflow-db 2>/dev/null || echo missing)" = "healthy" ] \
-  || { echo "error: database did not become healthy" >&2; exit 1; }
+  || die "database did not become healthy (docker compose logs db)"
 
 echo "== virtual environment =="
-if [ ! -x "$PYTHON" ]; then
-  python -m venv .venv
-  "$PYTHON" -m pip install --upgrade pip -q
+if [ ! -x "$VENV_DIR/Scripts/python.exe" ] && [ ! -x "$VENV_DIR/bin/python" ]; then
+  "$BOOTSTRAP_PYTHON" -m venv "$VENV_DIR"
+fi
+if [ -x "$VENV_DIR/Scripts/python.exe" ]; then
+  PYTHON="$VENV_DIR/Scripts/python.exe"
+else
+  PYTHON="$VENV_DIR/bin/python"
+fi
+
+if [ "${OFFLINE:-0}" = "1" ]; then
+  echo "== offline dependency check =="
+  bash scripts/verify_offline_bundle.sh
+  "$PYTHON" -m pip install --no-index --find-links offline/wheels \
+    -r offline/requirements/base.txt
+else
+  echo "== installing dependencies =="
   "$PYTHON" -m pip install -r requirements/base.txt
 fi
 
 echo "== checks and migrations =="
 "$PYTHON" manage.py check
 "$PYTHON" manage.py migrate
+"$PYTHON" manage.py makemigrations --check --dry-run
 
 echo
 echo "ready. start the app with:"

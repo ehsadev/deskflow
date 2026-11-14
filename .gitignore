@@ -47,6 +47,9 @@ Thumbs.db
 
 # Freebuff workspace metadata
 .freebuff/
+docs/
+
+AGENTS.md
 
 # Offline artifacts (generated locally, never committed)
 offline/wheels/*.whl

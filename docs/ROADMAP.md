@@ -28,7 +28,7 @@ activation is missing.
 | 16 | Custom Django admin | `COMPLETED` | Model admin (list displays, filters, search, inlines), immutable activity ledger, and staff-only operational pages at `/admin/ops/`: overview with platform aggregates, task/ticket/delivery reports with filters and pagination, five help pages. 35 tests, exact query counts. Not clicked through in a browser; no charts, exports, or video |
 | 17 | Advanced testing and performance | `COMPLETED` | 170 tests; exact `assertNumQueries` guards on 6 views across 4 data shapes; behavioural dashboard tests for every task status; dashboard 15 → 11 queries; `EXPLAIN ANALYZE` plans recorded. No load testing |
 | 18 | Production readiness | `IN_PROGRESS` | Production settings and checklist written; never deployed or rehearsed |
-| 19 | Offline development | `IN_PROGRESS` | Docs + scripts written; bundle not yet generated and proven |
+| 19 | Offline development | `COMPLETED` | Wheelhouse + `postgres:17-alpine` archive built and checksummed; offline install, image load, setup and isolated backup/restore verified on Windows x86_64 / Python 3.13. Linux/macOS bundles require generation on that platform (documented, not executed) |
 | 20 | Final review | `NOT_STARTED` | |
 
 ## Post-audit security hardening
@@ -48,16 +48,17 @@ per-IP counters (proxy rate limiting remains the outer layer), and removal of
 
 ## Immediate next steps (in order)
 
-1. **Phase 19**: actually generate and verify the offline bundle on this machine.
-2. **Web Push live check**: deliver a real notification to a subscribed browser on
+1. **Web Push live check**: deliver a real notification to a subscribed browser on
    a secure origin. The code path is tested; the push-service round trip is not.
-3. **Visual check of the admin pages**: `/admin/ops/` is covered by rendering
+2. **Visual check of the admin pages**: `/admin/ops/` is covered by rendering
    tests but has never been opened in a browser.
-4. **Measurement at scale**: re-run the query-count and `EXPLAIN` harness on a
+3. **Measurement at scale**: re-run the query-count and `EXPLAIN` harness on a
    larger data volume (the current ceiling is 40 tasks) and decide then whether a
    `(organization, created_at)` index is warranted for list pages.
-5. **Deployment rehearsal**: tick the `DEPLOYMENT.md` checklist on a real host,
+4. **Deployment rehearsal**: tick the `DEPLOYMENT.md` checklist on a real host,
    including SMTP delivery and a restored backup.
+5. **Offline bundle on Linux**: generate and verify a manylinux bundle on the
+   actual target; only Windows x86_64/Python 3.13 has been exercised.
 
 ## Deliberately deferred (with reason)
 

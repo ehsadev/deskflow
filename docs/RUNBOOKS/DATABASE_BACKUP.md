@@ -27,8 +27,7 @@ docker compose exec -T db pg_dump \
 
 ```bash
 ls -lh offline/backups/
-pg_restore --list <file.dump> | head    # inside the container if the client is missing
-docker compose exec -T db pg_restore --list - < <file.dump> | head
+docker compose exec -T db pg_restore --list < <file.dump> | head
 ```
 
 A size of a few kilobytes is normal for an empty database; a zero-byte file is a

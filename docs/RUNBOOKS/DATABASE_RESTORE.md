@@ -25,7 +25,7 @@ Even a restore of a known-good dump should be reversible.
 ## 3. Inspect the dump
 
 ```bash
-docker compose exec -T db pg_restore --list - < offline/backups/<file>.dump | head -40
+docker compose exec -T db pg_restore --list < offline/backups/<file>.dump | head -40
 ```
 
 Check the archive version and that the tables you expect are present.

@@ -5,19 +5,19 @@
 
 **Last updated:** 2026-11-13
 **Version:** 0.1.0
-**Current phase:** 12, 16 and 17 complete; 18 and 19 in progress (see `ROADMAP.md`)
+**Current phase:** 12, 16, 17 and 19 complete; 18 in progress (see `ROADMAP.md`)
 
 ## Overall progress
 
-**88% of the phase plan**, by phase weight:
+**90% of the phase plan**, by phase weight:
 
 | Status | Weight | Phases | Contribution |
 |---|---|---|---|
-| `COMPLETED` | 1.0 | 00–12, 15, 16, 17 (16 phases) | 16.0 |
+| `COMPLETED` | 1.0 | 00–12, 15, 16, 17, 19 (17 phases) | 17.0 |
 | `IMPLEMENTED` | 0.75 | 13, 14 | 1.5 |
-| `IN_PROGRESS` | 0.5 | 18, 19 | 1.0 |
+| `IN_PROGRESS` | 0.5 | 18 | 0.5 |
 | `NOT_STARTED` | 0.0 | 20 | 0.0 |
-| **Total** | | 21 phases | **18.5 / 21 = 88%** |
+| **Total** | | 21 phases | **19.0 / 21 = 90%** |
 
 This number measures progress against the phase plan. It is **not** a measure of
 production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.md`.
@@ -69,6 +69,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | 15 REST API | `COMPLETED` |
 | 16 Custom Django administration | `COMPLETED` (operational pages tested; not clicked through in a browser) |
 | 17 Advanced testing and performance | `COMPLETED` (measured list views; no load testing) |
+| 19 Offline development | `COMPLETED` for Windows x86_64 / Python 3.13 (bundle, offline install, image load, isolated restore verified; other platforms require their own bundle) |
 
 ## Implemented features
 
@@ -125,7 +126,6 @@ query counts are asserted exactly at two data volumes.
 |---|---|---|
 | Telegram | `IMPLEMENTED` | Provider and link model complete; no bot token, so live sending is unverified. Provider tested with fakes only. |
 | WhatsApp | `IMPLEMENTED` | Template-based provider complete; no Meta account or approved template. Tested with fakes only. |
-| Offline bundle | `IN_PROGRESS` | Documentation and scripts written; bundle not generated or restored on this machine yet. |
 | Production readiness | `IN_PROGRESS` | Settings and checklist written; never deployed. |
 
 ## Missing / not started
