@@ -224,3 +224,18 @@ design, and real SMTP remains a deployment prerequisite.
 Verification: `manage.py check` clean; migrations clean; full suite **296 tests,
 OK** in 285.405 s; formatting clean; the 129 advisory Ruff findings are
 unchanged and still outside the blocking subset.
+
+### Follow-up: mutation and transaction gaps (2026-11-15)
+
+- `UserQuerySet.update()` and `bulk_update()` now clear verification when they
+  write `email`; these bypass `save()` and previously bypassed the invariant.
+- `create_organization()` re-reads the owner with `select_for_update()` inside
+  the transaction, so a stale verified instance cannot create an owner
+  membership after the address or verification changed.
+- API project creation and the HTML form both create the project and the
+  creator's lead membership in one transaction; a failed membership write rolls
+  the project back.
+
+Full suite: **303 tests, OK**. No migrations. The transaction lock order remains
+account-only for organization creation and invitation→account for acceptance, so
+the two cannot deadlock.

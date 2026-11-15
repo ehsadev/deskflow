@@ -498,3 +498,23 @@ Verification for this audit: `manage.py check` clean, `makemigrations --check`
 clean, focused security suites 31 tests OK, full suite **296 tests, OK** in
 285.405 s. Ruff formatting clean; `ruff check .` still reports the 129
 pre-existing advisory findings, unchanged in category and count.
+
+## I. Follow-up hardening (2026-11-15)
+
+Second-pass review at `cec553c`; sections A–H are unchanged.
+
+| ID | Severity | Finding | Status |
+|---|---|---|---|
+| F-09 | Medium | `QuerySet.update()` and `bulk_update()` bypass `User.save()`, so an email written that way kept the previous verification | **FIXED** — `UserQuerySet` clears `email_verified_at` for both paths |
+| F-10 | Medium | `create_organization()` trusted the caller's `User` instance, so a stale verified object could create an owner membership for an account now unverified or on a different address | **FIXED** — the account is re-read under `select_for_update()` inside the transaction and that row becomes the owner |
+| F-11 | Low | API project creation wrote the project and the creator's lead membership as separate statements | **FIXED** — both API and HTML paths use one transaction |
+
+Verification: `manage.py check` clean, `makemigrations --check` clean, focused
+security suites 37 tests OK, full suite **303 tests, OK** in 269.288 s.
+Formatting clean; `ruff check .` still reports the same 129 pre-existing
+advisory findings.
+
+Accepted limitations are unchanged: admin may create memberships directly
+(operator-trusted), registration reports an existing address by design, there is
+no SMTP delivery locally, and invitation acceptance remains a GET on a
+token-bearing link.

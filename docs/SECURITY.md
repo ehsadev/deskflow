@@ -99,6 +99,12 @@ opened.
   also stops matching because its hash includes the address. The new address
   must be verified before the account can create an organization or accept an
   invitation.
+- **Queryset writes are guarded too.** `QuerySet.update()` and `bulk_update()`
+  bypass `Model.save()`, so `UserQuerySet` overrides both: any write that
+  includes `email` clears `email_verified_at` in the same statement (or adds the
+  field to `bulk_update`). The guard is conservative — it also clears the flag
+  when an update writes the same address — which keeps the model the single
+  boundary for email changes without database triggers.
 
 ### Password recovery
 
@@ -163,9 +169,11 @@ class so viewsets cannot accidentally skip the check.
   create no membership. Acceptance locks the account row and re-reads both the
   address and its proof, so a stale instance or a concurrent email change
   cannot slip through.
-- Creating an organization requires a verified owner in the service, not only
-  in the view; direct service callers cannot create an owner membership for an
-  unverified account.
+- Creating an organization requires a verified owner in the service. The
+  account is re-read with `select_for_update()` inside the transaction, so a
+  stale instance, a changed email, or revoked verification cannot create an
+  owner membership. Lock order is account-only, which cannot deadlock against
+  invitation acceptance's invitation→account order.
 - A comment target must belong to the organization passed to the service; a
   cross-organization task or ticket is rejected before anything is written.
 
@@ -179,6 +187,9 @@ See `tests/test_organizations.py`, `tests/test_tasks.py`,
   correctly.
 - Team and project membership forms only offer users who are active members of
   the organization, and the model `clean()` methods re-check on save.
+- Project creation through HTML and the REST API writes the project and the
+  creator's `lead` membership in one transaction; a failure while recording the
+  membership leaves no project behind.
 - Notifications are scoped to `recipient=request.user`; another user's
   notification id yields 404.
 

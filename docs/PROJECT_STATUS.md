@@ -28,7 +28,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **296 tests, OK** |
+| Test suite | `manage.py test tests` | **303 tests, OK** |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
@@ -117,7 +117,10 @@ account is invited rather than added, and an invitation can only be accepted by
 an account that has verified the matching address. Verification is bound to the
 address — changing an email clears it — and acceptance re-reads the locked
 account row. Organization creation enforces a verified owner in the service,
-and comment creation rejects a target from another organization. The project API
+and comment creation rejects a target from another organization. Queryset and
+bulk email writes clear verification as well, owner verification is re-read
+under a row lock, and project creation writes the project plus the creator's
+lead membership atomically. The project API
 validates `team` against the active organization on create and update, closing a
 cross-tenant relation and name-disclosure path.
 

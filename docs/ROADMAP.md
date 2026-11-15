@@ -46,7 +46,8 @@ Delivered after the authentication/security audit, in four reviewed commits.
 | SV-04 atomic resend admission | `COMPLETED` | Admission and increment share row locks; concurrent probe allows exactly the configured limit |
 | SV-05 throttle retention | `COMPLETED` | `purge_throttle_counters` with retention, dry-run, and active-lockout preservation |
 | SV-06 reset request limits | `COMPLETED` | Per-IP/address reset limits; identical public response; timing residual documented |
-| Email-change verification reset | `COMPLETED` | Changing an address clears verification; invitation acceptance re-reads the locked account; organization creation and comment targets enforce organization/verification at the service boundary |
+| Email-change verification reset | `COMPLETED` | Changing an address clears verification (save, `update()`, and `bulk_update()`); invitation acceptance re-reads the locked account; organization creation re-reads and locks the owner; comment targets enforce organization scoping |
+| Atomic project creation | `COMPLETED` | HTML and API create the project and creator's lead membership in one transaction |
 | CI quality gates | `COMPLETED` | GitHub Actions with PostgreSQL, checks, deploy checks, migrations, tests, formatting and a blocking lint subset |
 
 Not included: multi-factor authentication, distributed-attack protection beyond
