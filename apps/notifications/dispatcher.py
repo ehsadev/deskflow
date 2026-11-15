@@ -17,7 +17,7 @@ from django.utils import timezone
 
 from .models import DeliveryStatus, NotificationDelivery
 from .providers.registry import get_provider
-from .providers.sanitize import sanitize_outcome_detail
+from .providers.sanitize import exception_detail, sanitize_outcome_detail
 
 logger = logging.getLogger("apps.notifications.dispatcher")
 
@@ -66,8 +66,21 @@ def dispatch_due(limit: int | None = None) -> DispatchReport:
                     continue
                 _attempt(delivery, report)
         except Exception as exc:  # noqa: BLE001 - one bad row must not stop the batch
-            logger.exception("notification.dispatch.error delivery=%s", delivery_id)
-            report.errors.append(f"delivery {delivery_id}: {exc}")
+            # Never log the traceback or str(exc): an unexpected exception can
+            # embed the request URL (and therefore the Telegram bot token), a
+            # bearer credential, or a provider response body. Only the safe
+            # exception class name and the delivery id are surfaced, so the
+            # batch continues and the failure stays diagnosable without
+            # exposing credentials.
+            safe_error = sanitize_outcome_detail(
+                f"delivery {delivery_id}: {exception_detail(exc)}"
+            )
+            logger.error(
+                "notification.dispatch.error delivery=%s error=%s",
+                delivery_id,
+                safe_error,
+            )
+            report.errors.append(safe_error)
 
     return report
 

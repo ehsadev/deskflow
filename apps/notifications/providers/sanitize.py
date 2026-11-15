@@ -46,19 +46,40 @@ MAX_FRAGMENT_CHARS = 400
 
 # A provider "error code" is provider-controlled text until proven otherwise.
 # Real provider codes are short (e.g. 131026, "invalid_grant"); access tokens
-# are much longer alphanumeric strings, so the length cap is what separates a
-# code from a leaked credential. Anything else is dropped entirely.
-ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,32}$")
+# are long alphanumeric bearer-style strings. Length alone does not separate
+# one from the other, so a code is surfaced only if it is numeric (Telegram
+# HTTP status, WhatsApp Cloud API code) or one of a small set of known safe
+# symbolic codes the providers classify on. Anything else — credential
+# shapes, arbitrary short text, URLs — is dropped entirely.
+_MAX_CODE_LEN = 12
+_SAFE_SYMBOLIC_CODES = frozenset({"invalid_grant", "invalid_recipient"})
 
 
 def _safe_error_code(code: object) -> str | None:
-    """Return a bounded code only when type, length and charset are safe."""
+    """Return a bounded code only when it is a known, verified classification.
+
+    Accepted forms:
+    * a numeric code (e.g. HTTP 403, WhatsApp 131026),
+    * one of the explicitly supported symbolic codes the providers rely on
+      ("invalid_grant", "invalid_recipient").
+
+    Rejected: booleans, collections, strings longer than `_MAX_CODE_LEN`, and
+    any other alphanumeric or token-like text that could be a leaked
+    credential (URLs, bearer tokens, arbitrary short strings).
+    """
     if isinstance(code, bool) or not isinstance(code, int | str):
         return None
     text = str(code)
-    if not ERROR_CODE_RE.match(text):
-        return None
-    return text
+    if isinstance(code, str):
+        text = text.strip()
+        if text != code:
+            # Leading/trailing whitespace is never part of a real code.
+            return None
+    if text.isascii() and text.isdigit():
+        return text if len(text) <= _MAX_CODE_LEN else None
+    if text in _SAFE_SYMBOLIC_CODES:
+        return text
+    return None
 
 
 def redact_secrets(text: str) -> str:

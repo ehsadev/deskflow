@@ -127,10 +127,28 @@ class ErrorCodeSanitizationTests(SimpleTestCase):
             (b'{"code": 131026}', "error_code=131026"),
             (b'{"error_code": 403}', "error_code=403"),
             (b'{"code": "invalid_recipient"}', "error_code=invalid_recipient"),
-            (b'{"error_code": "xab-9Z_1"}', "error_code=xab-9Z_1"),
+            (b'{"code": "invalid_grant"}', "error_code=invalid_grant"),
         ]:
             with self.subTest(body=body):
                 self.assertIn(expected, _error_fields(body.decode()))
+
+    def test_arbitrary_short_codes_are_dropped(self):
+        # Credential-shaped or arbitrary text is not a verified classification,
+        # even when short: only numeric codes and the allowlisted symbolic
+        # codes may surface.
+        for value in [
+            "xab-9Z_1",
+            "deadbeef",
+            "AbC123D4",
+            "EAAG-abcd-efgh",
+            "bot123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            "Bearer mkpAYT8EuaYnp8dEabcXQ_ab_cDEfGh1234567890",
+            "0" * 40,
+        ]:
+            with self.subTest(value=value):
+                detail = _error_fields(json.dumps({"code": value}))
+                self.assertNotIn("error_code=", detail)
+                _assert_no_secrets(self, detail)
 
     def test_description_secrets_are_redacted_but_text_is_kept(self):
         detail = _error_fields(
@@ -360,6 +378,21 @@ class WhatsAppProviderSanitizationTests(TestCase):
         _assert_no_secrets(self, outcome.detail)
 
 
+class RaisingProvider:
+    """A provider double whose own code crashes with credentials inside."""
+
+    channel = Channel.TELEGRAM
+
+    def is_configured(self) -> bool:
+        return True
+
+    def send(self, delivery):
+        raise RuntimeError(
+            f"failed opening {CREDENTIAL_URL} with "
+            f"bot{TELEGRAM_TOKEN} Bearer {WHATSAPP_TOKEN}"
+        )
+
+
 class LeakOutcome:
     """A provider double whose failure detail is full of fake credentials."""
 
@@ -456,6 +489,96 @@ class DispatcherPersistenceTests(TestCase):
         self.delivery.refresh_from_db()
         self.assertEqual(self.delivery.status, DeliveryStatus.SENT)
         self.assertEqual(self.delivery.last_error, "")
+
+
+class DispatcherExceptionSafetyTests(TestCase):
+    """Unexpected provider exceptions must never leak into logs or the report."""
+
+    def setUp(self):
+        self.user = make_user("dispatcher-exc@example.com")
+        self.organization = make_org("Acme", self.user)
+        TelegramLink.objects.create(user=self.user, chat_id="101", is_verified=True)
+        self.notification = Notification.objects.create(
+            recipient=self.user,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Dispatch me",
+        )
+        self.delivery = NotificationDelivery.objects.create(
+            notification=self.notification, channel=Channel.TELEGRAM
+        )
+        self.delivery_id = self.delivery.pk
+
+    def tearDown(self):
+        reset_providers()
+
+    def test_exception_log_and_report_are_secret_free(self):
+        register_provider(RaisingProvider())
+
+        with self.assertLogs("apps.notifications.dispatcher", level="ERROR") as logs:
+            report = dispatch_due()
+
+        self.assertEqual(report.processed, 1)
+        self.assertEqual(len(report.errors), 1)
+        error = report.errors[0]
+        # Safe operational diagnostics: exception class and delivery id only.
+        self.assertIn("RuntimeError", error)
+        self.assertIn(str(self.delivery_id), error)
+        _assert_no_secrets(self, error)
+        _assert_no_secrets(self, "\n".join(logs.output))
+        # No raw message text in the report entry.
+        self.assertNotIn("failed opening", error)
+
+    def test_crash_rolls_back_and_batch_continues(self):
+        # First delivery crashes mid-provider; a second, working provider must
+        # still be processed. The crashed attempt rolls back completely.
+        register_provider(RaisingProvider())
+        second_user = make_user("dispatcher-exc-2@example.com")
+        second_org = make_org("Acme Two", second_user)
+        TelegramLink.objects.create(user=second_user, chat_id="202", is_verified=True)
+        second_notification = Notification.objects.create(
+            recipient=second_user,
+            organization=second_org,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Second",
+        )
+        NotificationDelivery.objects.create(
+            notification=second_notification, channel=Channel.TELEGRAM
+        )
+        # The second delivery is not yet due: push it into the same batch by
+        # making the registered provider succeed for the second one.
+        register_provider(LeakOutcome(DeliveryOutcome.sent("200 ok")))
+        # Both deliveries are due now; the failing one is re-created first.
+        due_ids = list(
+            NotificationDelivery.objects.order_by("next_attempt_at").values_list(
+                "pk", flat=True
+            )
+        )[:2]
+        self.assertEqual(len(due_ids), 2)
+
+        # Re-register the crashing provider only for the first due delivery by
+        # making the raise conditional on the delivery id.
+        crash_id = self.delivery_id
+
+        class ConditionalRaiser(RaisingProvider):
+            def send(self, delivery):
+                if delivery.pk == crash_id:
+                    return super().send(delivery)
+                return DeliveryOutcome.sent("200 ok")
+
+        register_provider(ConditionalRaiser())
+        with self.assertLogs("apps.notifications.dispatcher", level="WARNING"):
+            report = dispatch_due()
+
+        self.assertEqual(report.processed, 2)
+        self.assertEqual(report.sent, 1)
+        self.assertEqual(len(report.errors), 1)
+        _assert_no_secrets(self, report.as_dict()["errors"][0])
+
+        self.delivery.refresh_from_db()
+        # Rollback left the crashed delivery untouched and still due.
+        self.assertEqual(self.delivery.status, DeliveryStatus.PENDING)
+        self.assertEqual(self.delivery.attempts, 0)
 
 
 class AdminAndApiExposureTests(TestCase):
