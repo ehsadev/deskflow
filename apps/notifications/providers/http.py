@@ -58,7 +58,9 @@ def post_json(
             body = response.read(MAX_BODY_BYTES).decode("utf-8", errors="replace")
             return True, http_success_detail(response.status, body)
     except urllib.error.HTTPError as exc:
-        body = exc.read(MAX_BODY_BYTES).decode("utf-8", errors="replace") if exc.fp else ""
+        body = (
+            exc.read(MAX_BODY_BYTES).decode("utf-8", errors="replace") if exc.fp else ""
+        )
         return False, http_error_detail(exc.code, body)
     except Exception as exc:  # noqa: BLE001 - transport failures are expected
         # Never include str(exc): exception messages can embed the request URL,

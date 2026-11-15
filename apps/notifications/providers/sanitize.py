@@ -22,11 +22,11 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
 from urllib.parse import urlsplit
 
-# A Telegram bot token embedded in a URL: /bot<id>:<secret>
-TELEGRAM_TOKEN_RE = re.compile(r"/bot\d{6,}:[A-Za-z0-9_-]{30,}")
+# A Telegram bot token: /bot<id>:<secret>, with or without the leading slash.
+# A word boundary keeps "robot123456:..." from matching.
+TELEGRAM_TOKEN_RE = re.compile(r"(?<!\w)/?bot\d{6,}:[A-Za-z0-9_-]{30,}")
 
 # Basic-auth credentials inside a URL: scheme://user:password@host
 URL_CREDENTIALS_RE = re.compile(r"(//)([^/@\s:]+):([^/@\s]+)@")
@@ -45,9 +45,10 @@ MAX_DETAIL_CHARS = 2000
 MAX_FRAGMENT_CHARS = 400
 
 # A provider "error code" is provider-controlled text until proven otherwise.
-# Only a short token from a fixed character set is treated as a code; anything
-# else (long strings, URLs, whitespace, embedded credentials) is dropped.
-ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+# Real provider codes are short (e.g. 131026, "invalid_grant"); access tokens
+# are much longer alphanumeric strings, so the length cap is what separates a
+# code from a leaked credential. Anything else is dropped entirely.
+ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,32}$")
 
 
 def _safe_error_code(code: object) -> str | None:
@@ -94,13 +95,15 @@ def _error_fields(body: str) -> str:
     if not isinstance(parsed, dict):
         return "body not stored"
     parts: list[str] = []
-    code = parsed.get("error_code") or parsed.get("code")
-    safe_code = _safe_error_code(code)
-    if safe_code is not None:
-        parts.append(f"error_code={safe_code}")
     error = parsed.get("error")
     if not isinstance(error, dict):
         error = {}
+    # Top-level `error_code`/`code` (Telegram) and nested `error.code`
+    # (WhatsApp Cloud API) are the only code fields surfaced.
+    code = parsed.get("error_code") or parsed.get("code") or error.get("code")
+    safe_code = _safe_error_code(code)
+    if safe_code is not None:
+        parts.append(f"error_code={safe_code}")
     description = parsed.get("description") or error.get("message")
     if isinstance(description, str) and description:
         parts.append(bounded(redact_secrets(description)))
