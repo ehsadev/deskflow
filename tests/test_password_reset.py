@@ -98,9 +98,10 @@ class PasswordResetTokenTests(TestCase):
     def test_reset_form_propagates_password_validator_errors(self):
         """The form must surface validator errors instead of saving.
 
-        The validator call is patched rather than relying on the installed
-        Django's dispatcher, which is patched locally in this environment (see
-        the audit note about `.venv/.../password_validation.py`).
+        The installed Django is now byte-identical to the pinned wheel, and
+        registration exercises the real validators. This test still patches
+        the call so it fails for the form's handling rather than for one
+        particular validator message.
         """
         response = self.client.get(self.reset_url())
         form_url = response["Location"]

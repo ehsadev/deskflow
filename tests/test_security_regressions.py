@@ -368,6 +368,26 @@ class EmailChangeInvalidationTests(TestCase):
         self.assertEqual(self.user.email, "bulk@example.com")
         self.assertIsNone(self.user.email_verified_at)
 
+    def test_bulk_update_accepts_a_generator_and_clears_verification(self):
+        other = make_user("bulk-other@example.com")
+        self.user.email = "generator-one@example.com"
+        other.email = "generator-two@example.com"
+
+        def objects():
+            yield self.user
+            yield other
+
+        updated = User.objects.bulk_update(objects(), ["email"])
+
+        self.assertEqual(updated, 2)
+        for user, email in (
+            (self.user, "generator-one@example.com"),
+            (other, "generator-two@example.com"),
+        ):
+            user.refresh_from_db()
+            self.assertEqual(user.email, email)
+            self.assertIsNone(user.email_verified_at)
+
     def test_admin_email_change_clears_verification(self):
         admin = User.objects.create_superuser(
             email="admin@example.com", password="admin-pass-9384"

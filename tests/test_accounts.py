@@ -80,6 +80,22 @@ class RegistrationTests(TestCase):
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(mail.outbox[0].to, ["new@example.com"])
 
+    def test_weak_password_is_rejected_by_the_application(self):
+        """Exercise the configured validators through registration, not a mock."""
+        response = self.client.post(
+            reverse("accounts:register"),
+            {
+                "email": "weak@example.com",
+                "full_name": "",
+                "password1": "short",
+                "password2": "short",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "too short")
+        self.assertFalse(User.objects.filter(email="weak@example.com").exists())
+
     def test_duplicate_email_is_rejected(self):
         make_user("taken@example.com")
         response = self.client.post(

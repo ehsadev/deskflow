@@ -35,6 +35,10 @@ class UserQuerySet(models.QuerySet["User"]):
         return super().update(**kwargs)
 
     def bulk_update(self, objs, fields, *args, **kwargs):
+        # Materialize once: Django consumes ``objs`` itself, and a generator
+        # passed here twice would be exhausted by the guard below before the
+        # update ran. A list keeps both passes over the same objects.
+        objs = list(objs)
         fields = list(fields)
         if "email" in fields:
             for obj in objs:
