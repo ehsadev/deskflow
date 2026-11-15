@@ -4,7 +4,7 @@ import logging
 
 from django.db import connection
 from django.http import HttpRequest, JsonResponse
-from django.shortcuts import redirect
+from django.shortcuts import redirect, render
 from django.views.decorators.http import require_GET
 
 logger = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ def healthz(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def home(request: HttpRequest):
-    """Send authenticated users to their dashboard, others to login."""
+    """Public landing page, or the dashboard for a signed-in user."""
     if request.user.is_authenticated:
         return redirect("dashboard:index")
-    return redirect("accounts:login")
+    return render(request, "home.html")

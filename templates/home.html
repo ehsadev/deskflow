@@ -1,0 +1,137 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeskFlow — projects, tasks, and internal support in one workspace</title>
+  <meta name="description" content="DeskFlow is an organization-scoped workspace for teams, projects, tasks, and internal help desk tickets, with activity history and a REST API.">
+  <meta name="theme-color" content="#0e1726">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="DeskFlow">
+  <meta property="og:title" content="DeskFlow — projects, tasks, and internal support in one workspace">
+  <meta property="og:description" content="Plan projects, assign tasks, and handle internal requests in one organization-scoped workspace.">
+  <link rel="stylesheet" href="{% static 'css/app.css' %}">
+  <link rel="stylesheet" href="{% static 'css/home.css' %}">
+</head>
+<body class="landing">
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="shell header-inner">
+    <a class="brand brand-lg" href="{% url 'core:home' %}" aria-label="DeskFlow home">
+      DeskFlow<span class="brand-mark" aria-hidden="true"></span>
+    </a>
+
+    <nav class="desktop-nav" aria-label="Primary">
+      <a href="#features">Features</a>
+      <a href="#how-it-works">How it works</a>
+      <a href="#security">Security</a>
+    </nav>
+
+    <div class="header-actions">
+      <a class="signin-link" href="{% url 'accounts:login' %}">Sign in</a>
+      <a class="btn btn-primary btn-lg" href="{% url 'accounts:register' %}">Get started</a>
+    </div>
+
+    <details class="mobile-nav">
+      <summary>
+        <span class="menu-icon" aria-hidden="true"></span>
+        <span class="menu-label">Menu</span>
+      </summary>
+      <nav class="mobile-panel" aria-label="Mobile">
+        <a href="#features">Features</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#security">Security</a>
+        <a href="{% url 'accounts:login' %}">Sign in</a>
+        <a class="btn btn-primary" href="{% url 'accounts:register' %}">Get started</a>
+      </nav>
+    </details>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="shell hero-grid">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Team workflow and internal help desk</p>
+        <h1 id="hero-title">The workspace where delivery and support meet.</h1>
+        <p class="hero-lede">
+          DeskFlow brings projects, tasks, and internal requests into one
+          organization-scoped workspace — with the activity history to show
+          what happened and who did it.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary btn-lg" href="{% url 'accounts:register' %}">Get started</a>
+          <a class="btn btn-lg" href="{% url 'accounts:login' %}">Sign in</a>
+        </div>
+        <ul class="hero-points" role="list">
+          <li>Email-verified accounts</li>
+          <li>Organization-scoped data</li>
+          <li>Server-side permissions</li>
+        </ul>
+      </div>
+
+      <figure class="hero-visual">
+        <div class="board" aria-hidden="true">
+          <div class="board-bar">
+            <span class="board-dots"><i></i><i></i><i></i></span>
+            <span class="board-path">deskflow / projects / launch</span>
+          </div>
+          <div class="board-head">
+            <div>
+              <span class="board-kicker">Project</span>
+              <span class="board-title">Website launch</span>
+            </div>
+            <span class="chip chip-accent">In progress</span>
+          </div>
+          <div class="board-columns">
+            <div class="board-column">
+              <div class="board-column-title">To do <span>2</span></div>
+              <article class="task-card">
+                <span class="chip">Task</span>
+                <p>Write the release checklist</p>
+                <div class="task-meta"><span class="avatar">AM</span><span class="task-due">Due Friday</span></div>
+              </article>
+              <article class="task-card">
+                <span class="chip">Task</span>
+                <p>Review onboarding copy</p>
+                <div class="task-meta"><span class="avatar">JR</span><span class="task-due">Next week</span></div>
+              </article>
+            </div>
+            <div class="board-column">
+              <div class="board-column-title">In progress <span>1</span></div>
+              <article class="task-card task-card-active">
+                <span class="chip chip-accent">Task</span>
+                <p>Verify the email flow</p>
+                <div class="task-meta"><span class="avatar">SK</span><span class="task-due">Today</span></div>
+              </article>
+            </div>
+            <div class="board-column">
+              <div class="board-column-title">Done <span>2</span></div>
+              <article class="task-card">
+                <span class="chip chip-done">Task</span>
+                <p>Set up the team</p>
+                <div class="task-meta"><span class="avatar">AM</span><span class="task-due">Yesterday</span></div>
+              </article>
+              <article class="task-card">
+                <span class="chip chip-done">Ticket</span>
+                <p>Reset a password</p>
+                <div class="task-meta"><span class="avatar">JR</span><span class="task-due">Resolved</span></div>
+              </article>
+            </div>
+          </div>
+        </div>
+        <figcaption>Illustrative project board from the DeskFlow interface.</figcaption>
+      </figure>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="shell footer-inner">
+    <p class="footer-brand">DeskFlow — internal workflow and help desk.</p>
+    <p class="footer-meta">Built with Django and PostgreSQL.</p>
+  </div>
+</footer>
+</body>
+</html>
