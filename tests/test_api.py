@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest import mock
+
 from django.test import TestCase
 from django.urls import reverse
 
@@ -238,5 +240,29 @@ class ApiProjectCreationTests(TestCase):
 
         self.assertEqual(response.status_code, 201, response.content)
         project = Project.objects.get(organization=organization, name="API project")
-        membership = ProjectMembership.objects.get(project=project, user=owner)
-        self.assertEqual(membership.role, ProjectRole.LEAD)
+        memberships = ProjectMembership.objects.filter(project=project, user=owner)
+        self.assertEqual(memberships.count(), 1)
+        self.assertEqual(memberships.get().role, ProjectRole.LEAD)
+
+    def test_membership_failure_rolls_back_the_project(self):
+        owner = make_user("owner@example.com")
+        organization = make_org("Acme", owner)
+        self.client.force_login(owner)
+        self.client.raise_request_exception = False
+
+        with mock.patch(
+            "apps.api.views.ProjectMembership.objects.create",
+            side_effect=RuntimeError("membership write failed"),
+        ):
+            response = self.client.post(
+                reverse("api-v1:project-list", kwargs={"org_slug": organization.slug}),
+                {"name": "Rolled back"},
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertFalse(
+            Project.objects.filter(
+                organization=organization, name="Rolled back"
+            ).exists()
+        )

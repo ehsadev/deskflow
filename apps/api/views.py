@@ -9,6 +9,7 @@ organization id, which removes the usual cross-tenant bypass.
 from __future__ import annotations
 
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import Count
 from django.shortcuts import get_object_or_404
 from rest_framework import status, viewsets
@@ -127,15 +128,17 @@ class ProjectViewSet(OrganizationScopedViewSet):
         return [IsAuthenticated(), IsOrganizationMember()]
 
     def perform_create(self, serializer):
-        project = serializer.save(
-            organization=self.get_organization(), created_by=self.request.user
-        )
-        # Match the HTML create path: the creator leads the project.
-        ProjectMembership.objects.get_or_create(
-            project=project,
-            user=self.request.user,
-            defaults={"role": ProjectRole.LEAD},
-        )
+        # The project and its lead membership are one unit: a failure while
+        # recording the membership must not leave a project without its lead.
+        with transaction.atomic():
+            project = serializer.save(
+                organization=self.get_organization(), created_by=self.request.user
+            )
+            ProjectMembership.objects.create(
+                project=project,
+                user=self.request.user,
+                role=ProjectRole.LEAD,
+            )
 
 
 class TaskViewSet(OrganizationScopedViewSet):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from django.contrib import messages
+from django.db import transaction
 from django.db.models import Count, Q
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -49,13 +50,14 @@ def project_create(request: HttpRequest) -> HttpResponse:
     if request.method == "POST":
         form = ProjectForm(request.POST, organization=request.organization)
         if form.is_valid():
-            project = form.save(commit=False)
-            project.organization = request.organization
-            project.created_by = request.user
-            project.save()
-            ProjectMembership.objects.create(
-                project=project, user=request.user, role="lead"
-            )
+            with transaction.atomic():
+                project = form.save(commit=False)
+                project.organization = request.organization
+                project.created_by = request.user
+                project.save()
+                ProjectMembership.objects.create(
+                    project=project, user=request.user, role="lead"
+                )
             messages.success(request, f"Project “{project.name}” created.")
             return redirect("projects:detail", pk=project.pk)
     else:
