@@ -514,6 +514,19 @@ security suites 37 tests OK, full suite **303 tests, OK** in 269.288 s.
 Formatting clean; `ruff check .` still reports the same 129 pre-existing
 advisory findings.
 
+Release-gate follow-up at `b5d6f74` (2026-11-15): `bulk_update()` iterated a
+caller-supplied generator while clearing verification, then passed the exhausted
+iterator to Django, so a generator input updated nothing. The iterable is now
+materialized once and the same list reaches the guard and the update; a
+two-account generator regression test locks it. The installed Django 6.1.3
+`password_validation.py` was compared with the pinned wheel and is byte-identical
+(SHA-256 `eccaf8bc084009e006abc45eade4c08fe753420dc0015a8138b1b95b37282a21`), and
+a real registration POST with a weak password is rejected. Full suite at that
+revision: **314 tests, OK** in 301.783 s; formatting clean for 195 files; the 129
+advisory Ruff findings are unchanged. No new security finding was introduced by
+the public homepage: anonymous `/` renders static product copy, while any
+authenticated request redirects to the dashboard before the template is used.
+
 Accepted limitations are unchanged: admin may create memberships directly
 (operator-trusted), registration reports an existing address by design, there is
 no SMTP delivery locally, and invitation acceptance remains a GET on a

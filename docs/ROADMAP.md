@@ -54,17 +54,23 @@ Not included: multi-factor authentication, distributed-attack protection beyond
 per-IP counters (proxy rate limiting remains the outer layer), and removal of
 `style-src 'unsafe-inline'` (blocked by inline `style` attributes in templates).
 
+## Public homepage
+
+| Item | Status | Notes |
+|---|---|---|
+| Public landing page | `COMPLETED` | Anonymous `/` renders the product sections; authenticated visitors redirect to `/dashboard/`; 9 tests; desktop and mobile layouts checked in a browser |
+
 ## Immediate next steps (in order)
 
-1. **Web Push live check**: deliver a real notification to a subscribed browser on
+1. **Deployment rehearsal**: complete `DEPLOYMENT.md` on a real host, including
+   SMTP delivery, TLS, proxy headers, and a restored backup.
+2. **Web Push live check**: deliver a real notification to a subscribed browser on
    a secure origin. The code path is tested; the push-service round trip is not.
-2. **Visual check of the admin pages**: `/admin/ops/` is covered by rendering
+3. **Visual check of the admin pages**: `/admin/ops/` is covered by rendering
    tests but has never been opened in a browser.
-3. **Measurement at scale**: re-run the query-count and `EXPLAIN` harness on a
+4. **Measurement at scale**: re-run the query-count and `EXPLAIN` harness on a
    larger data volume (the current ceiling is 40 tasks) and decide then whether a
    `(organization, created_at)` index is warranted for list pages.
-4. **Deployment rehearsal**: tick the `DEPLOYMENT.md` checklist on a real host,
-   including SMTP delivery and a restored backup.
 5. **Offline bundle on Linux**: generate and verify a manylinux bundle on the
    actual target; only Windows x86_64/Python 3.13 has been exercised.
 

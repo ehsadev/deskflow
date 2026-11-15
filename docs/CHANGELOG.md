@@ -7,6 +7,12 @@ versioning is Semantic Versioning.
 
 ### Added
 
+- **Public homepage.** Anonymous visitors now see a landing page at `/` that
+  describes the implemented capabilities, the email-verification onboarding
+  flow, a dashboard-style product preview, and the application's security
+  properties. Signed-in visitors continue to redirect to `/dashboard/`; login,
+  registration, verification, and organization onboarding are unchanged. The
+  page needs no JavaScript and was checked at desktop and mobile widths.
 - **Login abuse protection.** Failed authentication is counted in the database
   per (email, IP) pair and per IP, with a temporary lockout and no email-only
   lockout. `X-Forwarded-For` is ignored unless explicitly trusted.
@@ -33,6 +39,10 @@ versioning is Semantic Versioning.
 
 ### Fixed
 
+- **Generator-safe bulk email updates.** `UserQuerySet.bulk_update()` iterated a
+  generator to clear email verification and then passed the exhausted iterator
+  to Django, so nothing was written. The iterable is materialized once; a
+  regression test covers a two-account generator.
 - **Dashboard open-task count.** `backlog` was treated as open everywhere except
   the organization-wide figure, which carried its own status list and omitted it,
   so the dashboard under-counted by every backlog task. Open/closed is now

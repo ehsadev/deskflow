@@ -28,11 +28,11 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **303 tests, OK** |
+| Test suite | `manage.py test tests` | **314 tests, OK** in 301.783 s |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
-| Formatting | `ruff format --check .` | 191 files already formatted |
+| Formatting | `ruff format --check .` | 195 files already formatted |
 | Lint | `ruff check .` | 129 advisory findings on Ruff defaults (RUF012 83, UP037 20, RUF100 13, F401 6, I001 4, BLE001/SIM102/SIM117 3); CI blocks only E9/F63/F7/F82 |
 | CI workflow | `.github/workflows/ci.yml` | PostgreSQL 17 service, checks, `check --deploy`, migration drift, full suite, Ruff format + blocking subset. Not yet executed by GitHub; validated by running each step locally |
 | ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
@@ -73,6 +73,17 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | 20 Final review | `COMPLETED` (review performed; production deployment remains unverified, as recorded in `DEPLOYMENT.md`) |
 
 ## Implemented features
+
+### Public entry point — `TESTED`
+`/` renders a standalone landing page for anonymous visitors covering the
+implemented capabilities, the real four-step onboarding flow, a dashboard-style
+product preview, and the application-level security properties. Authenticated
+visitors still redirect to `/dashboard/` before any page is rendered, so the
+landing page never receives authenticated data. The page is usable without
+JavaScript, collapses from four to two to one column, and exposes one H1, unique
+IDs, a meta description, and Open Graph title/description. Nine tests in
+`tests/test_homepage.py`; desktop and mobile layouts (including the mobile menu)
+were checked in a browser at 1440×1000 and 390×844.
 
 ### Identity — `TESTED`
 Custom email user model, manager, case-insensitive backend, registration, login,
@@ -169,11 +180,9 @@ bugs" is a statement about coverage, not a guarantee.
    errors and undefined names, reports the rest without failing, and documents
    the policy in `DEVELOPMENT_GUIDE.md` rather than suppressing whole rules.
 4. **Membership removal does not revoke pending invitations** for the same email.
-5. **`ProjectViewSet.perform_create` does not add the creator as a lead**, while
-   the HTML view does — an inconsistency between the two surfaces.
-6. **Notification preferences are stored for every channel × event type** on save
+5. **Notification preferences are stored for every channel × event type** on save
    (32 rows), which is simple but not sparse.
-7. **Line endings** are normalised via `.gitattributes` (`eol=lf`), but existing
+6. **Line endings** are normalised via `.gitattributes` (`eol=lf`), but existing
    working-copy files were committed before it was added; a fresh clone is clean.
 
 ## Outstanding security concerns
@@ -195,13 +204,6 @@ bugs" is a statement about coverage, not a guarantee.
   application pages.
 - `DATA` implications: backups contain personal data and are git-ignored but
   unencrypted at rest.
-- **Local environment only:** `.venv/Lib/site-packages/django/contrib/auth/`
-  `password_validation.py` has been edited to discard every validator error
-  (`# TODO : Remove this line blow on productions`). This file is outside the
-  repository, but until it is restored from the pinned wheel, password strength
-  checks do not run in this environment, including the new reset and
-  verification flows. The application code and tests assume the stock
-  behaviour.
 
 None of these are hidden; they are listed so the next session starts from an
 accurate picture. The isolation model itself has dedicated tests.
@@ -214,6 +216,11 @@ accurate picture. The isolation model itself has dedicated tests.
 - `python` on PATH is a uv-managed interpreter. Project policy forbids uv, so
   `.venv` was created from the system Python 3.13 at
   `C:\Users\Ehsan\AppData\Local\Programs\Python\Python313\python.exe`.
+- The installed `django/contrib/auth/password_validation.py` is byte-identical to
+  the pinned `Django==6.1.3` wheel (SHA-256
+  `eccaf8bc084009e006abc45eade4c08fe753420dc0015a8138b1b95b37282a21`), and
+  registration rejects a weak password through the real form. The earlier local
+  edit is gone; no environment patch remains.
 
 ## Latest commits
 
@@ -234,11 +241,11 @@ the file is read.
 1. Observe a real push delivery end to end: a public HTTPS origin (or localhost
    with notifications allowed) and a reachable push service. Everything short of
    that is already automated.
-2. Add password reset and login rate limiting before any internet exposure.
-3. Generate and verify the offline bundle (`scripts/export_offline_bundle.sh`).
-4. Decide on a Ruff rule set: there is no configuration file, so lint currently
-   runs on defaults and its 124 findings are not enforced.
-5. Extend query-count guards to detail pages, the API, and the admin pages'
+2. Rehearse `docs/DEPLOYMENT.md` on a real host, including SMTP delivery, TLS,
+   proxy headers, and a restored backup.
+3. Decide on a Ruff rule set: there is no configuration file, so lint currently
+   runs on defaults and its 129 findings are not enforced.
+4. Extend query-count guards to detail pages, the API, and the admin pages'
    organization filter, and measure once at a larger data volume.
-6. Open `/admin/ops/` in a browser and check the layout: the pages are rendered by
+5. Open `/admin/ops/` in a browser and check the layout: the pages are rendered by
    tests but have not been reviewed visually.

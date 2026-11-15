@@ -80,7 +80,7 @@ formatted with it:
 
 ```bash
 python -m ruff format .           # apply
-python -m ruff format --check .   # verify (169 files formatted)
+python -m ruff format --check .   # verify (195 files formatted)
 ```
 
 There is **no** Ruff configuration file yet, so both commands run with defaults
