@@ -143,6 +143,52 @@ class ProductionConfigurationValidationTests(SimpleTestCase):
     def test_missing_smtp_host_is_rejected(self):
         self.assert_rejected(DJANGO_EMAIL_HOST="")
 
+    def test_empty_sender_is_rejected(self):
+        self.assert_rejected(DJANGO_DEFAULT_FROM_EMAIL="")
+
+    def test_placeholder_sender_is_rejected(self):
+        env_without_sender = {
+            key: value
+            for key, value in {**os.environ, **PRODUCTION_ENV}.items()
+            if key != "DJANGO_DEFAULT_FROM_EMAIL"
+        }
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from django.conf import settings; print(settings.DEFAULT_FROM_EMAIL)",
+            ],
+            cwd=settings.BASE_DIR,
+            env=env_without_sender,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ImproperlyConfigured", result.stderr)
+
+    def test_display_name_only_sender_is_rejected(self):
+        self.assert_rejected(DJANGO_DEFAULT_FROM_EMAIL="DeskFlow")
+
+    def test_sender_without_domain_is_rejected(self):
+        self.assert_rejected(DJANGO_DEFAULT_FROM_EMAIL="no-reply@")
+
+    def test_sender_without_dotted_domain_is_rejected(self):
+        self.assert_rejected(DJANGO_DEFAULT_FROM_EMAIL="no-reply@localhost")
+
+    def test_display_name_sender_is_accepted(self):
+        result = production_process("settings.DEFAULT_FROM_EMAIL")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "DeskFlow <no-reply@example.com>")
+
+    def test_plain_address_sender_is_accepted(self):
+        result = production_process(
+            "settings.DEFAULT_FROM_EMAIL",
+            DJANGO_DEFAULT_FROM_EMAIL="no-reply@example.com",
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "no-reply@example.com")
+
     def test_console_email_backend_is_rejected(self):
         self.assert_rejected(
             DJANGO_EMAIL_BACKEND="django.core.mail.backends.console.EmailBackend"

@@ -6,6 +6,7 @@ overridden or confirmed through environment variables at deploy time.
 
 from __future__ import annotations
 
+from email.utils import parseaddr
 from urllib.parse import urlsplit
 
 from django.core.exceptions import ImproperlyConfigured
@@ -148,6 +149,17 @@ if EMAIL_BACKEND.endswith("smtp.EmailBackend"):
 if DEFAULT_FROM_EMAIL.strip() == "DeskFlow <no-reply@deskflow.local>":
     raise ImproperlyConfigured(
         "DJANGO_DEFAULT_FROM_EMAIL must be set to a real sender in production."
+    )
+
+# The sender must parse to a routable mailbox. A display name is allowed, but
+# an empty, display-name-only, or domainless value would make every outbound
+# notification bounce at the receiving MTA instead of failing fast at deploy.
+_sender_display, _sender_address = parseaddr(DEFAULT_FROM_EMAIL)
+_sender_local, _at, _sender_domain = _sender_address.rpartition("@")
+if not _sender_address or not _at or not _sender_local or "." not in _sender_domain:
+    raise ImproperlyConfigured(
+        "DJANGO_DEFAULT_FROM_EMAIL must be a valid sender address, for example "
+        "'DeskFlow <no-reply@example.com>' or 'no-reply@example.com'."
     )
 
 # --- Logging -----------------------------------------------------------------
