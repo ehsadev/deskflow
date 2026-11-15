@@ -9,9 +9,9 @@ app_name = "tickets"
 urlpatterns = [
     path("", views.ticket_list, name="list"),
     path("new/", views.ticket_create, name="create"),
-    path("<int:pk>/", views.ticket_detail, name="detail"),
-    path("<int:pk>/edit/", views.ticket_update, name="update"),
-    path("<int:pk>/status/", views.ticket_change_status, name="change_status"),
-    path("<int:pk>/assign/", views.ticket_assign, name="assign"),
-    path("<int:pk>/comment/", views.ticket_comment, name="comment"),
+    path("<uuid:pk>/", views.ticket_detail, name="detail"),
+    path("<uuid:pk>/edit/", views.ticket_update, name="update"),
+    path("<uuid:pk>/status/", views.ticket_change_status, name="change_status"),
+    path("<uuid:pk>/assign/", views.ticket_assign, name="assign"),
+    path("<uuid:pk>/comment/", views.ticket_comment, name="comment"),
 ]

@@ -5,7 +5,7 @@
  * application. Deliberately dependency-free: no build step, no bundler.
  *
  * Payload contract, written by apps/notifications/providers/webpush.py:
- *   { "title": str, "body": str, "url": str, "notification_id": int }
+ *   { "title": str, "body": str, "url": str, "notification_id": str }
  *
  * The URL is treated as untrusted input. A notification is shown to the user in
  * a privileged browser surface, so a crafted push (a compromised server, a
@@ -80,7 +80,7 @@ self.addEventListener("push", function (event) {
     data: { url: url },
     // Replacing by notification id keeps one browser banner per notification
     // even when several devices or retries fire.
-    tag: typeof id === "number" ? "deskflow-" + id : undefined,
+    tag: typeof id === "string" && id ? "deskflow-" + id : undefined,
     renotify: false,
   };
 

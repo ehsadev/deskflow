@@ -76,14 +76,14 @@ def ticket_create(request: HttpRequest) -> HttpResponse:
     return render(request, "tickets/ticket_form.html", {"form": form})
 
 
-def _get_ticket(request: HttpRequest, pk: int) -> Ticket:
+def _get_ticket(request: HttpRequest, pk) -> Ticket:
     return get_object_or_404(
         Ticket.objects.for_organization(request.organization).with_relations(), pk=pk
     )
 
 
 @organization_required
-def ticket_detail(request: HttpRequest, pk: int) -> HttpResponse:
+def ticket_detail(request: HttpRequest, pk) -> HttpResponse:
     ticket = _get_ticket(request, pk)
     assignees = User.objects.filter(
         memberships__organization=request.organization,
@@ -105,7 +105,7 @@ def ticket_detail(request: HttpRequest, pk: int) -> HttpResponse:
 
 
 @organization_required
-def ticket_update(request: HttpRequest, pk: int) -> HttpResponse:
+def ticket_update(request: HttpRequest, pk) -> HttpResponse:
     ticket = _get_ticket(request, pk)
     if request.method == "POST":
         form = TicketForm(
@@ -122,7 +122,7 @@ def ticket_update(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def ticket_change_status(request: HttpRequest, pk: int) -> HttpResponse:
+def ticket_change_status(request: HttpRequest, pk) -> HttpResponse:
     ticket = _get_ticket(request, pk)
     new_status = request.POST.get("status", "")
     if new_status not in TicketStatus.values:
@@ -139,7 +139,7 @@ def ticket_change_status(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def ticket_assign(request: HttpRequest, pk: int) -> HttpResponse:
+def ticket_assign(request: HttpRequest, pk) -> HttpResponse:
     ticket = _get_ticket(request, pk)
     assignee_id = request.POST.get("assignee") or None
     if assignee_id:
@@ -160,7 +160,7 @@ def ticket_assign(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def ticket_comment(request: HttpRequest, pk: int) -> HttpResponse:
+def ticket_comment(request: HttpRequest, pk) -> HttpResponse:
     ticket = _get_ticket(request, pk)
     try:
         add_comment(

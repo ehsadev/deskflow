@@ -132,7 +132,7 @@ class QueryCountAssertions:
     def login_into(self, organization, user) -> None:
         self.client.force_login(user)
         session = self.client.session
-        session[SESSION_KEY] = organization.pk
+        session[SESSION_KEY] = str(organization.pk)
         session.save()
 
     def assert_list_view_query_counts(self, expected_counts=None) -> None:

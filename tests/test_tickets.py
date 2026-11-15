@@ -106,7 +106,7 @@ class TicketIsolationTests(TestCase):
     def test_foreign_ticket_is_not_reachable(self):
         self.client.force_login(self.bob)
         session = self.client.session
-        session[SESSION_KEY] = self.org_b.pk
+        session[SESSION_KEY] = str(self.org_b.pk)
         session.save()
 
         response = self.client.get(
@@ -117,7 +117,7 @@ class TicketIsolationTests(TestCase):
     def test_foreign_ticket_not_in_list(self):
         self.client.force_login(self.bob)
         session = self.client.session
-        session[SESSION_KEY] = self.org_b.pk
+        session[SESSION_KEY] = str(self.org_b.pk)
         session.save()
 
         response = self.client.get(reverse("tickets:list"))

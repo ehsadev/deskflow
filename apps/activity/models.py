@@ -15,6 +15,7 @@ from __future__ import annotations
 from django.conf import settings
 from django.db import models
 
+from apps.core.identifiers import uuid7
 from apps.core.models import TimeStampedModel
 
 
@@ -32,6 +33,7 @@ class ActivityVerb(models.TextChoices):
 
 
 class Activity(TimeStampedModel):
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
         "organizations.Organization",
         on_delete=models.CASCADE,
@@ -95,6 +97,7 @@ class Activity(TimeStampedModel):
 
 
 class Comment(TimeStampedModel):
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
         "organizations.Organization",
         on_delete=models.CASCADE,

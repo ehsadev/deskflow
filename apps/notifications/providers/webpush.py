@@ -108,7 +108,7 @@ class WebPushProvider:
             "title": notification.title[:120],
             "body": notification.body[:500],
             "url": notification.url,
-            "notification_id": notification.pk,
+            "notification_id": str(notification.pk),
         }
         encoded = json.dumps(payload)
         if len(encoded.encode("utf-8")) > MAX_PAYLOAD_BYTES:

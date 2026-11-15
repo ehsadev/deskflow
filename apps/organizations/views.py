@@ -47,7 +47,7 @@ def organization_create(request: HttpRequest) -> HttpResponse:
                 description=form.cleaned_data["description"],
                 owner=request.user,
             )
-            request.session[SESSION_KEY] = organization.pk
+            request.session[SESSION_KEY] = str(organization.pk)
             messages.success(request, f"Organization “{organization.name}” created.")
             return redirect("organizations:detail", slug=organization.slug)
     else:
@@ -92,7 +92,7 @@ def organization_switch(request: HttpRequest, slug: str) -> HttpResponse:
         organization__slug=slug,
         user=request.user,
     )
-    request.session[SESSION_KEY] = membership.organization_id
+    request.session[SESSION_KEY] = str(membership.organization_id)
     return redirect(
         safe_redirect_target(
             request,
@@ -142,9 +142,7 @@ def invite_member(request: HttpRequest, slug: str) -> HttpResponse:
 
 @login_required
 @require_POST
-def update_member_role(
-    request: HttpRequest, slug: str, membership_id: int
-) -> HttpResponse:
+def update_member_role(request: HttpRequest, slug: str, membership_id) -> HttpResponse:
     organization = get_object_or_404(Organization, slug=slug, is_active=True)
     acting = require_role(
         Membership.objects.active()
@@ -167,9 +165,7 @@ def update_member_role(
 
 @login_required
 @require_POST
-def remove_member_view(
-    request: HttpRequest, slug: str, membership_id: int
-) -> HttpResponse:
+def remove_member_view(request: HttpRequest, slug: str, membership_id) -> HttpResponse:
     organization = get_object_or_404(Organization, slug=slug, is_active=True)
     acting = require_role(
         Membership.objects.active()
@@ -209,7 +205,7 @@ def accept_invitation(request: HttpRequest, token) -> HttpResponse:
         messages.error(request, "; ".join(exc.messages))
         return redirect("core:home")
 
-    request.session[SESSION_KEY] = membership.organization_id
+    request.session[SESSION_KEY] = str(membership.organization_id)
     messages.success(
         request,
         f"You joined “{membership.organization.name}” as {membership.get_role_display()}.",

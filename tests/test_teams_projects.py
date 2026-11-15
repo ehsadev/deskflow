@@ -54,7 +54,7 @@ class TeamViewsTests(TestCase):
     def _login(self, user):
         self.client.force_login(user)
         session = self.client.session
-        session[SESSION_KEY] = self.organization.pk
+        session[SESSION_KEY] = str(self.organization.pk)
         session.save()
 
     def test_admin_can_create_team(self):
@@ -87,7 +87,7 @@ class ProjectCreationFlowTests(TestCase):
     def _login(self, user, organization):
         self.client.force_login(user)
         session = self.client.session
-        session[SESSION_KEY] = organization.pk
+        session[SESSION_KEY] = str(organization.pk)
         session.save()
 
     def _payload(self, team, name="Apollo"):
@@ -232,7 +232,7 @@ class ProjectTests(TestCase):
         add_member(self.organization, member)
         self.client.force_login(member)
         session = self.client.session
-        session[SESSION_KEY] = self.organization.pk
+        session[SESSION_KEY] = str(self.organization.pk)
         session.save()
 
         response = self.client.post(
@@ -253,7 +253,7 @@ class ProjectTests(TestCase):
         project = make_project(self.organization, self.owner)
         self.client.force_login(self.owner)
         session = self.client.session
-        session[SESSION_KEY] = self.organization.pk
+        session[SESSION_KEY] = str(self.organization.pk)
         session.save()
 
         from .factories import make_task

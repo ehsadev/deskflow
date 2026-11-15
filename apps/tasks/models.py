@@ -4,7 +4,8 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
-from apps.core.models import PublicIdentifiedModel, TimeStampedModel
+from apps.core.identifiers import uuid7
+from apps.core.models import TimeStampedModel
 
 
 class TaskStatus(models.TextChoices):
@@ -51,13 +52,14 @@ class TaskQuerySet(models.QuerySet["Task"]):
         ).distinct()
 
 
-class Task(PublicIdentifiedModel):
+class Task(TimeStampedModel):
     """A unit of work inside a project.
 
     `organization` is denormalized from the project so every isolation filter
     and index can stay on a single column instead of joining through projects.
     """
 
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
         "organizations.Organization",
         on_delete=models.CASCADE,

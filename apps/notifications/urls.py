@@ -12,6 +12,6 @@ urlpatterns = [
     path("preferences/", views.preferences, name="preferences"),
     path("push/subscribe/", views.push_subscribe, name="push_subscribe"),
     path("push/unsubscribe/", views.push_unsubscribe, name="push_unsubscribe"),
-    path("<int:pk>/open/", views.open_notification, name="open"),
-    path("<int:pk>/read/", views.mark_read, name="mark_read"),
+    path("<uuid:pk>/open/", views.open_notification, name="open"),
+    path("<uuid:pk>/read/", views.mark_read, name="mark_read"),
 ]

@@ -75,7 +75,7 @@ def add_comment(
         summary=f"{author.display_name} commented on {target_label}",
         task=task,
         ticket=ticket,
-        metadata={"comment_id": comment.pk},
+        metadata={"comment_id": str(comment.pk)},
     )
     notification_events.comment_added(comment=comment, actor=author)
     return comment

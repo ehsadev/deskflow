@@ -41,11 +41,12 @@ class CurrentOrganizationMiddleware:
 
             selected_id = request.session.get(SESSION_KEY)
             selected = next(
-                (m for m in memberships if m.organization_id == selected_id), None
+                (m for m in memberships if str(m.organization_id) == selected_id),
+                None,
             )
             if selected is None and memberships:
                 selected = memberships[0]
-                request.session[SESSION_KEY] = selected.organization_id
+                request.session[SESSION_KEY] = str(selected.organization_id)
 
             if selected is not None:
                 request.membership = selected

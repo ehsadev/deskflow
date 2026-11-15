@@ -18,7 +18,8 @@ from django.db import models, transaction
 from django.utils import timezone
 from django.utils.text import slugify
 
-from apps.core.models import PublicIdentifiedModel, TimeStampedModel
+from apps.core.identifiers import uuid7
+from apps.core.models import TimeStampedModel
 
 from .roles import Role
 
@@ -28,7 +29,8 @@ class OrganizationQuerySet(models.QuerySet["Organization"]):
         return self.filter(is_active=True)
 
 
-class Organization(PublicIdentifiedModel):
+class Organization(TimeStampedModel):
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     name = models.CharField(max_length=120)
     slug = models.SlugField(max_length=140, unique=True)
     description = models.TextField(blank=True)
@@ -88,6 +90,7 @@ class Membership(TimeStampedModel):
     A user may belong to several organizations; the pair is unique.
     """
 
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
         Organization,
         on_delete=models.CASCADE,
@@ -149,6 +152,7 @@ class Invitation(TimeStampedModel):
 
     DEFAULT_TTL = timedelta(days=14)
 
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
         Organization,
         on_delete=models.CASCADE,

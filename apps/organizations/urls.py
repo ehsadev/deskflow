@@ -20,12 +20,12 @@ urlpatterns = [
         name="invite_member",
     ),
     path(
-        "organizations/<slug:slug>/members/<int:membership_id>/role/",
+        "organizations/<slug:slug>/members/<uuid:membership_id>/role/",
         views.update_member_role,
         name="update_member_role",
     ),
     path(
-        "organizations/<slug:slug>/members/<int:membership_id>/remove/",
+        "organizations/<slug:slug>/members/<uuid:membership_id>/remove/",
         views.remove_member_view,
         name="remove_member",
     ),

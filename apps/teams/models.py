@@ -4,7 +4,8 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
-from apps.core.models import PublicIdentifiedModel, TimeStampedModel
+from apps.core.identifiers import uuid7
+from apps.core.models import TimeStampedModel
 
 
 class TeamRole(models.TextChoices):
@@ -12,9 +13,10 @@ class TeamRole(models.TextChoices):
     MEMBER = "member", "Member"
 
 
-class Team(PublicIdentifiedModel):
+class Team(TimeStampedModel):
     """A group of colleagues inside one organization."""
 
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
         "organizations.Organization",
         on_delete=models.CASCADE,
@@ -44,6 +46,7 @@ class Team(PublicIdentifiedModel):
 
 
 class TeamMembership(TimeStampedModel):
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     team = models.ForeignKey(Team, on_delete=models.CASCADE, related_name="memberships")
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,

@@ -61,7 +61,7 @@ class AuthenticationTests(TestCase):
             {"username": "member@example.com", "password": PASSWORD},
         )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(int(self.client.session["_auth_user_id"]), self.user.pk)
+        self.assertEqual(self.client.session["_auth_user_id"], str(self.user.pk))
 
 
 class RegistrationTests(TestCase):
@@ -157,7 +157,7 @@ class ProfileTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password("another-long-passphrase"))
-        self.assertEqual(int(self.client.session["_auth_user_id"]), self.user.pk)
+        self.assertEqual(self.client.session["_auth_user_id"], str(self.user.pk))
 
 
 class HealthCheckTests(TestCase):

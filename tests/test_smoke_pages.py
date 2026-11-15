@@ -29,7 +29,7 @@ class PageSmokeTests(TestCase):
 
         self.client.force_login(self.user)
         session = self.client.session
-        session[SESSION_KEY] = self.organization.pk
+        session[SESSION_KEY] = str(self.organization.pk)
         session.save()
 
     def test_primary_pages_render(self):

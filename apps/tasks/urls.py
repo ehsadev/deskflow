@@ -9,9 +9,9 @@ app_name = "tasks"
 urlpatterns = [
     path("", views.task_list, name="list"),
     path("new/", views.task_create, name="create"),
-    path("<int:pk>/", views.task_detail, name="detail"),
-    path("<int:pk>/edit/", views.task_update, name="update"),
-    path("<int:pk>/status/", views.task_change_status, name="change_status"),
-    path("<int:pk>/assign/", views.task_assign, name="assign"),
-    path("<int:pk>/comment/", views.task_comment, name="comment"),
+    path("<uuid:pk>/", views.task_detail, name="detail"),
+    path("<uuid:pk>/edit/", views.task_update, name="update"),
+    path("<uuid:pk>/status/", views.task_change_status, name="change_status"),
+    path("<uuid:pk>/assign/", views.task_assign, name="assign"),
+    path("<uuid:pk>/comment/", views.task_comment, name="comment"),
 ]

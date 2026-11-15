@@ -78,14 +78,14 @@ def task_create(request: HttpRequest) -> HttpResponse:
     return render(request, "tasks/task_form.html", {"form": form})
 
 
-def _get_task(request: HttpRequest, pk: int) -> Task:
+def _get_task(request: HttpRequest, pk) -> Task:
     return get_object_or_404(
         Task.objects.for_organization(request.organization).with_relations(), pk=pk
     )
 
 
 @organization_required
-def task_detail(request: HttpRequest, pk: int) -> HttpResponse:
+def task_detail(request: HttpRequest, pk) -> HttpResponse:
     task = _get_task(request, pk)
     comments = task.comments.select_related("author").order_by("created_at")
     activities = task.activities.select_related("actor").order_by("-created_at")[:30]
@@ -112,7 +112,7 @@ def task_detail(request: HttpRequest, pk: int) -> HttpResponse:
 
 
 @organization_required
-def task_update(request: HttpRequest, pk: int) -> HttpResponse:
+def task_update(request: HttpRequest, pk) -> HttpResponse:
     task = _get_task(request, pk)
     if request.method == "POST":
         form = TaskForm(request.POST, instance=task, organization=request.organization)
@@ -127,7 +127,7 @@ def task_update(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def task_change_status(request: HttpRequest, pk: int) -> HttpResponse:
+def task_change_status(request: HttpRequest, pk) -> HttpResponse:
     task = _get_task(request, pk)
     new_status = request.POST.get("status", "")
     if new_status not in TaskStatus.values:
@@ -144,7 +144,7 @@ def task_change_status(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def task_assign(request: HttpRequest, pk: int) -> HttpResponse:
+def task_assign(request: HttpRequest, pk) -> HttpResponse:
     task = _get_task(request, pk)
     assignee_id = request.POST.get("assignee") or None
     assignee = None
@@ -169,7 +169,7 @@ def task_assign(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def task_comment(request: HttpRequest, pk: int) -> HttpResponse:
+def task_comment(request: HttpRequest, pk) -> HttpResponse:
     task = _get_task(request, pk)
     try:
         add_comment(

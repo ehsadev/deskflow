@@ -17,6 +17,7 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
+from apps.core.identifiers import uuid7
 from apps.core.models import TimeStampedModel
 
 
@@ -54,6 +55,7 @@ class NotificationQuerySet(models.QuerySet["Notification"]):
 
 
 class Notification(TimeStampedModel):
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     recipient = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -137,6 +139,7 @@ class NotificationDeliveryQuerySet(models.QuerySet["NotificationDelivery"]):
 
 
 class NotificationDelivery(TimeStampedModel):
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     notification = models.ForeignKey(
         Notification, on_delete=models.CASCADE, related_name="deliveries"
     )
@@ -199,6 +202,7 @@ class NotificationDelivery(TimeStampedModel):
 class NotificationPreference(TimeStampedModel):
     """Explicit per-user opt-out. Absence of a row means "enabled"."""
 
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -224,6 +228,7 @@ class NotificationPreference(TimeStampedModel):
 class PushSubscription(TimeStampedModel):
     """A browser push endpoint. Endpoints are revoked by the push service."""
 
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -244,6 +249,7 @@ class PushSubscription(TimeStampedModel):
 
 
 class TelegramLink(TimeStampedModel):
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -262,6 +268,7 @@ class TelegramLink(TimeStampedModel):
 
 
 class WhatsAppLink(TimeStampedModel):
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,

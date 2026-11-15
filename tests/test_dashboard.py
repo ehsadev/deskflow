@@ -99,7 +99,7 @@ class DashboardTaskCountTests(TestCase):
     def login(self, organization, user) -> None:
         self.client.force_login(user)
         session = self.client.session
-        session[SESSION_KEY] = organization.pk
+        session[SESSION_KEY] = str(organization.pk)
         session.save()
 
     def dashboard_context(self) -> dict:

@@ -248,7 +248,9 @@ class MiddlewareTests(TestCase):
         self.assertEqual(response.status_code, 200)
         # Alphabetical order puts Alpha first.
         self.assertEqual(
-            self.client.session[SESSION_KEY], alpha.pk, f"expected alpha, got {beta.pk}"
+            self.client.session[SESSION_KEY],
+            str(alpha.pk),
+            f"expected alpha, got {beta.pk}",
         )
         self.assertEqual(response.context["current_organization"], alpha)
 
@@ -263,7 +265,7 @@ class MiddlewareTests(TestCase):
             {"next": reverse("dashboard:index")},
         )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(self.client.session[SESSION_KEY], beta.pk)
+        self.assertEqual(self.client.session[SESSION_KEY], str(beta.pk))
 
     def test_switching_to_foreign_organization_fails(self):
         user = make_user("multi@example.com")

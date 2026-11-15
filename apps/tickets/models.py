@@ -4,7 +4,8 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
-from apps.core.models import PublicIdentifiedModel, TimeStampedModel
+from apps.core.identifiers import uuid7
+from apps.core.models import TimeStampedModel
 
 
 class TicketStatus(models.TextChoices):
@@ -29,6 +30,7 @@ class TicketCategory(TimeStampedModel):
         related_name="ticket_categories",
     )
     name = models.CharField(max_length=80)
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     description = models.CharField(max_length=255, blank=True)
 
     class Meta:
@@ -56,13 +58,14 @@ class TicketQuerySet(models.QuerySet["Ticket"]):
         return self.select_related("requester", "assignee", "category")
 
 
-class Ticket(PublicIdentifiedModel):
+class Ticket(TimeStampedModel):
     """An internal support request.
 
     `number` is sequential per organization (never globally), assigned inside a
     transaction that holds a row lock on the organization.
     """
 
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
         "organizations.Organization",
         on_delete=models.CASCADE,

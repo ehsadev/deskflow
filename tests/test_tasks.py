@@ -142,7 +142,7 @@ class TaskIsolationTests(TestCase):
     def _login_in(self, user, organization):
         self.client.force_login(user)
         session = self.client.session
-        session[SESSION_KEY] = organization.pk
+        session[SESSION_KEY] = str(organization.pk)
         session.save()
 
     def test_other_organization_cannot_open_task(self):

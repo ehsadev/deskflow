@@ -65,14 +65,14 @@ def project_create(request: HttpRequest) -> HttpResponse:
     return render(request, "projects/project_form.html", {"form": form})
 
 
-def _get_project(request: HttpRequest, pk: int) -> Project:
+def _get_project(request: HttpRequest, pk) -> Project:
     return get_object_or_404(
         Project.objects.select_related("team"), pk=pk, organization=request.organization
     )
 
 
 @organization_required
-def project_detail(request: HttpRequest, pk: int) -> HttpResponse:
+def project_detail(request: HttpRequest, pk) -> HttpResponse:
     project = _get_project(request, pk)
     tasks = project.tasks.select_related("assignee").order_by("-created_at")[:25]
     memberships = project.memberships.select_related("user").order_by("user__email")
@@ -90,7 +90,7 @@ def project_detail(request: HttpRequest, pk: int) -> HttpResponse:
 
 
 @organization_required
-def project_update(request: HttpRequest, pk: int) -> HttpResponse:
+def project_update(request: HttpRequest, pk) -> HttpResponse:
     require_role(request.membership, Role.ADMIN)
     project = _get_project(request, pk)
     if request.method == "POST":
@@ -110,7 +110,7 @@ def project_update(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def project_add_member(request: HttpRequest, pk: int) -> HttpResponse:
+def project_add_member(request: HttpRequest, pk) -> HttpResponse:
     require_role(request.membership, Role.ADMIN)
     project = _get_project(request, pk)
     form = ProjectMemberForm(request.POST, project=project)

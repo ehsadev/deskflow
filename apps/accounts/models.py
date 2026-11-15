@@ -17,6 +17,8 @@ from django.contrib.auth.models import (
 from django.db import models
 from django.utils import timezone
 
+from apps.core.identifiers import uuid7
+
 
 class UserQuerySet(models.QuerySet["User"]):
     """Keep the email-verification invariant when ``save()`` is bypassed.
@@ -105,6 +107,7 @@ class ThrottleCounter(models.Model):
     the corresponding operation succeeds.
     """
 
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     scope = models.CharField(max_length=32)
     identifier = models.CharField(max_length=320)
     failures = models.PositiveIntegerField(default=0)
@@ -125,6 +128,7 @@ class ThrottleCounter(models.Model):
 
 
 class User(AbstractBaseUser, PermissionsMixin):
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     email = models.EmailField("email address", unique=True, db_index=True)
     full_name = models.CharField(max_length=150, blank=True)
     is_active = models.BooleanField(

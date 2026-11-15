@@ -96,7 +96,7 @@ def role_required(
     return decorator
 
 
-def is_organization_member(user: Any, organization_id: int) -> bool:
+def is_organization_member(user: Any, organization_id: Any) -> bool:
     """Cheap membership probe for object-level API checks."""
     return (
         Membership.objects.active()

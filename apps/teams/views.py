@@ -47,13 +47,13 @@ def team_create(request: HttpRequest) -> HttpResponse:
     return render(request, "teams/team_form.html", {"form": form})
 
 
-def _get_team(request: HttpRequest, pk: int) -> Team:
+def _get_team(request: HttpRequest, pk) -> Team:
     team = get_object_or_404(Team, pk=pk, organization=request.organization)
     return team
 
 
 @organization_required
-def team_detail(request: HttpRequest, pk: int) -> HttpResponse:
+def team_detail(request: HttpRequest, pk) -> HttpResponse:
     team = _get_team(request, pk)
     memberships = team.memberships.select_related("user").order_by("user__email")
     is_manager = request.membership.role in (Role.OWNER, Role.ADMIN) or (
@@ -75,7 +75,7 @@ def team_detail(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def team_add_member(request: HttpRequest, pk: int) -> HttpResponse:
+def team_add_member(request: HttpRequest, pk) -> HttpResponse:
     team = _get_team(request, pk)
     require_role(request.membership, Role.ADMIN)
     form = TeamMemberForm(request.POST, team=team)
@@ -99,9 +99,7 @@ def team_add_member(request: HttpRequest, pk: int) -> HttpResponse:
 
 @organization_required
 @require_POST
-def team_update_member(
-    request: HttpRequest, pk: int, membership_id: int
-) -> HttpResponse:
+def team_update_member(request: HttpRequest, pk, membership_id) -> HttpResponse:
     team = _get_team(request, pk)
     require_role(request.membership, Role.ADMIN)
     membership = get_object_or_404(TeamMembership, pk=membership_id, team=team)
@@ -116,9 +114,7 @@ def team_update_member(
 
 @organization_required
 @require_POST
-def team_remove_member(
-    request: HttpRequest, pk: int, membership_id: int
-) -> HttpResponse:
+def team_remove_member(request: HttpRequest, pk, membership_id) -> HttpResponse:
     team = _get_team(request, pk)
     require_role(request.membership, Role.ADMIN)
     membership = get_object_or_404(TeamMembership, pk=membership_id, team=team)

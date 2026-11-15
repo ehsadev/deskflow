@@ -61,7 +61,7 @@ def create_task(
             summary=f"{actor.display_name} assigned “{task.title}” to {assignee.display_name}",
             task=task,
             project=project,
-            metadata={"assignee_id": assignee.pk},
+            metadata={"assignee_id": str(assignee.pk)},
         )
         notification_events.task_assigned(task=task, actor=actor)
     return task
@@ -122,7 +122,7 @@ def assign_task(*, task: Task, assignee: User | None, actor: User) -> Task:
         summary=f"{actor.display_name} assigned “{locked.title}” to {target}",
         task=locked,
         project=locked.project,
-        metadata={"assignee_id": assignee.pk if assignee else None},
+        metadata={"assignee_id": str(assignee.pk) if assignee else None},
     )
     if assignee is not None:
         notification_events.task_assigned(task=locked, actor=actor)

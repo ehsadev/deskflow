@@ -42,45 +42,49 @@ urlpatterns = [
     ),
     path("organizations/<slug:org_slug>/teams/", team_list, name="team-list"),
     path(
-        "organizations/<slug:org_slug>/teams/<int:pk>/", team_detail, name="team-detail"
+        "organizations/<slug:org_slug>/teams/<uuid:pk>/",
+        team_detail,
+        name="team-detail",
     ),
     path("organizations/<slug:org_slug>/projects/", project_list, name="project-list"),
     path(
-        "organizations/<slug:org_slug>/projects/<int:pk>/",
+        "organizations/<slug:org_slug>/projects/<uuid:pk>/",
         project_detail,
         name="project-detail",
     ),
     path("organizations/<slug:org_slug>/tasks/", task_list, name="task-list"),
     path(
-        "organizations/<slug:org_slug>/tasks/<int:pk>/", task_detail, name="task-detail"
+        "organizations/<slug:org_slug>/tasks/<uuid:pk>/",
+        task_detail,
+        name="task-detail",
     ),
     path(
-        "organizations/<slug:org_slug>/tasks/<int:pk>/comments/",
+        "organizations/<slug:org_slug>/tasks/<uuid:pk>/comments/",
         task_comments,
         name="task-comments",
     ),
     path(
-        "organizations/<slug:org_slug>/tasks/<int:pk>/transition/",
+        "organizations/<slug:org_slug>/tasks/<uuid:pk>/transition/",
         task_transition,
         name="task-transition",
     ),
     path(
-        "organizations/<slug:org_slug>/tasks/<int:pk>/assign/",
+        "organizations/<slug:org_slug>/tasks/<uuid:pk>/assign/",
         task_assign,
         name="task-assign",
     ),
     path("organizations/<slug:org_slug>/tickets/", ticket_list, name="ticket-list"),
     path(
-        "organizations/<slug:org_slug>/tickets/<int:pk>/",
+        "organizations/<slug:org_slug>/tickets/<uuid:pk>/",
         ticket_detail,
         name="ticket-detail",
     ),
     path(
-        "organizations/<slug:org_slug>/tickets/<int:pk>/transition/",
+        "organizations/<slug:org_slug>/tickets/<uuid:pk>/transition/",
         ticket_transition,
         name="ticket-transition",
     ),
     path("notifications/", notification_list, name="notification-list"),
-    path("notifications/<int:pk>/", notification_detail, name="notification-detail"),
-    path("notifications/<int:pk>/read/", notification_read, name="notification-read"),
+    path("notifications/<uuid:pk>/", notification_detail, name="notification-detail"),
+    path("notifications/<uuid:pk>/read/", notification_read, name="notification-read"),
 ]
