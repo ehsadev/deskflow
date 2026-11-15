@@ -5,9 +5,13 @@ on:
     branches: [master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   django:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17-alpine
@@ -23,10 +27,15 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
-      # CI-only values; never used outside this job.
-      DJANGO_SECRET_KEY: ci-only-not-a-production-secret
+      # CI-only values; never used outside this job. The secret is long enough
+      # for the production settings validation, but is not a real credential.
+      DJANGO_SECRET_KEY: ci-only-not-a-production-secret-key-0123456789abcdef
       DJANGO_DEBUG: "True"
-      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,testserver
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,testserver,deskflow.example.com
+      DJANGO_CSRF_TRUSTED_ORIGINS: https://deskflow.example.com
+      SITE_BASE_URL: https://deskflow.example.com
+      DJANGO_EMAIL_HOST: smtp.example.com
+      DJANGO_DEFAULT_FROM_EMAIL: DeskFlow <no-reply@example.com>
       DATABASE_URL: postgres://deskflow:deskflow@127.0.0.1:5433/deskflow
 
     steps:
@@ -48,8 +57,12 @@ jobs:
         env:
           DJANGO_SETTINGS_MODULE: config.settings.production
           DJANGO_ALLOWED_HOSTS: deskflow.example.com
-          DJANGO_CSRF_TRUSTED_ORIGINS: https://deskflow.example.com
         run: python manage.py check --deploy
+
+      - name: Production static collection
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings.production
+        run: python manage.py collectstatic --noinput
 
       - name: Migrations in sync
         run: python manage.py makemigrations --check --dry-run
