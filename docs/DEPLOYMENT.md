@@ -1,21 +1,58 @@
 # Deployment
 
-> **Status: documented, not performed.** DeskFlow has been run locally only.
-> Nothing in this document has been executed against a real production host, and
-> the application is therefore **not** claimed to be production-ready. Treat this
-> as the plan and the checklist, not as evidence.
+> **Status: application checks pass locally; deployment is unverified.**
+> DeskFlow has not been served from a production host. SMTP delivery, TLS
+> termination, a real reverse proxy, and a production backup/restore are
+> therefore **not** claimed as working. This document is the supported plan and
+> checklist, not deployment evidence.
+>
+> A backup and restore **were rehearsed locally on 2026-11-15** against
+> disposable PostgreSQL databases. The evidence is recorded below.
+
+## Supported topology
+
+```text
+client ── HTTPS ──> Nginx (TLS, static files, rate limits)
+                         │  loopback HTTP + forwarded headers
+                         ▼
+                 Uvicorn (ASGI, 127.0.0.1:8000, N workers)
+                         │
+                         ▼
+                 PostgreSQL 17 (private network)
+```
+
+Assumptions:
+
+- Nginx terminates TLS. Uvicorn is bound to loopback and is never published
+  directly. A client that can reach Uvicorn can choose `X-Forwarded-Proto` and
+  defeat the HTTPS redirect, so direct exposure is unsupported.
+- Nginx **overwrites** `Host`, `X-Forwarded-For`, and `X-Forwarded-Proto`; it
+  does not append client-supplied values. The reference configuration in
+  [`deploy/nginx.conf.example`](../deploy/nginx.conf.example) does this.
+- `DJANGO_ALLOWED_HOSTS` contains only real hostnames. Wildcards are rejected at
+  startup.
+- PostgreSQL is reachable only by the application and operational tooling.
+- Static files are collected into `STATIC_ROOT` and served by Nginx. There are
+  no user-upload fields in the current schema, so `/media/` is deliberately not
+  served.
+- One application process family is used; there is no in-process scheduler. The
+  notification dispatcher and throttle purge run from cron.
 
 ## Runtime requirements
 
-| Component | Requirement |
-|---|---|
-| Python | 3.12–3.15 |
-| Database | PostgreSQL 15+ (17 verified locally) |
-| Application server | Uvicorn (ASGI) |
-| Reverse proxy | TLS termination, forwards `X-Forwarded-Proto` |
-| Static files | Served by the proxy/CDN from `STATIC_ROOT` |
+| Component | Requirement | Evidence |
+|---|---|---|
+| Python | 3.13 (3.13.7 tested) | All checks and tests in this repository |
+| Django | 6.1.3, pinned | `requirements/base.txt` |
+| PostgreSQL | 17.x (17-alpine tested) | Full test suite and restore rehearsal |
+| Application server | Uvicorn (ASGI) | `config.asgi:application` |
+| Reverse proxy | TLS termination, forwarded headers, static serving | Reference config only; not deployed |
 
-## Settings
+The project declares Python 3.12–3.15 compatibility, but only 3.13.7 has been
+executed. PostgreSQL 15/16 have not been tested against this schema; use 17
+unless you add verification.
+
+## Settings and fail-fast validation
 
 Use `config.settings.production`:
 
@@ -23,198 +60,309 @@ Use `config.settings.production`:
 export DJANGO_SETTINGS_MODULE=config.settings.production
 ```
 
-It enforces:
+It forces `DEBUG = False` regardless of `DJANGO_DEBUG`, then refuses to start
+when a production-sensitive value is missing or unsafe:
 
-- `DEBUG = False`
-- `ALLOWED_HOSTS` must be set explicitly (`ImproperlyConfigured` otherwise)
-- `SECURE_SSL_REDIRECT`, HSTS (1 year, subdomains, preload), `NOSNIFF`,
-  `Referrer-Policy: same-origin`
-- `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, `HttpOnly`
-- `X_FRAME_OPTIONS = DENY`
-- A restrictive `Content-Security-Policy` (`script-src 'self'`, no inline
-  scripts, `frame-ancestors 'none'`); Django admin paths are exempt because the
-  admin uses inline script
-- An absolute 12-hour session lifetime from sign-in
-  (`DJANGO_SESSION_COOKIE_AGE`), enforced by middleware so later session writes
-  cannot extend it
-- `ManifestStaticFilesStorage` by default (override with
-  `DJANGO_STATICFILES_STORAGE`)
-- Rotating file log handler in addition to the console
+| Check | Behavior |
+|---|---|
+| `DJANGO_SECRET_KEY` | Required; at least 50 characters |
+| `DJANGO_ALLOWED_HOSTS` | Required; no empty values; `*` rejected |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | Every provided entry must be an HTTPS origin with no path/query/fragment |
+| `SITE_BASE_URL` | Required; must be an HTTPS origin with no path/query/fragment |
+| Email backend | Console/locmem rejected; SMTP requires `DJANGO_EMAIL_HOST`; STARTTLS and implicit TLS cannot both be enabled |
+| `DJANGO_DEFAULT_FROM_EMAIL` | The `deskflow.local` placeholder is rejected |
+| Transport | `SECURE_SSL_REDIRECT`, secure session/CSRF cookies, HSTS, `NOSNIFF`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin` |
+| Proxy | `SECURE_PROXY_SSL_HEADER` trusts `X-Forwarded-Proto`; only valid with the loopback topology above |
 
-## Required environment variables
+HSTS is one year with `includeSubDomains` and `preload`. Do not submit the domain
+to the preload list until every subdomain is HTTPS-only; removing a preload entry
+is slow. Override `DJANGO_SECURE_HSTS_SECONDS` only with a deliberate downgrade
+decision.
+
+## Environment variables
+
+Never commit real values. `.env` is ignored; `.env.example` contains
+placeholders and development defaults.
 
 | Variable | Required | Notes |
 |---|---|---|
-| `DJANGO_SECRET_KEY` | yes | Long random value; never reused across environments |
-| `DJANGO_ALLOWED_HOSTS` | yes | Comma-separated hostnames |
-| `DJANGO_CSRF_TRUSTED_ORIGINS` | yes | `https://app.example.com` |
-| `DATABASE_URL` | yes | `postgres://user:pass@host:5432/db` |
-| `SITE_BASE_URL` | yes | Used to build absolute links inside notifications |
-| `DJANGO_LOG_LEVEL` | no | Default `INFO` |
-| `TELEGRAM_BOT_TOKEN` | no | Enables Telegram deliveries when set |
-| `WHATSAPP_*` | no | Enables WhatsApp deliveries when all are set |
-| `WEBPUSH_VAPID_*` | no | Enables Web Push (also needs `pywebpush`) |
-| `NOTIFICATION_MAX_ATTEMPTS` | no | Default 5 |
-| `DJANGO_LOGIN_MAX_FAILURES` | no | Failed logins per (email, IP) pair before a lockout; default 5 |
-| `DJANGO_LOGIN_IP_MAX_FAILURES` | no | Failed logins per IP before a lockout; default 20 |
-| `DJANGO_LOGIN_FAILURE_WINDOW` | no | Counting window in seconds; default 900 |
-| `DJANGO_LOGIN_LOCKOUT_DURATION` | no | Temporary lockout in seconds; default 900 |
-| `DJANGO_LOGIN_TRUST_X_FORWARDED_FOR` | no | Set to `True` only behind a proxy that overwrites the header; default `False` |
-| `DJANGO_EMAIL_HOST` | yes | SMTP host used for password recovery |
+| `DJANGO_SECRET_KEY` | yes | ≥ 50 random characters; unique per environment |
+| `DJANGO_ALLOWED_HOSTS` | yes | Comma-separated hostnames, no `*` |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | conditional | HTTPS origins; required when browser writes cross an origin boundary |
+| `SITE_BASE_URL` | yes | Public HTTPS origin; notification links and Telegram bodies |
+| `DATABASE_URL` | yes | PostgreSQL URL; do not reuse development credentials |
+| `DJANGO_EMAIL_HOST` | yes for SMTP | Mail relay hostname |
 | `DJANGO_EMAIL_PORT` | no | Default 587 |
-| `DJANGO_EMAIL_HOST_USER` | yes | SMTP username |
-| `DJANGO_EMAIL_HOST_PASSWORD` | yes | SMTP password; keep it in the environment, never in a file in the repository |
-| `DJANGO_EMAIL_USE_TLS` | no | Default `True`; set `False` when using implicit TLS |
+| `DJANGO_EMAIL_HOST_USER` | depends on relay | Keep out of source |
+| `DJANGO_EMAIL_HOST_PASSWORD` | depends on relay | Secret manager/environment only |
+| `DJANGO_EMAIL_USE_TLS` | no | Default `True` (STARTTLS) |
 | `DJANGO_EMAIL_USE_SSL` | no | Default `False`; mutually exclusive with STARTTLS |
-| `DJANGO_DEFAULT_FROM_EMAIL` | no | Sender address; default `DeskFlow <no-reply@deskflow.local>` |
-| `DJANGO_PASSWORD_RESET_TIMEOUT` | no | Reset and verification link lifetime in seconds; default 86400 |
-| `DJANGO_VERIFICATION_RESEND_MAX` | no | Resend requests per IP/address per window; default 5 |
-| `DJANGO_VERIFICATION_RESEND_WINDOW` | no | Resend window in seconds; default 3600 |
-| `DJANGO_PASSWORD_RESET_REQUEST_MAX` | no | Reset requests per IP/address per window; default 5 |
-| `DJANGO_PASSWORD_RESET_REQUEST_WINDOW` | no | Reset-request window in seconds; default 3600 |
-| `DJANGO_SESSION_COOKIE_AGE` | no | Absolute session lifetime in seconds from sign-in; default 43200 |
-| `DJANGO_CONTENT_SECURITY_POLICY` | no | Override the built-in CSP; leave unset unless the policy must change |
+| `DJANGO_DEFAULT_FROM_EMAIL` | yes | Real sender address/domain |
+| `DJANGO_PASSWORD_RESET_TIMEOUT` | no | Default 86400 seconds |
+| `DJANGO_SESSION_COOKIE_AGE` | no | Default 43200 seconds, absolute from sign-in |
+| `DJANGO_LOGIN_TRUST_X_FORWARDED_FOR` | no | Set `True` only with the supplied proxy topology |
+| `DJANGO_LOGIN_MAX_FAILURES` / `DJANGO_LOGIN_IP_MAX_FAILURES` | no | Defaults 5 / 20 |
+| `DJANGO_LOGIN_FAILURE_WINDOW` / `DJANGO_LOGIN_LOCKOUT_DURATION` | no | Defaults 900 / 900 seconds |
+| `DJANGO_VERIFICATION_RESEND_*` | no | Per-IP/address resend limits; defaults 5/hour |
+| `DJANGO_PASSWORD_RESET_REQUEST_*` | no | Per-IP/address reset limits; defaults 5/hour |
+| `DJANGO_LOG_LEVEL` | no | Default `INFO` |
+| `DJANGO_LOG_FILE` | no | Rotating file path; default `deskflow.log` |
+| `TELEGRAM_BOT_TOKEN` | optional | Enables Telegram; invalid token must not break core requests |
+| `WHATSAPP_*` | optional | All required values must be present; no live test performed |
+| `WEBPUSH_VAPID_*` | optional | Key pair and `mailto:`/`https:` subject; private key is a credential |
+| `NOTIFICATION_MAX_ATTEMPTS` | no | Default 5 |
+| `NOTIFICATION_DISPATCH_BATCH_SIZE` | no | Default 50 |
 
-Generate the key with:
+Generate the Django key with:
 
 ```bash
 python -c "from django.core.management.utils import get_random_secret_key as k; print(k())"
 ```
 
-## Deploy procedure
+## Deployment procedure
+
+Run these as a deployment user, not as an application request hook.
 
 ```bash
-pip install -r requirements/base.txt
-python manage.py check --deploy
-python manage.py migrate --noinput
-python manage.py collectstatic --noinput
-uvicorn config.asgi:application --host 127.0.0.1 --port 8000 --workers 4
+# 1. Install exactly the pinned runtime set.
+python -m venv .venv
+.venv/bin/python -m pip install -r requirements/base.txt
+
+# 2. Export production values from your secret store; never from a committed file.
+export DJANGO_SETTINGS_MODULE=config.settings.production
+# ... DATABASE_URL, DJANGO_SECRET_KEY, hosts, SITE_BASE_URL, SMTP, etc.
+
+# 3. Fail before changing anything.
+.venv/bin/python manage.py check --deploy
+.venv/bin/python manage.py makemigrations --check --dry-run
+
+# 4. Migrations are a separate, observable step. Do not run them on process start.
+.venv/bin/python manage.py migrate --noinput
+
+# 5. Produce the manifest/static tree before starting the app.
+.venv/bin/python manage.py collectstatic --noinput
+
+# 6. Start the ASGI process on loopback only.
+.venv/bin/python -m uvicorn config.asgi:application \
+  --host 127.0.0.1 --port 8000 --workers 4
+
+# 7. Install the reference proxy configuration and reload Nginx.
+sudo install -m 0644 deploy/nginx.conf.example /etc/nginx/sites-available/deskflow
+sudo ln -s /etc/nginx/sites-available/deskflow /etc/nginx/sites-enabled/deskflow
+sudo nginx -t && sudo systemctl reload nginx
 ```
 
-`--workers` is a starting point, not a tuning result: no load test has been run.
+`--workers 4` is a starting point, not a measured tuning result. No load test
+has been run.
 
 ## Database
 
-- Create a dedicated role with only the privileges it needs; the development
-  compose file uses a superuser for convenience and must not be copied.
-- Run migrations as a discrete step (not on every application start) so a
-  failure is visible and rollback is deliberate.
-- Backups: `scripts/backup_db.sh` (see `RUNBOOKS/DATABASE_BACKUP.md`).
+- Provision a dedicated PostgreSQL 17 database and a role that can read/write
+  the application schema. The development compose file uses a superuser for
+  convenience; do not copy that into production.
+- Run migrations as a distinct command so a failure is visible and rollback is
+  deliberate. The application never migrates at startup.
+- Back up before every schema-changing deployment.
+- Connection lifetime/health checks come from the database URL options and
+  `DATABASE_CONN_MAX_AGE`; confirm they match the proxy/pooler in use.
+
+### Backup and restore rehearsal (performed locally)
+
+On **2026-11-15** the following was executed against the local PostgreSQL 17
+container, using the scripts in `scripts/` and disposable database names:
+
+1. `./scripts/backup_db.sh` produced a custom-format dump of 133,978 bytes,
+   SHA-256 `5f297e80b03af85733a1e0da88f28132e97badfe8533b11db3c0eb6dc12306e7`;
+   `pg_restore --list` read it successfully.
+2. A new database `deskflow_restore_rehearsal_20261115` was created. The restore
+   completed in approximately 1 second.
+3. `manage.py migrate --check` exited 0 (no pending migrations), and
+   `manage.py check` was clean against the restored database.
+4. Key counts matched the source: users 1, organizations 1, memberships 1,
+   tasks 0, tickets 0. `/healthz/` returned 200
+   `{"status":"ok","database":"ok"}` and `/` returned 200 using the restored
+   database.
+5. Only the rehearsal database was dropped and only its dump was deleted. The
+   source database was not modified; its counts were rechecked afterwards.
+
+This proves the procedure works for this data set on this host. It does **not**
+prove production-scale recovery time, backup encryption, off-host storage, or a
+restore performed by another operator. Record those when they are actually
+exercised. See `RUNBOOKS/DATABASE_BACKUP.md` and
+`RUNBOOKS/DATABASE_RESTORE.md`.
 
 ## Email
 
-Password recovery and email verification are the features that send mail, and
-they need a working SMTP relay in production. Set `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`,
-`DJANGO_EMAIL_HOST_USER`, `DJANGO_EMAIL_HOST_PASSWORD`, and
-`DJANGO_DEFAULT_FROM_EMAIL`. Use either STARTTLS (`DJANGO_EMAIL_USE_TLS=True`,
-the default) or implicit TLS (`DJANGO_EMAIL_USE_SSL=True`), never both.
-Sending is bounded by `DJANGO_EMAIL_TIMEOUT` (10 seconds).
+Password reset, email verification, and resend flows send mail. Production
+settings fail fast unless the SMTP backend has a host and a real sender; this
+prevents a deployment that silently cannot onboard users.
 
-If mail cannot be delivered, the reset request still returns the same page; the
-failure is logged server-side and never discloses whether the address exists.
-Verify a real message to a real mailbox before announcing password recovery.
+- Use STARTTLS (`DJANGO_EMAIL_USE_TLS=True`) or implicit TLS
+  (`DJANGO_EMAIL_USE_SSL=True`), never both.
+- `SITE_BASE_URL` must be the public HTTPS origin. Verification and reset links
+  are built from the request's host and scheme, so the proxy must forward the
+  correct `Host` and `X-Forwarded-Proto`.
+- Invitations are not emailed. The inviter receives the link in the UI and
+  shares it out of band. Verification is still a hard prerequisite for
+  organization creation and invitation acceptance.
+- Delivery failures are logged with the user's primary key, not the token or
+  URL, and never mark an address verified.
 
-**Invitations and verification.** The application does not email invitations;
-the inviter receives the link in the UI and shares it out of band. Acceptance
-still requires the account's email to be verified, so verification delivery is a
-hard prerequisite: without working SMTP nobody can verify an address and
-therefore nobody can accept an invitation or create an organization. Delivery
-failure is logged and never marks an address verified — the flow fails closed
-towards no new membership. Automated tests use Django's locmem backend and parse
-the captured message; a real relay is required before deployment.
+### Manual SMTP verification (not performed here)
 
-Changing a user's email clears their verification, including edits made in
-Django admin. Operators should expect the account to lose organization creation
-and invitation acceptance until the new address is verified, which again
-requires working SMTP.
+No real message was sent in this session and no SMTP credentials are available.
+On staging, with an authorized test mailbox:
 
-The response is identical for known and unknown addresses, but only the known
-address performs synchronous delivery. That timing difference is measurable and
-is **not** eliminated in-process; measure it against the real relay and keep an
-edge rate limit. Reset requests themselves are bounded per IP and address
-(`DJANGO_PASSWORD_RESET_REQUEST_MAX`, default 5 per hour).
+1. Configure a test relay in the environment, run `manage.py check --deploy`,
+   then `manage.py shell -c "from django.core.mail import send_mail; send_mail('DeskFlow SMTP test', 'test', None, ['controlled@example.com'])"`.
+2. Register a disposable account and confirm the verification link arrives over
+   the public HTTPS origin, opens the correct host, and verifies once.
+3. Request a password reset, complete it, and confirm the old token fails.
+4. Inspect SPF/DKIM/DMARC alignment and the message headers for leaks.
+5. Remove test credentials and the disposable account when finished.
 
-## Notification dispatcher
+Until this is done, SMTP is **unverified**.
 
-There is no in-process scheduler. Schedule:
+## Notification dispatcher and providers
+
+Schedule both jobs (adjust paths and user):
 
 ```cron
 * * * * * cd /srv/deskflow && .venv/bin/python manage.py dispatch_notifications
 15 3 * * * cd /srv/deskflow && .venv/bin/python manage.py purge_throttle_counters --retention-days 7
 ```
 
-One-minute cadence is fine: retries carry their own `next_attempt_at`. Multiple
-concurrent runs are safe because each delivery is locked, but a single runner is
-simpler to reason about.
+The dispatcher claims each delivery under a row lock, records attempt counts,
+and backs off exponentially up to `NOTIFICATION_MAX_ATTEMPTS`. It does not run
+inside the request transaction, so a provider outage cannot roll back business
+data.
 
-`purge_throttle_counters` deletes only counters whose lockout has ended and
-whose last update is older than the retention period; active lockouts are never
-removed. It is idempotent, supports `--dry-run`, and exists because failed
-logins and resend requests would otherwise accumulate rows indefinitely.
+- Telegram requires a verified link and a bot token. Tokens are in the request
+  URL, so transport logs intentionally record only the hostname.
+- WhatsApp sends a pre-approved template and now sends the access token as a
+  bearer header, never in the URL. A Meta account/template is not available, so
+  live delivery is unverified.
+- Web Push requires VAPID keys, `pywebpush`, and an active subscription. Dead
+  endpoints are deactivated. Live push-service delivery was not observed.
+- Missing provider credentials cause `SKIPPED` deliveries, not retries or
+  application errors.
 
-## Health check
+Do not send real messages until the recipient and provider account are
+authorized.
 
-`GET /healthz/` returns `{"status":"ok","database":"ok"}` with 200, or
-`{"status":"error","database":"unavailable"}` with 503 when the database is
-unreachable. Exception detail goes to the server log only. Point the load
-balancer at it.
+## Health checks
 
-## Login throttling and proxy trust
+| Endpoint | Meaning | Expected |
+|---|---|---|
+| `GET /healthz/live/` | Process liveness; does not touch the database | 200 `{"status":"ok"}` |
+| `GET /healthz/` | Readiness; opens a database connection | 200 `{"status":"ok","database":"ok"}` or 503 |
 
-The application counts failed logins in the database, so it needs no cache
-service and behaves the same on every worker. Two deployment notes:
+Both responses are `Cache-Control: no-store`. The readiness failure body does
+not include the exception or connection string; diagnostics go to the server
+log. Use liveness for process restarts and readiness for routing.
 
-- `X-Forwarded-For` is ignored by default. If the app is behind a proxy, set
-  `DJANGO_LOGIN_TRUST_X_FORWARDED_FOR=True` **and** make sure the proxy replaces
-  the header rather than appending client-supplied values. Only the last entry
-  is used.
-- Keep a request-rate limit at the proxy as well. Per-IP counters in the
-  application do not stop a distributed attack; they are the inner layer.
+## Logging and secrets
 
-## Container strategy (documented, not implemented)
+- Console plus a rotating file handler; `DJANGO_LOG_LEVEL` controls the root
+  level. Ensure the directory is writable by the service user and readable only
+  by operators.
+- Never put secrets in `settings`, templates, logs, or exception messages.
+  Provider HTTP logging records the hostname and exception class only.
+- Backups contain personal data and are not encrypted at rest by these scripts.
+  Encrypt anything that leaves the host and restrict backup access.
+- SMTP passwords, provider tokens, VAPID private keys, and the Django secret key
+  belong in a secret manager or environment injection, not in `.env` in a source
+  checkout on the server.
 
-A production image would need: a pinned base image, `requirements/base.txt` only,
-`collectstatic` at build time, a non-root user, and a separate migration step.
-`compose.yaml` in this repository is a **development** file: it starts only
-PostgreSQL and publishes it on loopback.
+## CI and local gates
 
-Do not run `manage.py runserver` in production.
+`.github/workflows/ci.yml` uses Python 3.13 and PostgreSQL 17, installs the
+pinned requirements, runs system/deploy checks, `collectstatic`, migration
+drift, the full suite, Ruff formatting, and the blocking Ruff subset. It has
+`contents: read` permissions and no deployment credentials.
 
-## Configuration status
+**The workflow has not run on GitHub for this revision.** The equivalent steps
+were executed locally; that is not a remote CI pass. Run them before merging a
+release branch:
 
-Separating what the repository can prove from what only a deployment can.
+```bash
+python manage.py check
+DJANGO_SETTINGS_MODULE=config.settings.production ... python manage.py check --deploy
+python manage.py makemigrations --check --dry-run
+python manage.py test tests --noinput
+python -m ruff format --check .
+python -m ruff check . --select E9,F63,F7,F82
+```
 
-| Area | Status |
-|---|---|
-| Security headers, secure cookies, HSTS, TLS redirect, CSP | **Implemented in code**; `manage.py check --deploy` is clean with production settings |
-| Login throttling, password reset limits, email verification | **Implemented and covered by tests**; mail delivery and reset-response timing are not exercised against a real relay |
-| Membership identity gate (verified email before direct add) | **Implemented and covered by HTTP and service regression tests** |
-| Project API team scoping | **Implemented and covered by create/update cross-tenant tests** |
-| Absolute session lifetime | **Implemented and covered by middleware regression tests** |
-| SMTP credentials, `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`, secret key | **Requires operator configuration** via environment variables |
-| `X-Forwarded-For` trust (`DJANGO_LOGIN_TRUST_X_FORWARDED_FOR`) | **Requires operator decision**; only enable behind a proxy that overwrites the header |
-| TLS termination, redirect and HSTS behaviour | **Requires a real deployment** to observe |
-| `collectstatic` and hashed asset names | **Requires a real deployment** |
-| Backup and restore | **Not performed**; a restore has not been rehearsed |
-| Notification dispatcher | **Requires a scheduled job** on the host |
+`ruff check .` still reports 129 advisory findings on the default ruleset; CI
+reports them without failing. Do not add new findings silently.
+
+## Upgrade and rollback
+
+1. Take and verify a backup, and test it with `pg_restore --list`.
+2. Stop accepting new writes or drain the workers according to your proxy
+   strategy.
+3. Install the new code in a separate release directory; run `check --deploy`.
+4. Run `migrate` as a distinct step. Migrations are forward-only; do not assume
+   `migrate <old>` is safe.
+5. Run `collectstatic`, then restart Uvicorn workers and reload the proxy.
+6. Run the smoke tests below.
+7. On failure, restore the previous code release. Restore the database only if
+   the migration cannot be left in place and a verified pre-deploy backup is
+   available; a restore discards writes made after the backup.
+
+## Post-deployment smoke tests
+
+These have **not** been run against a real host:
+
+```bash
+curl -fsS https://app.example.com/healthz/live/
+curl -fsS https://app.example.com/healthz/
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' http://app.example.com/
+curl -sS -o /dev/null -w '%{http_code}\n' https://app.example.com/api/v1/organizations/  # 403
+curl -sSI https://app.example.com/static/css/<from-page>.css                       # 200 + immutable cache
+```
+
+Then, in a browser: anonymous `/` is the landing page, `/dashboard/` redirects
+to login, register → verify → sign in → create organization works, a task and a
+ticket can be created, and a password reset completes. Check the response
+headers for `Strict-Transport-Security`, CSP, `X-Frame-Options: DENY`, and
+secure cookies. Confirm the proxy access log and `deskflow.log` contain no
+tokens, passwords, reset links, or session identifiers.
 
 ## Pre-flight checklist
 
-- [ ] `DEBUG=False` confirmed by response headers / settings dump
-- [ ] `ALLOWED_HOSTS` and `CSRF_TRUSTED_ORIGINS` set to real hostnames
-- [ ] TLS active and HTTP redirects verified
-- [ ] `manage.py check --deploy` clean
-- [ ] `migrate` applied, `makemigrations --check` clean
-- [ ] `collectstatic` run, static assets load with hashed names
-- [ ] Database credentials are not the development defaults
-- [ ] Backups configured **and a restore has been rehearsed**
-- [ ] Dispatcher scheduled and its output monitored
-- [ ] `purge_throttle_counters` scheduled
-- [ ] Production log file collection, retention, and access controls confirmed
-- [ ] Password-reset response timing measured against the real relay
-- [ ] `/healthz/` wired to monitoring
-- [ ] Log destination configured and checked for secret leakage
-- [ ] External integrations either configured or intentionally disabled
+- [ ] `DJANGO_SECRET_KEY` is random, ≥ 50 characters, unique to this environment
+- [ ] `DEBUG` is false; response/error pages do not expose tracebacks
+- [ ] `ALLOWED_HOSTS` is an explicit hostname list, no wildcard
+- [ ] `CSRF_TRUSTED_ORIGINS` contains HTTPS origins only (or is intentionally empty)
+- [ ] `SITE_BASE_URL` is the public HTTPS origin
+- [ ] `DATABASE_URL` uses a dedicated role, not the development superuser
+- [ ] `check --deploy` and migration drift checks are clean
+- [ ] `collectstatic` produced hashed assets and Nginx serves them
+- [ ] Uvicorn is loopback-only; Nginx overwrites forwarded headers
+- [ ] TLS certificate, HTTP→HTTPS redirect, and HSTS behavior verified on the host
+- [ ] SMTP test message, verification, and reset completed to a controlled mailbox
+- [ ] Dispatcher and throttle purge are scheduled and monitored
+- [ ] `/healthz/live/` and `/healthz/` are wired to the right probes
+- [ ] Backup stored off-host, encrypted, and a restore rehearsed by an operator
+- [ ] Log collection and retention checked for secrets
+- [ ] External providers configured or intentionally disabled
 
-Until every box is ticked on a real host, describe this deployment as
-"prepared", not "production-ready".
+## Configuration status
+
+| Area | Status |
+|---|---|
+| Production settings validation | **Implemented and tested** (wildcard host, short secret, HTTPS site/cookie origins, SMTP sender/host, console backend) |
+| Security headers, secure cookies, HSTS, redirect, CSP | **Implemented and checked locally**; no real TLS/proxy observation |
+| Static manifest and homepage assets | **Verified locally** with `collectstatic` and production storage |
+| Database migrations | **Verified locally**; no migration drift |
+| Backup and restore | **Rehearsed locally** on 2026-11-15 with disposable DBs; production-scale/off-host not tested |
+| SMTP delivery | **Unverified**; no relay or real message |
+| TLS termination, Nginx, forwarded headers | **Documented reference only**; not deployed |
+| Notification dispatcher | **Implemented and tested with fakes**; requires a host schedule |
+| Telegram / WhatsApp / Web Push | **Implemented; live delivery unverified** |
+| GitHub Actions | **Not run remotely**; local equivalents only |
+
+Until the external rows are evidenced on a real host, classify the application as
+**application ready, deployment unverified** — not production ready.

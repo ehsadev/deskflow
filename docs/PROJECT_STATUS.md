@@ -28,13 +28,17 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **314 tests, OK** in 301.783 s |
+| Test suite | `manage.py test tests` | **324 tests, OK** in 289.223 s (PostgreSQL 17) |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
 | Formatting | `ruff format --check .` | 195 files already formatted |
 | Lint | `ruff check .` | 129 advisory findings on Ruff defaults (RUF012 83, UP037 20, RUF100 13, F401 6, I001 4, BLE001/SIM102/SIM117 3); CI blocks only E9/F63/F7/F82 |
-| CI workflow | `.github/workflows/ci.yml` | PostgreSQL 17 service, checks, `check --deploy`, migration drift, full suite, Ruff format + blocking subset. Not yet executed by GitHub; validated by running each step locally |
+| CI workflow | `.github/workflows/ci.yml` | PostgreSQL 17 service, `contents: read`, checks, `check --deploy`, static collection, migration drift, full suite, Ruff format + blocking subset. Not yet executed by GitHub; each step run locally |
+| Production config validation | `manage.py check --deploy` with CI-style env | Clean. Fail-fast tests cover wildcard hosts, short secrets, non-HTTPS site/CSRF origins, console/locmem mail, missing SMTP host, and placeholder sender |
+| Production static | `manage.py collectstatic --noinput`; production `Client` | 161 files copied/post-processed; homepage references hashed `app.<hash>.css` and `home.<hash>.css`; HSTS header present |
+| Health endpoints | `Client` requests | `/healthz/live/` 200 without DB access; `/healthz/` 200 with DB; both `Cache-Control: no-store` |
+| Backup/restore rehearsal | `scripts/backup_db.sh`; restore into disposable PostgreSQL 17 DB | 133,978-byte dump verified with `pg_restore --list`; restore about 1 s; migrations/check clean; counts matched; health/homepage 200; rehearsal DB and dump removed |
 | ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
 
 ## Technology actually in use
@@ -153,7 +157,7 @@ query counts are asserted exactly at two data volumes.
 |---|---|---|
 | Telegram | `IMPLEMENTED` | Provider and link model complete; no bot token, so live sending is unverified. Provider tested with fakes only. |
 | WhatsApp | `IMPLEMENTED` | Template-based provider complete; no Meta account or approved template. Tested with fakes only. |
-| Production readiness | `IMPLEMENTED` | Application-level configuration, checks, logging routing and documentation complete; no real deployment, SMTP delivery, TLS, proxy or restore has been exercised. |
+| Production readiness | `IMPLEMENTED` | Production configuration validation, static manifest verification, reference proxy, and a local PostgreSQL 17 backup/restore rehearsal are complete. No real deployment, SMTP delivery, TLS/proxy, or production-scale restore has been exercised. |
 
 ## Missing / not started
 
@@ -191,6 +195,9 @@ bugs" is a statement about coverage, not a guarantee.
 - No multi-factor authentication.
 - Distributed credential stuffing is only partly addressed: per-IP counters
   live in the application, so a proxy/CDN rate limit is still required.
+- The proxy trust boundary is documented and has a reference Nginx config, but
+  no real proxy/TLS deployment has been observed. The application must remain
+  loopback-only; direct exposure lets a client spoof `X-Forwarded-Proto`.
 - Password-reset responses are identical for known and unknown addresses, but
   known addresses still perform synchronous delivery, so timing can differ.
   Measure against the real relay; moving delivery off the request path would
@@ -238,11 +245,12 @@ the file is read.
 
 ## Immediate next steps
 
-1. Observe a real push delivery end to end: a public HTTPS origin (or localhost
+1. Rehearse `docs/DEPLOYMENT.md` on a real host, including SMTP delivery, TLS,
+   proxy headers, and an off-host backup/restore. The local rehearsal is done;
+   production infrastructure is not.
+2. Observe a real push delivery end to end: a public HTTPS origin (or localhost
    with notifications allowed) and a reachable push service. Everything short of
    that is already automated.
-2. Rehearse `docs/DEPLOYMENT.md` on a real host, including SMTP delivery, TLS,
-   proxy headers, and a restored backup.
 3. Decide on a Ruff rule set: there is no configuration file, so lint currently
    runs on defaults and its 129 findings are not enforced.
 4. Extend query-count guards to detail pages, the API, and the admin pages'

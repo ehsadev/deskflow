@@ -1,0 +1,71 @@
+# DeskFlow reference reverse proxy (Nginx).
+#
+# NOT DEPLOYED. This is the supported topology assumed by
+# `config.settings.production`: the application listens only on loopback and
+# Nginx terminates TLS, serves hashed static files, and sets the forwarded
+# headers. Replace `app.example.com`, certificate paths, and `/srv/deskflow`
+# before using it.
+#
+# The application must not be reachable directly from the internet. In
+# particular, do not publish port 8000; a client that can reach Uvicorn can
+# choose its own `X-Forwarded-Proto` and defeat `SECURE_SSL_REDIRECT`.
+
+upstream deskflow_app {
+    server 127.0.0.1:8000;
+    keepalive 16;
+}
+
+server {
+    listen 80;
+    server_name app.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name app.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/app.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/app.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+
+    server_tokens off;
+
+    # DeskFlow has no user file uploads. Keep request bodies small so the
+    # proxy is not a file-transfer endpoint.
+    client_max_body_size 1m;
+    client_body_timeout 15s;
+    client_header_timeout 15s;
+
+    # Hashed files are produced by `manage.py collectstatic` with
+    # ManifestStaticFilesStorage. Never serve the project's source `static/`
+    # directory or the media directory here.
+    location /static/ {
+        alias /srv/deskflow/staticfiles/;
+        expires 30d;
+        add_header Cache-Control "public, max-age=2592000, immutable";
+        access_log off;
+    }
+
+    location ^~ /media/ {
+        return 404;
+    }
+
+    location / {
+        proxy_pass http://deskflow_app;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # Overwrite, do not append: the application uses the last value and
+        # must never receive a client-supplied address.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+    }
+}

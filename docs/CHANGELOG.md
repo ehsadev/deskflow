@@ -33,12 +33,25 @@ versioning is Semantic Versioning.
 
 ### Security
 
+- **Production configuration fails closed.** The production settings now reject
+  a wildcard `ALLOWED_HOSTS`, a secret key shorter than 50 characters, a
+  non-HTTPS `SITE_BASE_URL` or CSRF origin, the console/locmem email backend,
+  SMTP without a host, and the placeholder sender. These are deployment
+  mistakes that would otherwise surface only when a user tries to onboard.
+- **Provider transport no longer logs capability URLs.** Telegram embeds its bot
+  token in the request path, so HTTP failure logging records only the hostname
+  and exception class. WhatsApp now sends its access token as a bearer header
+  instead of omitting authentication entirely.
 - The activity ledger is now immutable through the admin:
   `ActivityAdmin.has_delete_permission()` returns `False`, so audit rows can no
   longer be deleted. Add and change were already refused.
 
 ### Fixed
 
+- **WhatsApp provider authentication.** The Cloud API request now carries the
+  configured access token as `Authorization: Bearer …`; it was previously sent
+  without credentials and could never have been accepted. Live delivery remains
+  unverified because no Meta account/template is available.
 - **Generator-safe bulk email updates.** `UserQuerySet.bulk_update()` iterated a
   generator to clear email verification and then passed the exhausted iterator
   to Django, so nothing was written. The iterable is materialized once; a

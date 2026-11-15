@@ -27,13 +27,13 @@ activation is missing.
 | 15 | REST API | `COMPLETED` | v1, session auth, tenant-scoped viewsets, transitions, tests |
 | 16 | Custom Django admin | `COMPLETED` | Model admin (list displays, filters, search, inlines), immutable activity ledger, and staff-only operational pages at `/admin/ops/`: overview with platform aggregates, task/ticket/delivery reports with filters and pagination, five help pages. 35 tests, exact query counts. Not clicked through in a browser; no charts, exports, or video |
 | 17 | Advanced testing and performance | `COMPLETED` | 170 tests; exact `assertNumQueries` guards on 6 views across 4 data shapes; behavioural dashboard tests for every task status; dashboard 15 → 11 queries; `EXPLAIN ANALYZE` plans recorded. No load testing |
-| 18 | Production readiness | `IMPLEMENTED` | Production settings, checks, log routing, log-hygiene docs and env validation complete; no deployment, SMTP, TLS, proxy or restore rehearsed |
+| 18 | Production readiness | `IMPLEMENTED` | Production settings validation, deploy checks, static manifest verification, reference proxy, and a local backup/restore rehearsal complete; no real deployment, SMTP, TLS/proxy, or production restore rehearsed |
 | 19 | Offline development | `COMPLETED` | Wheelhouse + `postgres:17-alpine` archive built and checksummed; offline install, image load, setup and isolated backup/restore verified on Windows x86_64 / Python 3.13. Linux/macOS bundles require generation on that platform (documented, not executed) |
 | 20 | Final review | `COMPLETED` | Security remediation (SV-01…SV-06), offline image ordering, CI, documentation reconciliation and a 284-test suite. Deployment verification remains external |
 
 ## Post-audit security hardening
 
-Delivered after the authentication/security audit, in four reviewed commits.
+Delivered after the authentication/security audit in focused reviewed commits.
 
 | Item | Status | Notes |
 |---|---|---|
@@ -48,7 +48,11 @@ Delivered after the authentication/security audit, in four reviewed commits.
 | SV-06 reset request limits | `COMPLETED` | Per-IP/address reset limits; identical public response; timing residual documented |
 | Email-change verification reset | `COMPLETED` | Changing an address clears verification (save, `update()`, and `bulk_update()`); invitation acceptance re-reads the locked account; organization creation re-reads and locks the owner; comment targets enforce organization scoping |
 | Atomic project creation | `COMPLETED` | HTML and API create the project and creator's lead membership in one transaction |
-| CI quality gates | `COMPLETED` | GitHub Actions with PostgreSQL, checks, deploy checks, migrations, tests, formatting and a blocking lint subset |
+| CI quality gates | `COMPLETED` | GitHub Actions with PostgreSQL, checks, deploy checks, static collection, migrations, tests, formatting and a blocking lint subset; least-privilege permissions |
+| Production configuration fail-fast | `COMPLETED` | Wildcard hosts, short secrets, non-HTTPS site/CSRF origins, and unusable SMTP/sender settings are rejected at startup; regression-tested |
+| Notification credential handling | `COMPLETED` | Telegram token no longer logged through the request URL; WhatsApp bearer authentication added; both covered by tests |
+| Backup and restore rehearsal | `COMPLETED` (local) | PostgreSQL 17 dump restored into a disposable database, migrations and counts verified, health/homepage checked, resources removed. Production host and scale remain unverified |
+| Reverse-proxy reference | `COMPLETED` (documented) | `deploy/nginx.conf.example` for TLS termination, loopback Uvicorn, overwritten forwarded headers, hashed static files, and no media route |
 
 Not included: multi-factor authentication, distributed-attack protection beyond
 per-IP counters (proxy rate limiting remains the outer layer), and removal of

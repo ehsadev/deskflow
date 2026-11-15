@@ -208,8 +208,10 @@ See `tests/test_organizations.py`, `tests/test_tasks.py`,
   Django's `url_has_allowed_host_and_scheme` through `apps.core.http`. Absolute
   URLs for another host and protocol-relative values such as `//evil.example`
   fall back to a safe default.
-- `/healthz/` reports only `ok`/`unavailable`. Exception text is written to the
-  server log, never to the public response.
+- `/healthz/live/` reports process liveness without touching the database;
+  `/healthz/` reports readiness and only `ok`/`unavailable`. Exception text is
+  written to the server log, never to the public response. Both are
+  `Cache-Control: no-store`.
 - The REST API renders JSON only in production; the browsable API is enabled by
   `development.py` alone.
 - Production sends a `Content-Security-Policy` with `script-src 'self'`,
@@ -237,9 +239,12 @@ close, so reopening the browser within the window keeps the user signed in.
 - `.env` holds the secret key and database credentials, is git-ignored, and is
   never committed. `.env.example` documents every variable with placeholders.
 - Settings refuse to start without `DJANGO_SECRET_KEY` rather than falling back
-  to a default.
+  to a default. Production also rejects keys shorter than 50 characters, a
+  wildcard `ALLOWED_HOSTS`, a non-HTTPS `SITE_BASE_URL` or CSRF origin, the
+  console/locmem email backend, SMTP without a host, and the placeholder sender.
 - Telegram/WhatsApp tokens and VAPID keys are read from the environment only.
-  No integration credential is ever sent to the browser or logged.
+  No integration credential is ever sent to the browser or logged. WhatsApp
+  sends its access token as a bearer header, not in the URL.
 - `manage.py generate_vapid_keys --write-env` writes the private key to a file
   and prints only the public key; the private key never appears in terminal
   output, so it cannot reach a log or a transcript.
@@ -284,8 +289,10 @@ suite deliberately never contacts.
   application and security diagnostics from `deskflow.log`.
 - Notification logging records event type, recipient id, and channels — never
   message bodies or credentials.
-- HTTP transport failures log the URL and exception type; provider error bodies
-  are stored on the delivery row for operators, truncated to 2000 characters.
+- HTTP transport failures log only the provider hostname and exception class.
+  The full URL is never logged because Telegram embeds its bot token in the path.
+  Provider error bodies are stored on the delivery row for operators, truncated
+  to 2000 characters; the dispatcher does not log request headers or URLs.
 
 ## Production checklist (summary)
 

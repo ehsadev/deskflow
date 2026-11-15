@@ -43,8 +43,14 @@ Backups contain user data, emails, and activity history.
 
 ## Restore rehearsal
 
-A backup is unproven until restored. Rehearse with `RUNBOOKS/DATABASE_RESTORE.md`
-against a scratch database, for example:
+A backup is unproven until restored. A local PostgreSQL 17 rehearsal completed
+on **2026-11-15** (133,978-byte dump, restore into a disposable database,
+migrations clean, counts matched, health/homepage 200). The exact evidence is in
+`RUNBOOKS/DATABASE_RESTORE.md`. Rehearse again on the target host before relying
+on backups there.
+
+Rehearse with `RUNBOOKS/DATABASE_RESTORE.md` against a scratch database, for
+example:
 
 ```bash
 docker compose exec -T db createdb -U deskflow deskflow_restore_test

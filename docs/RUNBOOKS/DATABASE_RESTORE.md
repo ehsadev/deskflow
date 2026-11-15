@@ -6,13 +6,17 @@
 
 ## 1. Stop writers
 
+Stop the application with the process supervisor, not a broad pattern match:
+
 ```bash
-# stop the application (adjust to how it runs)
-pkill -f "uvicorn config.asgi" || true
+sudo systemctl stop deskflow
+# or, for a foreground process you started yourself:
+kill "$DESKFLOW_PID"
 ```
 
-Anything still connected during a `--clean` restore can hold locks or write
-between steps.
+Do not use `pkill -f`/`killall`: a pattern can match unrelated processes or the
+shell running the command. Anything still connected during a `--clean` restore
+can hold locks or write between steps.
 
 ## 2. Take a safety backup first
 
@@ -65,7 +69,27 @@ Spot-check data in the shell:
 ## 6. Resume service
 
 Restart the application and sign in as a known user to confirm sessions and
-permissions behave.
+permissions behave. Check `/healthz/live/` (process) and `/healthz/` (database)
+separately, then open the public homepage.
+
+## 7. Rehearsal record
+
+A local rehearsal was completed on **2026-11-15** using PostgreSQL 17 in the
+project container and the scripts in `scripts/`:
+
+- Dump: 133,978 bytes, SHA-256
+  `5f297e80b03af85733a1e0da88f28132e97badfe8533b11db3c0eb6dc12306e7`;
+  `pg_restore --list` succeeded.
+- Restored into `deskflow_restore_rehearsal_20261115`; restore took about one
+  second.
+- `manage.py migrate --check` exited 0, `manage.py check` was clean, counts
+  matched (1 user, 1 organization, 1 membership, 0 tasks, 0 tickets), and
+  `/healthz/` plus `/` returned 200.
+- The rehearsal database and dump were deleted; the source database was not
+  modified.
+
+This is local evidence only. It does not establish production-scale recovery
+time, off-host backup retention, or encryption at rest.
 
 ## If the restore fails partway
 

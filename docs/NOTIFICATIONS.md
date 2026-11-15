@@ -97,9 +97,11 @@ title, body, and an absolute link built from `SITE_BASE_URL`.
 ### WhatsApp
 `POST https://graph.facebook.com/v21.0/<phone_number_id>/messages` using a
 **template** (`WHATSAPP_TEMPLATE_NAME`, default `deskflow_notification`) with two
-body parameters. Business-initiated messages cannot be free-form; this is a
-platform rule, not an implementation shortcut. Requires a Meta business account
-and an approved template.
+body parameters and `Authorization: Bearer <access token>`. The token is a
+header, never part of the URL, so transport logs cannot capture it.
+Business-initiated messages cannot be free-form; this is a platform rule, not an
+implementation shortcut. Requires a Meta business account and an approved
+template. Live delivery is unverified.
 
 ### Web Push
 
@@ -184,6 +186,10 @@ Only the public key is rendered into a page. The private key is read in
 `providers/webpush.py` and passed to `pywebpush`; it is never in a template, an
 API response, a payload, or a log line. Rotating the pair invalidates every
 existing browser subscription.
+
+Transport failures in `providers/http.py` log only the provider hostname and
+exception class. They never log the request URL (Telegram embeds its token in
+the path), request headers, or message bodies.
 
 **Requirements** — `pywebpush==2.5.0` with its direct dependencies pinned in
 `requirements/base.txt`. Web Push requires a secure context: `https://` or

@@ -96,6 +96,23 @@ stale `noqa` markers — and runs as a non-blocking step so the count is visible
 without disabling whole categories. Advisory findings are not evidence of a
 runtime bug; treat new ones in changed files as your responsibility.
 
+## Production configuration checks
+
+Production settings are fail-fast. Export the production values (or use a
+secret-injected shell) before running the deploy check:
+
+```bash
+DJANGO_SETTINGS_MODULE=config.settings.production python manage.py check --deploy
+DJANGO_SETTINGS_MODULE=config.settings.production python manage.py collectstatic --noinput
+```
+
+`DJANGO_SECRET_KEY` must be at least 50 characters, `DJANGO_ALLOWED_HOSTS` must
+not contain `*`, `SITE_BASE_URL` must be an HTTPS origin, and the default SMTP
+backend requires `DJANGO_EMAIL_HOST` plus a non-placeholder
+`DJANGO_DEFAULT_FROM_EMAIL`. See `DEPLOYMENT.md` for the full table. A
+`--deploy` check that fails on one of these is reporting a real configuration
+defect, not a test problem; do not bypass it with a development value.
+
 Conventions the formatter does not express (double quotes,
 `from __future__ import annotations`, explicit type hints on services) follow
 the existing files.
