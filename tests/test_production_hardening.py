@@ -176,6 +176,14 @@ class ProductionConfigurationValidationTests(SimpleTestCase):
     def test_sender_without_dotted_domain_is_rejected(self):
         self.assert_rejected(DJANGO_DEFAULT_FROM_EMAIL="no-reply@localhost")
 
+    def test_sender_with_whitespace_in_domain_is_rejected(self):
+        # `parseaddr` would repair this into a valid address, so the raw
+        # mailbox text is checked instead.
+        self.assert_rejected(DJANGO_DEFAULT_FROM_EMAIL="no-reply@exa mple.com")
+
+    def test_sender_with_whitespace_in_local_part_is_rejected(self):
+        self.assert_rejected(DJANGO_DEFAULT_FROM_EMAIL="no reply@example.com")
+
     def test_display_name_sender_is_accepted(self):
         result = production_process("settings.DEFAULT_FROM_EMAIL")
         self.assertEqual(result.returncode, 0)

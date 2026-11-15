@@ -9,7 +9,8 @@ from __future__ import annotations
 from email.utils import parseaddr
 from urllib.parse import urlsplit
 
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured, ValidationError
+from django.core.validators import validate_email
 
 from .base import *  # noqa: F401,F403
 from .base import env
@@ -151,16 +152,35 @@ if DEFAULT_FROM_EMAIL.strip() == "DeskFlow <no-reply@deskflow.local>":
         "DJANGO_DEFAULT_FROM_EMAIL must be set to a real sender in production."
     )
 
-# The sender must parse to a routable mailbox. A display name is allowed, but
-# an empty, display-name-only, or domainless value would make every outbound
+# The sender must be a real mailbox once the optional display name is
+# stripped. A display name is allowed, but an empty, display-name-only,
+# malformed, or whitespace-broken value would make every outbound
 # notification bounce at the receiving MTA instead of failing fast at deploy.
-_sender_display, _sender_address = parseaddr(DEFAULT_FROM_EMAIL)
-_sender_local, _at, _sender_domain = _sender_address.rpartition("@")
-if not _sender_address or not _at or not _sender_local or "." not in _sender_domain:
-    raise ImproperlyConfigured(
-        "DJANGO_DEFAULT_FROM_EMAIL must be a valid sender address, for example "
-        "'DeskFlow <no-reply@example.com>' or 'no-reply@example.com'."
-    )
+_, _sender_address = parseaddr(DEFAULT_FROM_EMAIL)
+
+
+# `parseaddr` strips whitespace, so "no-reply@exa mple.com" would be silently
+# repaired into a valid address. Check the mailbox as written instead.
+if "<" in DEFAULT_FROM_EMAIL and ">" in DEFAULT_FROM_EMAIL:
+    _mailbox_text = DEFAULT_FROM_EMAIL[
+        DEFAULT_FROM_EMAIL.index("<") + 1 : DEFAULT_FROM_EMAIL.rindex(">")
+    ]
+else:
+    _mailbox_text = DEFAULT_FROM_EMAIL.strip()
+_sender_error = (
+    "DJANGO_DEFAULT_FROM_EMAIL must be a valid sender address, for example "
+    "'DeskFlow <no-reply@example.com>' or 'no-reply@example.com'."
+)
+if any(character.isspace() for character in _mailbox_text):
+    raise ImproperlyConfigured(_sender_error)
+try:
+    validate_email(_sender_address)
+except ValidationError:
+    raise ImproperlyConfigured(_sender_error) from None
+# Django permits `localhost` for local development, but a production sender
+# must be reachable from external MTAs, so require a dotted domain.
+if "." not in _sender_address.rsplit("@", 1)[-1]:
+    raise ImproperlyConfigured(_sender_error)
 
 # --- Logging -----------------------------------------------------------------
 LOGGING["handlers"]["file"] = {  # noqa: F405
