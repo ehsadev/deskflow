@@ -15,6 +15,7 @@ from django.conf import settings
 from ..models import Channel, NotificationDelivery, WhatsAppLink
 from .base import DeliveryOutcome
 from .http import post_json
+from .sanitize import sanitize_outcome_detail
 
 
 class WhatsAppProvider:
@@ -83,6 +84,9 @@ class WhatsAppProvider:
         )
         if ok:
             return DeliveryOutcome.sent(detail)
+        # `post_json` builds details from structured fields only; the boundary
+        # here also covers custom transports that may return raw text.
+        detail = sanitize_outcome_detail(detail)
         if "131026" in detail or "invalid" in detail.lower():
             return DeliveryOutcome.failed(
                 f"whatsapp rejected the recipient: {detail}", retryable=False

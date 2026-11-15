@@ -118,7 +118,13 @@ class WebPushProvider:
 
     @staticmethod
     def _is_https(endpoint: str) -> bool:
-        parts = urlsplit(endpoint)
+        # Stored endpoints are external input; `urlsplit` raises ValueError on
+        # malformed authorities (e.g. invalid IPv6), so parse defensively and
+        # treat anything unparsable as unusable.
+        try:
+            parts = urlsplit(endpoint)
+        except ValueError:
+            return False
         return parts.scheme == "https" and bool(parts.netloc)
 
     def send(self, delivery: NotificationDelivery) -> DeliveryOutcome:

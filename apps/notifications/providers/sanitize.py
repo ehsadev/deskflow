@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 # A Telegram bot token embedded in a URL: /bot<id>:<secret>
 TELEGRAM_TOKEN_RE = re.compile(r"/bot\d{6,}:[A-Za-z0-9_-]{30,}")
@@ -42,6 +43,21 @@ _REDACTED = "[redacted]"
 # the `last_error` truncation in models, 400 keeps a single detail line compact.
 MAX_DETAIL_CHARS = 2000
 MAX_FRAGMENT_CHARS = 400
+
+# A provider "error code" is provider-controlled text until proven otherwise.
+# Only a short token from a fixed character set is treated as a code; anything
+# else (long strings, URLs, whitespace, embedded credentials) is dropped.
+ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+
+def _safe_error_code(code: object) -> str | None:
+    """Return a bounded code only when type, length and charset are safe."""
+    if isinstance(code, bool) or not isinstance(code, int | str):
+        return None
+    text = str(code)
+    if not ERROR_CODE_RE.match(text):
+        return None
+    return text
 
 
 def redact_secrets(text: str) -> str:
@@ -79,15 +95,16 @@ def _error_fields(body: str) -> str:
         return "body not stored"
     parts: list[str] = []
     code = parsed.get("error_code") or parsed.get("code")
-    if isinstance(code, int | str) and str(code):
-        parts.append(f"error_code={code}")
+    safe_code = _safe_error_code(code)
+    if safe_code is not None:
+        parts.append(f"error_code={safe_code}")
     error = parsed.get("error")
     if not isinstance(error, dict):
         error = {}
     description = parsed.get("description") or error.get("message")
     if isinstance(description, str) and description:
         parts.append(bounded(redact_secrets(description)))
-    elif parsed.get("error"):
+    elif error or parsed.get("error"):
         parts.append("error present (details not stored)")
     return "; ".join(parts) if parts else "body not stored"
 
@@ -122,11 +139,25 @@ def sanitize_outcome_detail(detail: str, max_chars: int = MAX_DETAIL_CHARS) -> s
     return bounded(redact_secrets(detail or ""), max_chars)
 
 
+def safe_hostname(url: str) -> str:
+    """Hostname of `url`, never raising.
+
+    `urlsplit` raises `ValueError` for malformed IPv6 authorities and similar
+    adversarial input, so the exception handler cannot parse the URL it failed
+    on without a guard of its own.
+    """
+    try:
+        return urlsplit(url).hostname or "unknown"
+    except ValueError:
+        return "unknown"
+
+
 __all__ = [
     "bounded",
     "exception_detail",
     "http_error_detail",
     "http_success_detail",
     "redact_secrets",
+    "safe_hostname",
     "sanitize_outcome_detail",
 ]

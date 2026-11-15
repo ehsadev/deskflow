@@ -15,6 +15,7 @@ from django.conf import settings
 from ..models import Channel, NotificationDelivery, TelegramLink
 from .base import DeliveryOutcome
 from .http import post_json
+from .sanitize import sanitize_outcome_detail
 
 
 class TelegramProvider:
@@ -61,6 +62,9 @@ class TelegramProvider:
             link.is_verified = False
             link.save(update_fields=["is_verified", "updated_at"])
             return DeliveryOutcome.failed(
-                f"telegram blocked by recipient: {detail}", retryable=False
+                sanitize_outcome_detail(f"telegram blocked by recipient: {detail}"),
+                retryable=False,
             )
-        return DeliveryOutcome.failed(detail)
+        # `post_json` builds details from structured fields only; the boundary
+        # here also covers custom transports that may return raw text.
+        return DeliveryOutcome.failed(sanitize_outcome_detail(detail))

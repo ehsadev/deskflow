@@ -16,12 +16,12 @@ import logging
 import urllib.error
 import urllib.request
 from typing import Any
-from urllib.parse import urlsplit
 
 from .sanitize import (
     exception_detail,
     http_error_detail,
     http_success_detail,
+    safe_hostname,
 )
 
 logger = logging.getLogger("apps.notifications.http")
@@ -44,13 +44,16 @@ def post_json(
     request_headers = {"Content-Type": "application/json"}
     if headers:
         request_headers.update(headers)
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers=request_headers,
-        method="POST",
-    )
     try:
+        # Building the request parses the URL and can raise ValueError for
+        # malformed authorities (e.g. invalid IPv6), so it runs inside the
+        # guarded block: `post_json` reports failures, it never raises.
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers=request_headers,
+            method="POST",
+        )
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read(MAX_BODY_BYTES).decode("utf-8", errors="replace")
             return True, http_success_detail(response.status, body)
@@ -61,7 +64,7 @@ def post_json(
         # Never include str(exc): exception messages can embed the request URL,
         # and the Telegram URL embeds the bot token. The hostname and exception
         # class are enough to diagnose a transport failure.
-        hostname = urlsplit(url).hostname or "unknown"
+        hostname = safe_hostname(url)
         logger.warning(
             "notification.http.error host=%s error=%s",
             hostname,

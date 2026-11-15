@@ -17,6 +17,7 @@ from django.utils import timezone
 
 from .models import DeliveryStatus, NotificationDelivery
 from .providers.registry import get_provider
+from .providers.sanitize import sanitize_outcome_detail
 
 logger = logging.getLogger("apps.notifications.dispatcher")
 
@@ -101,12 +102,15 @@ def _attempt(delivery: NotificationDelivery, report: DispatchReport) -> None:
 
     elif outcome.status == DeliveryStatus.SKIPPED:
         delivery.status = DeliveryStatus.SKIPPED
-        delivery.last_error = outcome.detail[:2000]
+        delivery.last_error = sanitize_outcome_detail(outcome.detail)
         delivery.save(update_fields=["status", "last_error", "updated_at"])
         report.skipped += 1
 
     else:
-        delivery.schedule_retry(error=outcome.detail)
+        # Final boundary: nothing from a provider ever reaches `last_error`,
+        # retry metadata, or the failure log without passing the sanitizer.
+        error_detail = sanitize_outcome_detail(outcome.detail)
+        delivery.schedule_retry(error=error_detail)
         if not outcome.retryable and delivery.status == DeliveryStatus.PENDING:
             delivery.status = DeliveryStatus.FAILED
             delivery.save(update_fields=["status", "updated_at"])
@@ -116,7 +120,7 @@ def _attempt(delivery: NotificationDelivery, report: DispatchReport) -> None:
                 "notification.failed channel=%s delivery=%s error=%s",
                 delivery.channel,
                 delivery.pk,
-                outcome.detail,
+                error_detail,
             )
         else:
             report.retry_scheduled += 1
