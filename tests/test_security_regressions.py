@@ -352,6 +352,62 @@ class EmailChangeInvalidationTests(TestCase):
         self.user.refresh_from_db()
         self.assertTrue(self.user.is_email_verified)
 
+    def test_queryset_update_of_the_email_clears_verification(self):
+        User.objects.filter(pk=self.user.pk).update(email="queryset@example.com")
+
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.email, "queryset@example.com")
+        self.assertIsNone(self.user.email_verified_at)
+
+    def test_bulk_update_of_the_email_clears_verification(self):
+        self.user.email = "bulk@example.com"
+
+        User.objects.bulk_update([self.user], ["email"])
+
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.email, "bulk@example.com")
+        self.assertIsNone(self.user.email_verified_at)
+
+    def test_admin_email_change_clears_verification(self):
+        admin = User.objects.create_superuser(
+            email="admin@example.com", password="admin-pass-9384"
+        )
+        self.client.force_login(admin)
+
+        response = self.client.post(
+            reverse("admin:accounts_user_change", args=[self.user.pk]),
+            {
+                "email": "admin-changed@example.com",
+                "full_name": self.user.full_name,
+                "is_active": "on",
+                "_save": "Save",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302, response.content)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.email, "admin-changed@example.com")
+        self.assertIsNone(self.user.email_verified_at)
+
+    def test_acceptance_after_a_queryset_email_change_is_rejected(self):
+        invitation = Invitation.objects.create(
+            organization=self.organization,
+            email="queryset-target@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        User.objects.filter(pk=self.user.pk).update(email="queryset-target@example.com")
+        self.user.refresh_from_db()
+
+        with self.assertRaises(ValidationError):
+            invitation.accept(self.user)
+
+        self.assertFalse(
+            Membership.objects.filter(
+                organization=self.organization, user=self.user
+            ).exists()
+        )
+
     def test_new_address_cannot_accept_an_invitation_after_a_change(self):
         invitation = Invitation.objects.create(
             organization=self.organization,

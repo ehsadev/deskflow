@@ -18,10 +18,39 @@ from django.db import models
 from django.utils import timezone
 
 
+class UserQuerySet(models.QuerySet["User"]):
+    """Keep the email-verification invariant when ``save()`` is bypassed.
+
+    ``update()`` and ``bulk_update()`` never call ``Model.save()``, so an
+    address written through either path would otherwise keep the previous
+    verification. Both are guarded here, which makes the model the single
+    boundary for email changes. The guard is deliberately conservative: any
+    queryset write that includes ``email`` clears verification even if the
+    value happens to be unchanged.
+    """
+
+    def update(self, **kwargs):
+        if "email" in kwargs:
+            kwargs["email_verified_at"] = None
+        return super().update(**kwargs)
+
+    def bulk_update(self, objs, fields, *args, **kwargs):
+        fields = list(fields)
+        if "email" in fields:
+            for obj in objs:
+                obj.email_verified_at = None
+            if "email_verified_at" not in fields:
+                fields.append("email_verified_at")
+        return super().bulk_update(objs, fields, *args, **kwargs)
+
+
 class UserManager(BaseUserManager["User"]):
     """Manager using the normalized email as the unique identifier."""
 
     use_in_migrations = True
+
+    def get_queryset(self):
+        return UserQuerySet(self.model, using=self._db)
 
     @staticmethod
     def normalize_email_value(email: str) -> str:
