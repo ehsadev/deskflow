@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
@@ -18,17 +19,19 @@ def create_organization(*, name: str, description: str, owner: User) -> Organiza
     An organization with no owner would be unmanageable, so both rows are
     written inside one transaction.
     """
-    # The HTTP view already redirects unverified users; enforcing it here keeps
-    # the invariant true for every caller, including admin and future APIs.
-    if not owner.is_email_verified:
+    # Re-read and lock the account: a caller can hold a stale instance whose
+    # email or verification state no longer matches the database. Only the
+    # locked row is authoritative for the owner membership.
+    account = get_user_model().objects.select_for_update().get(pk=owner.pk)
+    if not account.is_email_verified:
         raise ValidationError(
             "Verify your email address before creating an organization."
         )
-    organization = Organization(name=name, description=description, created_by=owner)
+    organization = Organization(name=name, description=description, created_by=account)
     organization.full_clean(exclude=["slug"])
     organization.save()
     Membership.objects.create(
-        organization=organization, user=owner, role=Role.OWNER, is_active=True
+        organization=organization, user=account, role=Role.OWNER, is_active=True
     )
     return organization
 
