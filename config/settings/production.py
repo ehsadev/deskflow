@@ -15,11 +15,17 @@ from .base import env
 
 DEBUG = False
 
-# Generate with Django's `get_random_secret_key()`; Django's own deployment
-# check treats anything shorter than this as too weak to sign sessions safely.
-if len(SECRET_KEY) < 50:
+# Generate with Django's `get_random_secret_key()`. Mirror Django's deployment
+# check here as well: a long but repetitive key, or the generated-insecure
+# prefix, is not suitable for signing sessions in production.
+if (
+    len(SECRET_KEY) < 50
+    or len(set(SECRET_KEY)) < 5
+    or SECRET_KEY.startswith("django-insecure-")
+):
     raise ImproperlyConfigured(
-        "DJANGO_SECRET_KEY must be at least 50 characters in production."
+        "DJANGO_SECRET_KEY must be at least 50 characters, contain at least 5 "
+        "distinct characters, and not start with 'django-insecure-'."
     )
 
 ALLOWED_HOSTS = [host.strip() for host in env.list("DJANGO_ALLOWED_HOSTS", default=[])]

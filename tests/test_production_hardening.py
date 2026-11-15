@@ -129,6 +129,14 @@ class ProductionConfigurationValidationTests(SimpleTestCase):
     def test_short_secret_key_is_rejected(self):
         self.assert_rejected(DJANGO_SECRET_KEY="too-short")
 
+    def test_low_entropy_secret_key_is_rejected(self):
+        self.assert_rejected(DJANGO_SECRET_KEY="x" * 60)
+
+    def test_insecure_generated_secret_prefix_is_rejected(self):
+        self.assert_rejected(
+            DJANGO_SECRET_KEY="django-insecure-" + "test-key-" + "x" * 50
+        )
+
     def test_non_https_site_base_url_is_rejected(self):
         self.assert_rejected(SITE_BASE_URL="http://deskflow.example.com")
 
