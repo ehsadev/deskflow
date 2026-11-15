@@ -5,17 +5,27 @@ import logging
 from django.db import connection
 from django.http import HttpRequest, JsonResponse
 from django.shortcuts import redirect, render
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET
 
 logger = logging.getLogger(__name__)
 
 
 @require_GET
-def healthz(request: HttpRequest) -> JsonResponse:
-    """Liveness/readiness probe.
+@never_cache
+def livez(request: HttpRequest) -> JsonResponse:
+    """Liveness probe: the process is accepting requests, independent of the DB."""
+    return JsonResponse({"status": "ok"})
 
-    Verifies the database connection so an orchestrator does not route traffic
-    to a process that cannot serve requests.
+
+@require_GET
+@never_cache
+def healthz(request: HttpRequest) -> JsonResponse:
+    """Readiness probe: the process can reach PostgreSQL.
+
+    Kept separate from ``livez`` so a transient database outage does not cause
+    an orchestrator to kill otherwise healthy workers. The response never
+    includes the exception text, which can contain connection details.
     """
     try:
         connection.ensure_connection()

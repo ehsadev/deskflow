@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest import mock
+
 from django.contrib.auth import authenticate
 from django.core import mail
 from django.test import TestCase
@@ -163,3 +165,15 @@ class HealthCheckTests(TestCase):
         response = self.client.get(reverse("core:healthz"))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
+        self.assertIn("no-store", response["Cache-Control"])
+
+    def test_livez_does_not_require_the_database(self):
+        with mock.patch(
+            "apps.core.views.connection.ensure_connection",
+            side_effect=AssertionError("liveness must not touch the database"),
+        ):
+            response = self.client.get(reverse("core:livez"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+        self.assertIn("no-store", response["Cache-Control"])
