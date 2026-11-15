@@ -8,6 +8,11 @@ psycopg[binary]==3.3.9
 django-environ==0.14.0
 uvicorn[standard]==0.54.0
 
+# --- Identifiers -------------------------------------------------------------
+# RFC 9562 UUIDv7 for public identifiers. Python 3.13 has no `uuid.uuid7`
+# (added in 3.14); `apps/core/identifiers.py` prefers the stdlib once available.
+uuid6==2025.0.1
+
 # --- Web Push (Phase 12) -----------------------------------------------------
 # Sends RFC 8291 payloads with a VAPID-signed JWT. Optional at runtime: without
 # it the web push provider reports itself unconfigured and deliveries are

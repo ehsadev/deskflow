@@ -4,7 +4,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
-from apps.core.models import TimeStampedModel
+from apps.core.models import PublicIdentifiedModel, TimeStampedModel
 
 
 class TicketStatus(models.TextChoices):
@@ -56,7 +56,7 @@ class TicketQuerySet(models.QuerySet["Ticket"]):
         return self.select_related("requester", "assignee", "category")
 
 
-class Ticket(TimeStampedModel):
+class Ticket(PublicIdentifiedModel):
     """An internal support request.
 
     `number` is sequential per organization (never globally), assigned inside a

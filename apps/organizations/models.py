@@ -18,7 +18,7 @@ from django.db import models, transaction
 from django.utils import timezone
 from django.utils.text import slugify
 
-from apps.core.models import TimeStampedModel
+from apps.core.models import PublicIdentifiedModel, TimeStampedModel
 
 from .roles import Role
 
@@ -28,7 +28,7 @@ class OrganizationQuerySet(models.QuerySet["Organization"]):
         return self.filter(is_active=True)
 
 
-class Organization(TimeStampedModel):
+class Organization(PublicIdentifiedModel):
     name = models.CharField(max_length=120)
     slug = models.SlugField(max_length=140, unique=True)
     description = models.TextField(blank=True)

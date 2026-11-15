@@ -3,7 +3,7 @@
 > **Single source of truth.** If this file and any other document disagree, this
 > file is correct. Update it at the end of every phase.
 
-**Last updated:** 2026-11-15
+**Last updated:** 2026-11-16
 **Version:** 0.1.0
 **Current phase:** 00–17, 19 and 20 complete; 18 has every application-level item
 complete with deployment verification still outstanding (see `ROADMAP.md`)
@@ -28,7 +28,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **326 tests, OK** in 275.582 s (PostgreSQL 17) |
+| Test suite | `manage.py test tests` | **384 tests, OK** in 331.935 s (PostgreSQL 17) |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
@@ -104,6 +104,16 @@ resolution re-validated from the database; session-based switching.
 Teams with organization-membership validation; projects with status, team,
 members and date validation; tasks with priority, assignee, due date, and a
 seven-state machine; comments; append-only activity ledger.
+
+### Identifiers — `TESTED`
+Core domain entities (organization, team, project, task, ticket) carry an
+immutable UUIDv7 `public_id` alongside their integer primary key. The UUID is
+exposed by the REST API as an additive field; integer ids, foreign keys, and
+URL routes are unchanged. Generation prefers `uuid.uuid7` and falls back to the
+pinned `uuid6` package on Python 3.13. A rehearsal migrated a disposable
+database from the pre-UUID schema with existing rows: all rows kept their
+relationships and received distinct version-7 identifiers. See the technical
+debt entry for the remaining URL work.
 
 ### Help desk — `TESTED`
 Per-organization sequential ticket numbers assigned under a row lock; open →
@@ -188,6 +198,10 @@ bugs" is a statement about coverage, not a guarantee.
    (32 rows), which is simple but not sparse.
 6. **Line endings** are normalised via `.gitattributes` (`eol=lf`), but existing
    working-copy files were committed before it was added; a fresh clone is clean.
+7. **Public web URLs still use integer ids.** UUIDv7 `public_id` exists on the
+   core entities and is exposed by the API, but route converters, templates, and
+   API lookup paths still key on the integer primary key. Switching them is the
+   remaining half of the identifier work and needs its own compatibility plan.
 
 ## Outstanding security concerns
 

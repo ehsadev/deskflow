@@ -22,8 +22,16 @@ class UserBriefSerializer(serializers.ModelSerializer):
 class OrganizationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Organization
-        fields = ("id", "name", "slug", "description", "is_active", "created_at")
-        read_only_fields = ("id", "slug", "created_at")
+        fields = (
+            "id",
+            "public_id",
+            "name",
+            "slug",
+            "description",
+            "is_active",
+            "created_at",
+        )
+        read_only_fields = ("id", "public_id", "slug", "created_at")
 
 
 class MembershipSerializer(serializers.ModelSerializer):
@@ -40,8 +48,15 @@ class TeamSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Team
-        fields = ("id", "name", "description", "member_count", "created_at")
-        read_only_fields = ("id", "created_at")
+        fields = (
+            "id",
+            "public_id",
+            "name",
+            "description",
+            "member_count",
+            "created_at",
+        )
+        read_only_fields = ("id", "public_id", "created_at")
 
 
 class ProjectSerializer(serializers.ModelSerializer):
@@ -49,6 +64,7 @@ class ProjectSerializer(serializers.ModelSerializer):
         model = Project
         fields = (
             "id",
+            "public_id",
             "name",
             "description",
             "status",
@@ -57,7 +73,7 @@ class ProjectSerializer(serializers.ModelSerializer):
             "due_date",
             "created_at",
         )
-        read_only_fields = ("id", "created_at")
+        read_only_fields = ("id", "public_id", "created_at")
 
     def validate_team(self, team):
         """Reject a team from another organization on create and update.
@@ -88,6 +104,7 @@ class TaskSerializer(serializers.ModelSerializer):
         model = Task
         fields = (
             "id",
+            "public_id",
             "title",
             "description",
             "project",
@@ -101,7 +118,14 @@ class TaskSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         )
-        read_only_fields = ("id", "status", "completed_at", "created_at", "updated_at")
+        read_only_fields = (
+            "id",
+            "public_id",
+            "status",
+            "completed_at",
+            "created_at",
+            "updated_at",
+        )
 
     def validate_project(self, project):
         organization = self.context["organization"]
@@ -134,6 +158,7 @@ class TicketSerializer(serializers.ModelSerializer):
         model = Ticket
         fields = (
             "id",
+            "public_id",
             "number",
             "subject",
             "description",
@@ -149,6 +174,7 @@ class TicketSerializer(serializers.ModelSerializer):
         )
         read_only_fields = (
             "id",
+            "public_id",
             "number",
             "status",
             "requester",

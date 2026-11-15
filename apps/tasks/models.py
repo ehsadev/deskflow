@@ -4,7 +4,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
-from apps.core.models import TimeStampedModel
+from apps.core.models import PublicIdentifiedModel, TimeStampedModel
 
 
 class TaskStatus(models.TextChoices):
@@ -51,7 +51,7 @@ class TaskQuerySet(models.QuerySet["Task"]):
         ).distinct()
 
 
-class Task(TimeStampedModel):
+class Task(PublicIdentifiedModel):
     """A unit of work inside a project.
 
     `organization` is denormalized from the project so every isolation filter

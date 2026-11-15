@@ -3,7 +3,7 @@ from __future__ import annotations
 from django.conf import settings
 from django.db import models
 
-from apps.core.models import TimeStampedModel
+from apps.core.models import PublicIdentifiedModel, TimeStampedModel
 
 
 class ProjectStatus(models.TextChoices):
@@ -19,7 +19,7 @@ class ProjectRole(models.TextChoices):
     MEMBER = "member", "Member"
 
 
-class Project(TimeStampedModel):
+class Project(PublicIdentifiedModel):
     organization = models.ForeignKey(
         "organizations.Organization",
         on_delete=models.CASCADE,

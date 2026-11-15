@@ -4,7 +4,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
-from apps.core.models import TimeStampedModel
+from apps.core.models import PublicIdentifiedModel, TimeStampedModel
 
 
 class TeamRole(models.TextChoices):
@@ -12,7 +12,7 @@ class TeamRole(models.TextChoices):
     MEMBER = "member", "Member"
 
 
-class Team(TimeStampedModel):
+class Team(PublicIdentifiedModel):
     """A group of colleagues inside one organization."""
 
     organization = models.ForeignKey(
