@@ -23,6 +23,11 @@ class ProjectForm(forms.ModelForm):
     def __init__(self, *args, organization, **kwargs):
         self.organization = organization
         super().__init__(*args, **kwargs)
+        # `ModelForm._post_clean()` runs `Project.clean()` during form
+        # validation, before the view can assign the organization. Without
+        # this, a selected team is compared against an unset organization and
+        # every project created with a team is rejected.
+        self.instance.organization = organization
         self.fields["team"].queryset = Team.objects.filter(organization=organization)
         self.fields["team"].required = False
 

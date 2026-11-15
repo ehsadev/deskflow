@@ -74,6 +74,132 @@ class TeamViewsTests(TestCase):
         self.assertFalse(Team.objects.filter(name="Shadow").exists())
 
 
+class ProjectCreationFlowTests(TestCase):
+    """The organization -> team -> project flow reported as broken."""
+
+    def setUp(self):
+        self.owner = make_user("flow-owner@example.com")
+        self.organization = make_org("Flow", self.owner)
+        self.team = Team.objects.create(
+            organization=self.organization, name="apidna", created_by=self.owner
+        )
+
+    def _login(self, user, organization):
+        self.client.force_login(user)
+        session = self.client.session
+        session[SESSION_KEY] = organization.pk
+        session.save()
+
+    def _payload(self, team, name="Apollo"):
+        return {
+            "name": name,
+            "description": "",
+            "status": "planned",
+            "team": str(team.pk) if team is not None else "",
+            "start_date": "",
+            "due_date": "",
+        }
+
+    def test_admin_creates_project_with_a_team_from_the_active_organization(self):
+        self._login(self.owner, self.organization)
+
+        response = self.client.post(
+            reverse("projects:create"), self._payload(self.team)
+        )
+
+        self.assertEqual(response.status_code, 302)
+        project = Project.objects.get(name="Apollo")
+        self.assertEqual(project.organization, self.organization)
+        self.assertEqual(project.team, self.team)
+
+    def test_project_team_may_be_left_empty(self):
+        self._login(self.owner, self.organization)
+
+        response = self.client.post(reverse("projects:create"), self._payload(None))
+
+        self.assertEqual(response.status_code, 302)
+        project = Project.objects.get(name="Apollo")
+        self.assertIsNone(project.team)
+        self.assertEqual(project.organization, self.organization)
+
+    def test_form_offers_only_teams_from_the_active_organization(self):
+        other_owner = make_user("flow-other@example.com")
+        other_org = make_org("Other Flow", other_owner)
+        Team.objects.create(
+            organization=other_org, name="elsewhere", created_by=other_owner
+        )
+        self._login(self.owner, self.organization)
+
+        response = self.client.get(reverse("projects:create"))
+
+        self.assertEqual(response.status_code, 200)
+        teams = response.context["form"].fields["team"].queryset
+        self.assertIn(self.team, teams)
+        self.assertFalse(teams.filter(organization=other_org).exists())
+
+    def test_foreign_team_in_a_manipulated_post_is_rejected(self):
+        other_owner = make_user("flow-other@example.com")
+        other_org = make_org("Other Flow", other_owner)
+        foreign_team = Team.objects.create(
+            organization=other_org, name="elsewhere", created_by=other_owner
+        )
+        self._login(self.owner, self.organization)
+
+        response = self.client.post(
+            reverse("projects:create"), self._payload(foreign_team)
+        )
+
+        self.assertEqual(response.status_code, 200)
+        team_errors = response.context["form"].errors["team"]
+        self.assertIn("valid choice", team_errors[0].lower())
+        self.assertFalse(Project.objects.filter(name="Apollo").exists())
+
+    def test_multi_organization_user_gets_the_active_organization(self):
+        second_owner = make_user("flow-second@example.com")
+        second_org = make_org("Second Flow", second_owner)
+        add_member(second_org, self.owner, role=Role.ADMIN)
+        second_team = Team.objects.create(
+            organization=second_org, name="second-team", created_by=second_owner
+        )
+        self._login(self.owner, second_org)
+
+        response = self.client.get(reverse("projects:create"))
+
+        self.assertEqual(response.status_code, 200)
+        teams = response.context["form"].fields["team"].queryset
+        self.assertIn(second_team, teams)
+        self.assertNotIn(self.team, teams)
+
+        response = self.client.post(
+            reverse("projects:create"), self._payload(second_team)
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(Project.objects.get(name="Apollo").organization, second_org)
+
+    def test_user_without_an_organization_cannot_reach_project_creation(self):
+        loner = make_user("flow-loner@example.com")
+        self.client.force_login(loner)
+
+        response = self.client.get(reverse("projects:create"))
+
+        self.assertRedirects(response, reverse("organizations:list"))
+
+    def test_project_update_keeps_the_same_team(self):
+        project = make_project(self.organization, self.owner)
+        self._login(self.owner, self.organization)
+
+        response = self.client.post(
+            reverse("projects:update", args=[project.pk]),
+            self._payload(self.team, name="Renamed"),
+        )
+
+        self.assertEqual(response.status_code, 302)
+        project.refresh_from_db()
+        self.assertEqual(project.name, "Renamed")
+        self.assertEqual(project.team, self.team)
+        self.assertEqual(project.organization, self.organization)
+
+
 class ProjectTests(TestCase):
     def setUp(self):
         self.owner = make_user("owner@example.com")
