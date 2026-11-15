@@ -72,7 +72,15 @@ class WhatsAppProvider:
                 ],
             },
         }
-        ok, detail = self._post(url, payload, 10)
+        # The Cloud API requires the access token as a bearer credential. It
+        # must not be placed in the URL, where proxies and exception logs could
+        # capture it.
+        ok, detail = self._post(
+            url,
+            payload,
+            10,
+            headers={"Authorization": f"Bearer {self._access_token}"},
+        )
         if ok:
             return DeliveryOutcome.sent(detail)
         if "131026" in detail or "invalid" in detail.lower():

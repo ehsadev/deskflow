@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from unittest import mock
+from urllib.error import URLError
+
 from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from apps.notifications.dispatcher import dispatch_due
@@ -13,9 +16,12 @@ from apps.notifications.models import (
     NotificationDelivery,
     NotificationPreference,
     TelegramLink,
+    WhatsAppLink,
 )
 from apps.notifications.providers.base import DeliveryOutcome
+from apps.notifications.providers.http import post_json
 from apps.notifications.providers.registry import register_provider, reset_providers
+from apps.notifications.providers.whatsapp import WhatsAppProvider
 from apps.notifications.services import notify
 
 from .factories import add_member, make_org, make_project, make_task, make_user
@@ -36,6 +42,80 @@ class FakeProvider:
     def send(self, delivery):
         self.calls += 1
         return self.outcome
+
+
+class HttpTransportLoggingTests(SimpleTestCase):
+    def test_transport_failure_never_logs_the_provider_url_or_token(self):
+        url = "https://api.telegram.org/bot123456:SECRET-TOKEN/sendMessage"
+
+        with (
+            mock.patch("urllib.request.urlopen", side_effect=URLError("offline")),
+            self.assertLogs("apps.notifications.http", level="WARNING") as logs,
+        ):
+            ok, _detail = post_json(url, {"chat_id": "1"}, timeout=1)
+
+        self.assertFalse(ok)
+        output = "\n".join(logs.output)
+        self.assertIn("api.telegram.org", output)
+        self.assertNotIn("SECRET-TOKEN", output)
+        self.assertNotIn("123456", output)
+
+
+class WhatsAppProviderTests(TestCase):
+    def setUp(self):
+        self.user = make_user("whatsapp@example.com")
+        self.organization = make_org("Acme", self.user)
+        WhatsAppLink.objects.create(
+            user=self.user,
+            phone_number="+15550001111",
+            is_verified=True,
+            opted_in_at=timezone.now(),
+        )
+        self.notification = Notification.objects.create(
+            recipient=self.user,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Task assigned",
+            body="Fix the thing",
+        )
+        self.delivery = NotificationDelivery.objects.create(
+            notification=self.notification, channel=Channel.WHATSAPP
+        )
+
+    def test_send_uses_a_bearer_header_and_never_puts_the_token_in_the_url(self):
+        calls = []
+
+        def transport(url, payload, timeout, headers=None):
+            calls.append((url, payload, timeout, headers))
+            return True, "200 ok"
+
+        provider = WhatsAppProvider(
+            phone_number_id="phone-123",
+            access_token="secret-whatsapp-token",
+            template_name="deskflow_notification",
+            transport=transport,
+        )
+
+        outcome = provider.send(self.delivery)
+
+        self.assertEqual(outcome.status, DeliveryStatus.SENT)
+        url, _payload, _timeout, headers = calls[0]
+        self.assertIn("/phone-123/messages", url)
+        self.assertNotIn("secret-whatsapp-token", url)
+        self.assertEqual(headers["Authorization"], "Bearer secret-whatsapp-token")
+
+    def test_missing_credentials_skip_without_a_request(self):
+        calls = []
+        provider = WhatsAppProvider(
+            phone_number_id="",
+            access_token="",
+            transport=lambda *args, **kwargs: calls.append(args) or (True, "ok"),
+        )
+
+        outcome = provider.send(self.delivery)
+
+        self.assertEqual(outcome.status, DeliveryStatus.SKIPPED)
+        self.assertEqual(calls, [])
 
 
 class NotificationCreationTests(TestCase):
