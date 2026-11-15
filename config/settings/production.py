@@ -6,6 +6,8 @@ overridden or confirmed through environment variables at deploy time.
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from django.core.exceptions import ImproperlyConfigured
 
 from .base import *  # noqa: F401,F403
@@ -13,11 +15,61 @@ from .base import env
 
 DEBUG = False
 
-ALLOWED_HOSTS = env.list("DJANGO_ALLOWED_HOSTS", default=[])
-if not ALLOWED_HOSTS:
+# Generate with Django's `get_random_secret_key()`; Django's own deployment
+# check treats anything shorter than this as too weak to sign sessions safely.
+if len(SECRET_KEY) < 50:
+    raise ImproperlyConfigured(
+        "DJANGO_SECRET_KEY must be at least 50 characters in production."
+    )
+
+ALLOWED_HOSTS = [host.strip() for host in env.list("DJANGO_ALLOWED_HOSTS", default=[])]
+if not ALLOWED_HOSTS or any(not host for host in ALLOWED_HOSTS):
     raise ImproperlyConfigured(
         "DJANGO_ALLOWED_HOSTS must be set explicitly in production."
     )
+if "*" in ALLOWED_HOSTS:
+    raise ImproperlyConfigured(
+        "DJANGO_ALLOWED_HOSTS must not contain a wildcard in production; "
+        "list the hostnames that serve DeskFlow."
+    )
+
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip().rstrip("/") for origin in CSRF_TRUSTED_ORIGINS if origin.strip()
+]
+for _origin in CSRF_TRUSTED_ORIGINS:
+    _parts = urlsplit(_origin)
+    if (
+        _parts.scheme != "https"
+        or not _parts.netloc
+        or _parts.path not in ("", "/")
+        or _parts.query
+        or _parts.fragment
+    ):
+        raise ImproperlyConfigured(
+            "DJANGO_CSRF_TRUSTED_ORIGINS entries must be HTTPS origins without "
+            "a path, query, or fragment."
+        )
+
+# Every notification link and the Telegram message body use this public origin.
+# A localhost fallback would send production users to an address that cannot
+# resolve outside the host, so require an explicit HTTPS origin.
+if not SITE_BASE_URL:
+    raise ImproperlyConfigured(
+        "SITE_BASE_URL must be set explicitly in production, for example "
+        "https://app.example.com."
+    )
+_site_parts = urlsplit(SITE_BASE_URL)
+if (
+    _site_parts.scheme != "https"
+    or not _site_parts.netloc
+    or _site_parts.path not in ("", "/")
+    or _site_parts.query
+    or _site_parts.fragment
+):
+    raise ImproperlyConfigured(
+        "SITE_BASE_URL must be an HTTPS origin without a path, query, or fragment."
+    )
+SITE_BASE_URL = SITE_BASE_URL.rstrip("/")
 
 # --- Transport security ------------------------------------------------------
 SECURE_SSL_REDIRECT = env.bool("DJANGO_SECURE_SSL_REDIRECT", default=True)
@@ -72,6 +124,25 @@ EMAIL_HOST_USER = env.str("DJANGO_EMAIL_HOST_USER", default="")
 EMAIL_HOST_PASSWORD = env.str("DJANGO_EMAIL_HOST_PASSWORD", default="")
 EMAIL_USE_TLS = env.bool("DJANGO_EMAIL_USE_TLS", default=True)
 EMAIL_USE_SSL = env.bool("DJANGO_EMAIL_USE_SSL", default=False)
+
+if "console" in EMAIL_BACKEND or "locmem" in EMAIL_BACKEND:
+    raise ImproperlyConfigured(
+        "Production must not use the console or locmem email backend."
+    )
+if EMAIL_BACKEND.endswith("smtp.EmailBackend"):
+    if not EMAIL_HOST:
+        raise ImproperlyConfigured(
+            "DJANGO_EMAIL_HOST must be set when production uses the SMTP backend."
+        )
+    if EMAIL_USE_TLS and EMAIL_USE_SSL:
+        raise ImproperlyConfigured(
+            "DJANGO_EMAIL_USE_TLS and DJANGO_EMAIL_USE_SSL cannot both be true."
+        )
+
+if DEFAULT_FROM_EMAIL.strip() == "DeskFlow <no-reply@deskflow.local>":
+    raise ImproperlyConfigured(
+        "DJANGO_DEFAULT_FROM_EMAIL must be set to a real sender in production."
+    )
 
 # --- Logging -----------------------------------------------------------------
 LOGGING["handlers"]["file"] = {  # noqa: F405

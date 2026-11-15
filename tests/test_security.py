@@ -245,7 +245,11 @@ class ProductionRendererTests(TestCase):
                 "DJANGO_SETTINGS_MODULE": "config.settings.production",
                 "DJANGO_SECRET_KEY": "test-key-" + "x" * 50,
                 "DJANGO_ALLOWED_HOSTS": "example.com",
+                "DJANGO_CSRF_TRUSTED_ORIGINS": "https://deskflow.example.com",
                 "DATABASE_URL": "postgres://u:p@127.0.0.1:5433/deskflow",
+                "SITE_BASE_URL": "https://deskflow.example.com",
+                "DJANGO_EMAIL_HOST": "smtp.example.com",
+                "DJANGO_DEFAULT_FROM_EMAIL": "DeskFlow <no-reply@example.com>",
             }
         )
         code = (

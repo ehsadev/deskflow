@@ -115,7 +115,7 @@ TEMPLATES = [
 DATABASES = {
     "default": env.db(
         "DATABASE_URL",
-        default="postgres://deskflow:deskflow@127.0.0.1:5432/deskflow",
+        default="postgres://deskflow:deskflow@127.0.0.1:5433/deskflow",
     ),
 }
 DATABASES["default"]["CONN_MAX_AGE"] = env.int("DATABASE_CONN_MAX_AGE", default=60)

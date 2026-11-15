@@ -16,23 +16,31 @@ PRODUCTION_ENV = {
     "DJANGO_SETTINGS_MODULE": "config.settings.production",
     "DJANGO_SECRET_KEY": "test-key-" + "x" * 50,
     "DJANGO_ALLOWED_HOSTS": "example.com",
+    "DJANGO_CSRF_TRUSTED_ORIGINS": "https://deskflow.example.com",
     "DATABASE_URL": "postgres://u:p@127.0.0.1:5433/deskflow",
+    "SITE_BASE_URL": "https://deskflow.example.com",
+    "DJANGO_EMAIL_HOST": "smtp.example.com",
+    "DJANGO_DEFAULT_FROM_EMAIL": "DeskFlow <no-reply@example.com>",
 }
 
 
-def production_setting(expression: str) -> str:
-    result = subprocess.run(
+def production_process(expression: str, **overrides: str):
+    return subprocess.run(
         [
             sys.executable,
             "-c",
             f"from django.conf import settings; print({expression})",
         ],
         cwd=settings.BASE_DIR,
-        env={**os.environ, **PRODUCTION_ENV},
+        env={**os.environ, **PRODUCTION_ENV, **overrides},
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def production_setting(expression: str) -> str:
+    result = production_process(expression)
     if result.returncode != 0:  # pragma: no cover - surfaced with stderr
         raise AssertionError(result.stderr)
     return result.stdout.strip()
@@ -107,6 +115,33 @@ class ProductionSettingsTests(SimpleTestCase):
             "apps.core.middleware.ContentSecurityPolicyMiddleware",
             production_setting("settings.MIDDLEWARE"),
         )
+
+
+class ProductionConfigurationValidationTests(SimpleTestCase):
+    def assert_rejected(self, **overrides: str) -> None:
+        result = production_process("settings.DEBUG", **overrides)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ImproperlyConfigured", result.stderr)
+
+    def test_wildcard_allowed_hosts_are_rejected(self):
+        self.assert_rejected(DJANGO_ALLOWED_HOSTS="*")
+
+    def test_short_secret_key_is_rejected(self):
+        self.assert_rejected(DJANGO_SECRET_KEY="too-short")
+
+    def test_non_https_site_base_url_is_rejected(self):
+        self.assert_rejected(SITE_BASE_URL="http://deskflow.example.com")
+
+    def test_missing_smtp_host_is_rejected(self):
+        self.assert_rejected(DJANGO_EMAIL_HOST="")
+
+    def test_console_email_backend_is_rejected(self):
+        self.assert_rejected(
+            DJANGO_EMAIL_BACKEND="django.core.mail.backends.console.EmailBackend"
+        )
+
+    def test_https_site_base_url_is_required(self):
+        self.assert_rejected(SITE_BASE_URL="")
 
 
 class AdminCspExemptionTests(TestCase):
