@@ -34,7 +34,8 @@ versioning is Semantic Versioning.
 ### Security
 
 - **Production configuration fails closed.** The production settings now reject
-  a wildcard `ALLOWED_HOSTS`, a secret key shorter than 50 characters, a
+  a wildcard `ALLOWED_HOSTS`, a secret key shorter than 50 characters or with
+  fewer than 5 distinct characters (or a `django-insecure-` prefix), a
   non-HTTPS `SITE_BASE_URL` or CSRF origin, the console/locmem email backend,
   SMTP without a host, and the placeholder sender. These are deployment
   mistakes that would otherwise surface only when a user tries to onboard.

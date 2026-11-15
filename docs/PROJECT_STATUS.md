@@ -28,14 +28,14 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **324 tests, OK** in 289.223 s (PostgreSQL 17) |
+| Test suite | `manage.py test tests` | **326 tests, OK** in 275.582 s (PostgreSQL 17) |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
 | Formatting | `ruff format --check .` | 195 files already formatted |
 | Lint | `ruff check .` | 129 advisory findings on Ruff defaults (RUF012 83, UP037 20, RUF100 13, F401 6, I001 4, BLE001/SIM102/SIM117 3); CI blocks only E9/F63/F7/F82 |
 | CI workflow | `.github/workflows/ci.yml` | PostgreSQL 17 service, `contents: read`, checks, `check --deploy`, static collection, migration drift, full suite, Ruff format + blocking subset. Not yet executed by GitHub; each step run locally |
-| Production config validation | `manage.py check --deploy` with CI-style env | Clean. Fail-fast tests cover wildcard hosts, short secrets, non-HTTPS site/CSRF origins, console/locmem mail, missing SMTP host, and placeholder sender |
+| Production config validation | `manage.py check --deploy` with CI-style env | Clean. Fail-fast tests cover wildcard hosts, short/low-entropy/prefixed secrets, non-HTTPS site/CSRF origins, console/locmem mail, missing SMTP host, and placeholder sender |
 | Production static | `manage.py collectstatic --noinput`; production `Client` | 161 files copied/post-processed; homepage references hashed `app.<hash>.css` and `home.<hash>.css`; HSTS header present |
 | Health endpoints | `Client` requests | `/healthz/live/` 200 without DB access; `/healthz/` 200 with DB; both `Cache-Control: no-store` |
 | Backup/restore rehearsal | `scripts/backup_db.sh`; restore into disposable PostgreSQL 17 DB | 133,978-byte dump verified with `pg_restore --list`; restore about 1 s; migrations/check clean; counts matched; health/homepage 200; rehearsal DB and dump removed |

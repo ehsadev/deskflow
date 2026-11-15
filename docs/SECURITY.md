@@ -239,9 +239,10 @@ close, so reopening the browser within the window keeps the user signed in.
 - `.env` holds the secret key and database credentials, is git-ignored, and is
   never committed. `.env.example` documents every variable with placeholders.
 - Settings refuse to start without `DJANGO_SECRET_KEY` rather than falling back
-  to a default. Production also rejects keys shorter than 50 characters, a
-  wildcard `ALLOWED_HOSTS`, a non-HTTPS `SITE_BASE_URL` or CSRF origin, the
-  console/locmem email backend, SMTP without a host, and the placeholder sender.
+  to a default. Production also rejects keys shorter than 50 characters, with fewer
+  than 5 distinct characters, or with a `django-insecure-` prefix; a wildcard
+  `ALLOWED_HOSTS`; a non-HTTPS `SITE_BASE_URL` or CSRF origin; the console/locmem
+  email backend; SMTP without a host; and the placeholder sender.
 - Telegram/WhatsApp tokens and VAPID keys are read from the environment only.
   No integration credential is ever sent to the browser or logged. WhatsApp
   sends its access token as a bearer header, not in the URL.

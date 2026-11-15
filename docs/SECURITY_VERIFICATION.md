@@ -537,13 +537,13 @@ that require external infrastructure remain limitations, not passes.
 |---|---|---|---|
 | F-12 | Medium | A notification transport failure logged the full provider URL. Telegram places its bot token in the path, so `deskflow.log` could receive a live credential. | **FIXED** — `post_json()` logs only the hostname and exception class; a regression test asserts the token never appears in captured logs. |
 | F-13 | Medium | The WhatsApp provider built the Cloud API request but never sent the configured access token, so a configured integration could not authenticate. | **FIXED** — the token is sent as `Authorization: Bearer …`; tests assert the header and that the token is absent from the URL. Live delivery remains unverified. |
-| F-14 | Medium | Production accepted a wildcard `ALLOWED_HOSTS`, a short secret key, the localhost `SITE_BASE_URL`, the placeholder sender, and SMTP with no host. These fail at runtime or permit host-header abuse instead of failing at startup. | **FIXED** — production settings reject each case with `ImproperlyConfigured`; six validation tests cover them. |
+| F-14 | Medium | Production accepted a wildcard `ALLOWED_HOSTS`, a short, low-entropy, or `django-insecure-` secret key, the localhost `SITE_BASE_URL`, the placeholder sender, and SMTP with no host. These fail at runtime or permit host-header abuse instead of failing at startup. | **FIXED** — production settings reject each case with `ImproperlyConfigured`; eight validation tests cover them. |
 | F-15 | Low | `/healthz/` combined liveness and readiness, and health responses carried no cache directive. A database outage could cause process restarts, and an intermediary could cache a probe. | **FIXED** — `/healthz/live/` is database-independent; `/healthz/` remains readiness; both send `Cache-Control: no-store`. |
 
 Verification at the final revision: `manage.py check` clean;
 `manage.py check --deploy` clean with the CI-style production environment;
-`makemigrations --check --dry-run` reports no changes; full suite **324 tests,
-OK** in 289.223 s against PostgreSQL 17; `ruff format --check .` clean for 195
+`makemigrations --check --dry-run` reports no changes; full suite **326 tests,
+OK** in 275.582 s against PostgreSQL 17; `ruff format --check .` clean for 195
 files; blocking Ruff subset clean; default ruleset still reports the same 129
 advisory findings. `collectstatic` produced 161 hashed files and the production
 homepage referenced the hashed `app`/`home` CSS. A 133,978-byte dump was restored

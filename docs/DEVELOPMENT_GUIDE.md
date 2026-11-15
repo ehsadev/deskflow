@@ -106,8 +106,9 @@ DJANGO_SETTINGS_MODULE=config.settings.production python manage.py check --deplo
 DJANGO_SETTINGS_MODULE=config.settings.production python manage.py collectstatic --noinput
 ```
 
-`DJANGO_SECRET_KEY` must be at least 50 characters, `DJANGO_ALLOWED_HOSTS` must
-not contain `*`, `SITE_BASE_URL` must be an HTTPS origin, and the default SMTP
+`DJANGO_SECRET_KEY` must be at least 50 characters with at least 5 distinct
+characters and no `django-insecure-` prefix; `DJANGO_ALLOWED_HOSTS` must not
+contain `*`; `SITE_BASE_URL` must be an HTTPS origin; and the default SMTP
 backend requires `DJANGO_EMAIL_HOST` plus a non-placeholder
 `DJANGO_DEFAULT_FROM_EMAIL`. See `DEPLOYMENT.md` for the full table. A
 `--deploy` check that fails on one of these is reporting a real configuration

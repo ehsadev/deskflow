@@ -65,7 +65,7 @@ when a production-sensitive value is missing or unsafe:
 
 | Check | Behavior |
 |---|---|
-| `DJANGO_SECRET_KEY` | Required; at least 50 characters |
+| `DJANGO_SECRET_KEY` | Required; at least 50 characters, at least 5 distinct characters, and no `django-insecure-` prefix |
 | `DJANGO_ALLOWED_HOSTS` | Required; no empty values; `*` rejected |
 | `DJANGO_CSRF_TRUSTED_ORIGINS` | Every provided entry must be an HTTPS origin with no path/query/fragment |
 | `SITE_BASE_URL` | Required; must be an HTTPS origin with no path/query/fragment |
@@ -86,7 +86,7 @@ placeholders and development defaults.
 
 | Variable | Required | Notes |
 |---|---|---|
-| `DJANGO_SECRET_KEY` | yes | ≥ 50 random characters; unique per environment |
+| `DJANGO_SECRET_KEY` | yes | ≥ 50 random characters with ≥ 5 distinct characters; no `django-insecure-` prefix; unique per environment |
 | `DJANGO_ALLOWED_HOSTS` | yes | Comma-separated hostnames, no `*` |
 | `DJANGO_CSRF_TRUSTED_ORIGINS` | conditional | HTTPS origins; required when browser writes cross an origin boundary |
 | `SITE_BASE_URL` | yes | Public HTTPS origin; notification links and Telegram bodies |
@@ -332,7 +332,9 @@ tokens, passwords, reset links, or session identifiers.
 
 ## Pre-flight checklist
 
-- [ ] `DJANGO_SECRET_KEY` is random, ≥ 50 characters, unique to this environment
+- [ ] `DJANGO_SECRET_KEY` is random, ≥ 50 characters with ≥ 5 distinct
+      characters, has no `django-insecure-` prefix, and is unique to this
+      environment
 - [ ] `DEBUG` is false; response/error pages do not expose tracebacks
 - [ ] `ALLOWED_HOSTS` is an explicit hostname list, no wildcard
 - [ ] `CSRF_TRUSTED_ORIGINS` contains HTTPS origins only (or is intentionally empty)
@@ -353,7 +355,7 @@ tokens, passwords, reset links, or session identifiers.
 
 | Area | Status |
 |---|---|
-| Production settings validation | **Implemented and tested** (wildcard host, short secret, HTTPS site/cookie origins, SMTP sender/host, console backend) |
+| Production settings validation | **Implemented and tested** (wildcard host, short/low-entropy/prefixed secret, HTTPS site/CSRF origins, SMTP sender/host, console backend) |
 | Security headers, secure cookies, HSTS, redirect, CSP | **Implemented and checked locally**; no real TLS/proxy observation |
 | Static manifest and homepage assets | **Verified locally** with `collectstatic` and production storage |
 | Database migrations | **Verified locally**; no migration drift |
