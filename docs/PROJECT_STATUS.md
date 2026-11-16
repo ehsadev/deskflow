@@ -28,7 +28,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **403 tests, OK** in 400.068 s (PostgreSQL 17) |
+| Test suite | `manage.py test tests` | **387 tests, OK** in 363.498 s (PostgreSQL 17) |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
@@ -106,16 +106,16 @@ members and date validation; tasks with priority, assignee, due date, and a
 seven-state machine; comments; append-only activity ledger.
 
 ### Identifiers — `TESTED`
-Every first-party model uses an immutable UUIDv7 primary key (`id`), exposed
-consistently through URL converters, the REST API, forms, and admin. The former
-`public_id` field was promoted into the primary key and removed. Generation
-prefers `uuid.uuid7` and falls back to the pinned `uuid6` package on Python
-3.13. The conversion is a single in-place migration that fills keys, repoints
-every foreign key (including Django's admin log and the implicit user/group and
-user/permission through tables), swaps columns, and restores constraints. A
-rehearsal migrated a disposable database with existing rows: all 26 rows kept
-their relationships and promoted identifiers, and no `public_id` column
-remained. Reversing the migration is refused; restore a backup instead.
+Every first-party model uses an immutable UUIDv7 primary key (`id`) from its
+initial migration, exposed consistently through URL converters, the REST API,
+forms, and admin. The migration history was rebuilt UUIDv7-first: no first-party
+migration ever creates an integer primary key, and no integer-to-UUID conversion
+or `public_id` shadow column exists. Generation prefers `uuid.uuid7` and falls
+back to the pinned `uuid6` package on Python 3.13, behind the
+`apps.core.identifiers.uuid7` wrapper that migrations serialize. A database
+migrated from zero confirmed every first-party primary key and all 45
+referencing foreign-key columns (including Django's admin log and the implicit
+user/group and user/permission through tables) are PostgreSQL `uuid`.
 
 ### Help desk — `TESTED`
 Per-organization sequential ticket numbers assigned under a row lock; open →
