@@ -27,7 +27,6 @@ from typing import Any
 from django.conf import settings
 from django.db import transaction
 from django.http import HttpRequest, HttpResponse
-from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods, require_POST
 
@@ -139,22 +138,29 @@ def _verify_whatsapp_signature(request: HttpRequest) -> bool:
 def apply_delivery_status(message_id: str, status: str, *, timestamp: str = "") -> bool:
     """Record a WhatsApp receipt under a row lock. Returns whether it changed.
 
-    Transition rules (a receipt is ordered by provider event time, and the
-    status can only move forward):
+    ``provider_status_at`` has one meaning: a real timestamp reported by the
+    provider. It is never filled with a server receive time, so a delayed but
+    valid provider event cannot be judged stale against this server's clock.
+    ``None`` therefore means "no trusted provider time is known yet".
+
+    Transition rules:
 
     * rank is ``sent`` < ``delivered`` < ``read``; ``failed`` is terminal;
-    * a receipt older than the stored ``provider_status_at`` is stale and is
-      ignored, even when its rank is higher, so a delayed event cannot rewrite
-      a newer receipt;
-    * equal timestamps are allowed to move the rank forward, which makes a
-      duplicate event a no-op (same rank) and gives a deterministic answer when
-      two events share a second;
-    * a missing or invalid timestamp falls back to arrival time, so without a
-      usable provider time arrival order is authoritative;
-    * once ``failed`` is stored, nothing changes it. A ``failed`` event that is
-      older than an already-recorded success is treated as stale; a failure at
-      or after the recorded success time replaces it, because delivery failure
-      is the more important operational fact and must not be discarded.
+    * a timestamped receipt older than the stored provider timestamp is stale
+      and is ignored, even when its rank is higher, so a delayed event cannot
+      rewrite a newer receipt;
+    * equal timestamps may move the rank forward, which makes a duplicate event
+      a no-op (same rank) and is deterministic when two events share a second;
+    * a receipt without a usable provider timestamp is ordered by rank alone
+      and does not write ``provider_status_at`` at all; it can never overwrite
+      a trusted timestamp, and it cannot block a later valid provider event,
+      which is still compared against the last trusted timestamp;
+    * once ``failed`` is stored, nothing changes it. A ``failed`` event older
+      than an already-recorded timestamped success is stale; a failure at or
+      after that time replaces it, because delivery failure must not be
+      discarded. A timestamp-less failure is accepted by rank, as above;
+    * clock skew between the provider and this server is irrelevant: only
+      provider timestamps are compared, never a local clock reading.
 
     The read and the write happen in one transaction with
     ``select_for_update``: two webhooks for the same message cannot both read
@@ -175,38 +181,44 @@ def apply_delivery_status(message_id: str, status: str, *, timestamp: str = "") 
         if delivery.provider_status == "failed":
             return False
         if (
-            delivery.provider_status_at is not None
+            event_time is not None
+            and delivery.provider_status_at is not None
             and event_time < delivery.provider_status_at
         ):
             return False
         if STATUS_RANK[status] <= STATUS_RANK.get(delivery.provider_status, 0):
             return False
 
+        update_fields = ["provider_status"]
         delivery.provider_status = status
-        delivery.provider_status_at = event_time
-        delivery.save(
-            update_fields=["provider_status", "provider_status_at", "updated_at"]
-        )
+        if event_time is not None:
+            # Only a provider-originated time is persisted here. Leaving the
+            # field untouched keeps the last trusted timestamp when this event
+            # had none, instead of replacing it with a local clock reading.
+            delivery.provider_status_at = event_time
+            update_fields.append("provider_status_at")
+        update_fields.append("updated_at")
+        delivery.save(update_fields=update_fields)
         return True
 
 
-def _parse_timestamp(raw: str) -> datetime:
-    """Epoch seconds as aware UTC; missing, non-numeric or non-positive → now.
+def _parse_timestamp(raw: object) -> datetime | None:
+    """Parse a provider epoch-seconds timestamp, or return ``None``.
 
-    The fallback is deliberate: it makes arrival order authoritative when the
-    provider gave us no usable event time, deterministically instead of by
-    accident.
+    Missing, non-numeric, zero, negative, out-of-range and otherwise unusable
+    values are explicitly *absent*, not "now": a local receive time would mix
+    clock domains and corrupt the ordering guarantee.
     """
     try:
-        value = int(str(raw))
+        value = int(str(raw).strip())
     except (TypeError, ValueError):
-        return timezone.now()
+        return None
     if value <= 0:
-        return timezone.now()
+        return None
     try:
         return datetime.fromtimestamp(value, tz=dt_timezone.utc)
     except (OverflowError, OSError, ValueError):
-        return timezone.now()
+        return None
 
 
 def _destination_matches(value: dict[str, Any]) -> bool:

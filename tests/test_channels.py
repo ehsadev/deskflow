@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import threading
+import time
 from datetime import timedelta
 from unittest import mock
 
@@ -772,19 +773,25 @@ class DeliveryReceiptTests(TestCase):
         self.assertTrue(
             apply_delivery_status("wamid.abc", "sent", timestamp="1700000000")
         )
+        # Timestamp-less receipts still advance the state machine, but they
+        # never replace the last trusted provider timestamp.
         self.assertTrue(apply_delivery_status("wamid.abc", "delivered"))
         self.assertTrue(apply_delivery_status("wamid.abc", "read"))
 
         self.delivery.refresh_from_db()
         self.assertEqual(self.delivery.provider_status, "read")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000000)
 
     def test_duplicate_and_out_of_order_events_are_ignored(self):
-        apply_delivery_status("wamid.abc", "delivered")
+        apply_delivery_status("wamid.abc", "delivered", timestamp="1700000200")
         self.assertFalse(apply_delivery_status("wamid.abc", "delivered"))
-        self.assertFalse(apply_delivery_status("wamid.abc", "sent"))
+        self.assertFalse(
+            apply_delivery_status("wamid.abc", "sent", timestamp="1700000100")
+        )
 
         self.delivery.refresh_from_db()
         self.assertEqual(self.delivery.provider_status, "delivered")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000200)
 
     def test_failed_is_terminal(self):
         self.assertTrue(apply_delivery_status("wamid.abc", "failed"))
@@ -859,9 +866,82 @@ class DeliveryReceiptTests(TestCase):
 
         self.delivery.refresh_from_db()
         self.assertEqual(self.delivery.provider_status, "delivered")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000300)
 
-    def test_invalid_or_missing_timestamps_fall_back_to_arrival_order(self):
-        for timestamp in ("", "not-a-number", "0", "-5", "9" * 40):
+    def test_timestamp_less_event_does_not_poison_provider_status_at(self):
+        # valid → timestamp-less → older valid
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "sent", timestamp="1700000100")
+        )
+        self.assertTrue(apply_delivery_status("wamid.abc", "delivered"))
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "delivered")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000100)
+
+        # An older valid event is stale against the trusted provider time, not
+        # against a server clock reading stored by the timestamp-less event.
+        self.assertFalse(
+            apply_delivery_status("wamid.abc", "read", timestamp="1700000050")
+        )
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "delivered")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000100)
+
+    def test_timestamp_less_first_event_leaves_provenance_empty(self):
+        # timestamp-less → valid
+        self.assertTrue(apply_delivery_status("wamid.abc", "delivered"))
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "delivered")
+        self.assertIsNone(self.delivery.provider_status_at)
+
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "read", timestamp="1700000200")
+        )
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "read")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000200)
+
+    def test_invalid_timestamp_is_absent_then_a_valid_event_sets_provenance(self):
+        # invalid → valid
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "sent", timestamp="not-a-number")
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "sent")
+        self.assertIsNone(self.delivery.provider_status_at)
+
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="1700000100")
+        )
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "delivered")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000100)
+
+    def test_valid_invalid_newer_valid_keeps_only_provider_times(self):
+        # valid → invalid → newer valid
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "sent", timestamp="1700000100")
+        )
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="broken")
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "delivered")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000100)
+
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "read", timestamp="1700000300")
+        )
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "read")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000300)
+
+    def test_unusable_timestamps_are_never_persisted(self):
+        for timestamp in ("", "not-a-number", "0", "-5", "9" * 40, "1.5", "   "):
             with self.subTest(timestamp=timestamp):
                 self.delivery.provider_status = ""
                 self.delivery.provider_status_at = None
@@ -873,7 +953,39 @@ class DeliveryReceiptTests(TestCase):
                     apply_delivery_status("wamid.abc", "delivered", timestamp=timestamp)
                 )
                 self.delivery.refresh_from_db()
-                self.assertIsNotNone(self.delivery.provider_status_at)
+                self.assertEqual(self.delivery.provider_status, "delivered")
+                self.assertIsNone(
+                    self.delivery.provider_status_at,
+                    "a synthesized receive time must never be persisted",
+                )
+
+    def test_timestamp_less_event_cannot_regress_a_recorded_status(self):
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "read", timestamp="1700000300")
+        )
+
+        self.assertFalse(apply_delivery_status("wamid.abc", "delivered"))
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "read")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000300)
+
+    def test_provider_time_domain_is_used_not_the_server_clock(self):
+        # Clock skew: provider times far in the server's past still order, and
+        # a provider time later than the stored one is accepted.
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "sent", timestamp="1600000000")
+        )
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="1600000100")
+        )
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "read", timestamp="1600000200")
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "read")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1600000200)
 
 
 # --- Provider and adapter -----------------------------------------------------
@@ -1094,16 +1206,39 @@ class WhatsAppOutboundRegistryTests(TestCase):
         self.assertIsInstance(WhatsAppProvider().adapter, MetaCloudAdapter)
 
 
+def _sessions_waiting_for_locks() -> int:
+    """Sessions blocked on a lock right now, as reported by PostgreSQL."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT count(*) FROM pg_locks "
+            "WHERE locktype = 'transactionid' AND NOT granted"
+        )
+        return cursor.fetchone()[0]
+
+
+def _activity_snapshot() -> list[tuple]:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pid, state, wait_event_type, wait_event, left(query, 80) "
+            "FROM pg_stat_activity WHERE datname = current_database()"
+        )
+        return cursor.fetchall()
+
+
 class DeliveryStatusLockingTests(TransactionTestCase):
     """The receipt read and write must hold a row lock.
 
-    A concurrent webhook is executed in a second connection. While the main
-    transaction holds `select_for_update` on the delivery row, the worker cannot
-    finish; after release it must observe the stored receipt and reject its
-    stale event rather than overwrite it.
+    A concurrent webhook runs on a second connection. Instead of assuming a
+    short sleep means "blocked", the test waits for PostgreSQL itself to report
+    a session waiting on a lock. That proves the worker actually reached the
+    locked read. Without `select_for_update` it would finish immediately and no
+    waiting session would ever appear, so the test fails.
+
+    The worker sends a timestamp-less `read`; after release it must advance the
+    status by rank while leaving the trusted provider timestamp untouched.
     """
 
-    def test_concurrent_receipt_update_waits_for_the_row_lock(self):
+    def test_concurrent_receipt_update_blocks_on_the_row_lock(self):
         user = make_user("wa-lock@example.com")
         organization = make_org("Lock Org", user)
         notification = Notification.objects.create(
@@ -1112,23 +1247,22 @@ class DeliveryStatusLockingTests(TransactionTestCase):
             event_type=EventType.TASK_ASSIGNED,
             title="Locked",
         )
+        trusted_provider_time = timezone.now()
         delivery = NotificationDelivery.objects.create(
             notification=notification,
             channel=Channel.WHATSAPP,
             provider_message_id="wamid.lock",
             provider_status="delivered",
-            provider_status_at=timezone.now(),
+            provider_status_at=trusted_provider_time,
         )
 
         outcome: dict[str, object] = {}
-        started = threading.Event()
         finished = threading.Event()
 
         def worker() -> None:
-            started.set()
             try:
                 outcome["changed"] = apply_delivery_status(
-                    "wamid.lock", "read", timestamp="1"
+                    "wamid.lock", "read", timestamp=""
                 )
             except Exception as exc:  # pragma: no cover - surfaced as a failure
                 outcome["error"] = type(exc).__name__
@@ -1145,19 +1279,35 @@ class DeliveryStatusLockingTests(TransactionTestCase):
                     )
                 )
                 thread.start()
-                self.assertTrue(started.wait(2))
+
+                deadline = time.monotonic() + 10
+                blocked = 0
+                while time.monotonic() < deadline:
+                    blocked = _sessions_waiting_for_locks()
+                    if blocked or finished.is_set():
+                        break
+                    time.sleep(0.01)
+
                 self.assertFalse(
-                    finished.wait(0.5),
-                    "a receipt update must wait for the delivery row lock",
+                    finished.is_set(),
+                    "the receipt update completed while the row was locked: "
+                    "either it took no lock or it did not reach the database",
+                )
+                self.assertGreater(
+                    blocked,
+                    0,
+                    "no session was ever reported waiting for a lock, so the "
+                    f"worker did not block on the delivery row: {_activity_snapshot()}",
                 )
         finally:
             thread.join(10)
 
         self.assertTrue(finished.wait(10))
         self.assertNotIn("error", outcome)
-        self.assertFalse(outcome["changed"])
+        self.assertTrue(outcome["changed"])
         delivery.refresh_from_db()
-        self.assertEqual(delivery.provider_status, "delivered")
+        self.assertEqual(delivery.provider_status, "read")
+        self.assertEqual(delivery.provider_status_at, trusted_provider_time)
 
 
 # --- Availability, preferences, test messages ---------------------------------

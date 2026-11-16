@@ -239,16 +239,26 @@ another is for a different number. The GET verification handshake is unaffected.
 `select_for_update()`, so concurrent or retried webhooks cannot both read the
 old receipt and then overwrite each other. Ordering rules:
 
+- `provider_status_at` holds only a timestamp the provider actually reported.
+  A missing, non-numeric, zero, negative, or out-of-range timestamp is treated
+  as *absent*; the server never substitutes its own receive time, so the two
+  clock domains are never mixed. `NULL` means "no trusted provider time known".
 - rank is `sent` < `delivered` < `read`; `failed` is terminal;
-- an event older than the stored `provider_status_at` is stale and ignored, even
-  when its rank is higher;
+- a timestamped event older than the stored provider time is stale and ignored,
+  even when its rank is higher;
+- a timestamp-less event is ordered by rank alone. It never writes
+  `provider_status_at`, so it cannot poison the stored value, and it cannot
+  block a later valid event, which is still compared against the last trusted
+  provider timestamp (or accepted when none exists);
 - equal timestamps may move the rank forward; a duplicate event is a no-op;
-- a missing, non-numeric, zero, or negative timestamp falls back to arrival
-  time, so arrival order is authoritative when the provider gave none;
-- a `failed` event at or after the recorded receipt time replaces a success and
-  is then final; an older `failed` event is treated as stale. This is the
-documented conflict rule: delivery failure is never silently discarded when it
-is the newer fact, and a late stale failure cannot erase a newer success.
+- a `failed` event at or after the recorded provider time replaces a success and
+  is then final; an older timestamped `failed` event is treated as stale. A
+  timestamp-less `failed` event is accepted by rank and leaves the trusted time
+  untouched. This is the documented conflict rule: a newer delivery failure is
+  never silently discarded, and a late stale failure cannot erase a newer
+  success;
+- provider/server clock skew does not affect ordering, because no local clock
+  reading is ever compared or stored.
 
 The delivery's own retry state (`status`, `attempts`, `next_attempt_at`) is not
 changed by a receipt; receipts record what the provider reported, while retries
