@@ -25,7 +25,9 @@ from datetime import datetime, timezone as dt_timezone
 from typing import Any
 
 from django.conf import settings
+from django.db import transaction
 from django.http import HttpRequest, HttpResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods, require_POST
 
@@ -135,32 +137,95 @@ def _verify_whatsapp_signature(request: HttpRequest) -> bool:
 
 
 def apply_delivery_status(message_id: str, status: str, *, timestamp: str = "") -> bool:
-    """Record a WhatsApp receipt once, moving only forwards. Returns changed."""
+    """Record a WhatsApp receipt under a row lock. Returns whether it changed.
+
+    Transition rules (a receipt is ordered by provider event time, and the
+    status can only move forward):
+
+    * rank is ``sent`` < ``delivered`` < ``read``; ``failed`` is terminal;
+    * a receipt older than the stored ``provider_status_at`` is stale and is
+      ignored, even when its rank is higher, so a delayed event cannot rewrite
+      a newer receipt;
+    * equal timestamps are allowed to move the rank forward, which makes a
+      duplicate event a no-op (same rank) and gives a deterministic answer when
+      two events share a second;
+    * a missing or invalid timestamp falls back to arrival time, so without a
+      usable provider time arrival order is authoritative;
+    * once ``failed`` is stored, nothing changes it. A ``failed`` event that is
+      older than an already-recorded success is treated as stale; a failure at
+      or after the recorded success time replaces it, because delivery failure
+      is the more important operational fact and must not be discarded.
+
+    The read and the write happen in one transaction with
+    ``select_for_update``: two webhooks for the same message cannot both read
+    the old status and then overwrite each other with a stale one.
+    """
     if status not in STATUS_RANK or not message_id:
         return False
-    delivery = NotificationDelivery.objects.filter(
-        provider_message_id=message_id[:128]
-    ).first()
-    if delivery is None:
-        return False
-    if delivery.provider_status == "failed":
-        return False
-    if STATUS_RANK[status] <= STATUS_RANK.get(delivery.provider_status, 0):
-        return False
 
-    delivery.provider_status = status
-    delivery.provider_status_at = _parse_timestamp(timestamp)
-    delivery.save(update_fields=["provider_status", "provider_status_at", "updated_at"])
-    return True
+    event_time = _parse_timestamp(timestamp)
+    with transaction.atomic():
+        delivery = (
+            NotificationDelivery.objects.select_for_update()
+            .filter(provider_message_id=message_id[:128])
+            .first()
+        )
+        if delivery is None:
+            return False
+        if delivery.provider_status == "failed":
+            return False
+        if (
+            delivery.provider_status_at is not None
+            and event_time < delivery.provider_status_at
+        ):
+            return False
+        if STATUS_RANK[status] <= STATUS_RANK.get(delivery.provider_status, 0):
+            return False
+
+        delivery.provider_status = status
+        delivery.provider_status_at = event_time
+        delivery.save(
+            update_fields=["provider_status", "provider_status_at", "updated_at"]
+        )
+        return True
 
 
 def _parse_timestamp(raw: str) -> datetime:
-    try:
-        return datetime.fromtimestamp(int(raw), tz=dt_timezone.utc)
-    except (TypeError, ValueError, OSError):
-        from django.utils import timezone
+    """Epoch seconds as aware UTC; missing, non-numeric or non-positive → now.
 
+    The fallback is deliberate: it makes arrival order authoritative when the
+    provider gave us no usable event time, deterministically instead of by
+    accident.
+    """
+    try:
+        value = int(str(raw))
+    except (TypeError, ValueError):
         return timezone.now()
+    if value <= 0:
+        return timezone.now()
+    try:
+        return datetime.fromtimestamp(value, tz=dt_timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return timezone.now()
+
+
+def _destination_matches(value: dict[str, Any]) -> bool:
+    """Whether this change belongs to the configured business phone number.
+
+    The configured `WHATSAPP_PHONE_NUMBER_ID` is the only authoritative value;
+    the id in the payload is untrusted input. A missing or malformed metadata
+    block, or a server with no configured id, never matches.
+    """
+    configured = str(settings.WHATSAPP_PHONE_NUMBER_ID or "").strip()
+    if not configured:
+        return False
+    metadata = value.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    phone_number_id = metadata.get("phone_number_id")
+    if isinstance(phone_number_id, bool) or not isinstance(phone_number_id, (str, int)):
+        return False
+    return str(phone_number_id).strip() == configured
 
 
 def _whatsapp_changes(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -197,6 +262,11 @@ def _reply_whatsapp(phone_number: str, text: str) -> None:
 
 def _process_whatsapp_payload(payload: dict[str, Any]) -> None:
     for value in _whatsapp_changes(payload):
+        if not _destination_matches(value):
+            # Another business number, missing metadata, or an unconfigured
+            # server: ignore the change without touching any delivery or link.
+            logger.info("whatsapp.webhook.destination_ignored")
+            continue
         statuses = value.get("statuses")
         if isinstance(statuses, list):
             for status in statuses:

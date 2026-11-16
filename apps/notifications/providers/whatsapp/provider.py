@@ -1,53 +1,52 @@
 """WhatsApp notification provider.
 
-The dispatcher knows this class only. It resolves the configured adapter once
-per instance, then hands it a normalized message. Provider selection, HTTP,
-authentication, and error classification all live in the adapter.
+The dispatcher knows this class only. Adapter selection goes through the
+authoritative registry (`providers/whatsapp/registry.py`), which is also what
+availability checks and webhook replies use, so outbound delivery and every
+other provider decision can never disagree about which provider is configured.
+
+Selection is resolved lazily, on first use, for one reason: the channel provider
+is built once by the channel registry, and a broken `WHATSAPP_PROVIDER` value
+must make *WhatsApp* unavailable rather than break in-app or Telegram delivery.
+A configuration error therefore becomes a safe `SKIPPED` outcome with a clear
+reason instead of an exception inside the dispatcher.
+
+Tests inject an adapter object; that is dependency injection, not a second
+selection path.
 """
 
 from __future__ import annotations
 
-from typing import Any
-
 from ...models import Channel, DeliveryStatus, NotificationDelivery, WhatsAppLink
 from ..base import DeliveryOutcome
 from ..sanitize import sanitize_outcome_detail
-from .meta_cloud import MetaCloudAdapter
+from .base import WhatsAppAdapter
+from .registry import WhatsAppConfigurationError, get_adapter
 
 
 class WhatsAppProvider:
     channel = Channel.WHATSAPP
 
-    def __init__(
-        self,
-        adapter: Any | None = None,
-        *,
-        phone_number_id: str | None = None,
-        access_token: str | None = None,
-        template_name: str | None = None,
-        transport: Any = None,
-    ) -> None:
-        if adapter is not None:
-            self._adapter = adapter
-        else:
-            kwargs: dict[str, Any] = {}
-            if phone_number_id is not None:
-                kwargs["phone_number_id"] = phone_number_id
-            if access_token is not None:
-                kwargs["access_token"] = access_token
-            if template_name is not None:
-                kwargs["template_name"] = template_name
-            if transport is not None:
-                kwargs["transport"] = transport
-            self._adapter = MetaCloudAdapter(**kwargs)
+    def __init__(self, adapter: WhatsAppAdapter | None = None) -> None:
+        self._adapter = adapter
+
+    def _resolve(self) -> WhatsAppAdapter:
+        """Return the injected adapter, or the configured one from the registry."""
+        if self._adapter is None:
+            self._adapter = get_adapter()
+        return self._adapter
 
     @property
-    def adapter(self) -> Any:
-        return self._adapter
+    def adapter(self) -> WhatsAppAdapter:
+        return self._resolve()
 
     def is_configured(self) -> bool:
         """Whether this deployment can *send*; webhook settings are separate."""
-        return not self._adapter.delivery_problems()
+        try:
+            adapter = self._resolve()
+        except WhatsAppConfigurationError:
+            return False
+        return not adapter.delivery_problems()
 
     def _link(self, delivery: NotificationDelivery) -> WhatsAppLink | None:
         recipient = delivery.notification.recipient
@@ -59,7 +58,14 @@ class WhatsAppProvider:
         return link
 
     def send(self, delivery: NotificationDelivery) -> DeliveryOutcome:
-        if not self.is_configured():
+        try:
+            adapter = self._resolve()
+        except WhatsAppConfigurationError:
+            # The operator selected a provider that is not implemented. Say so
+            # in the delivery row; never fall back to another provider.
+            return DeliveryOutcome.skipped("whatsapp provider is not configured")
+
+        if adapter.delivery_problems():
             return DeliveryOutcome.skipped("whatsapp credentials are not configured")
 
         link = self._link(delivery)
@@ -69,7 +75,7 @@ class WhatsAppProvider:
             )
 
         notification = delivery.notification
-        result = self._adapter.send_template(
+        result = adapter.send_template(
             phone_number=link.phone_number,
             title=notification.title[:100],
             body=notification.body[:200] or "-",

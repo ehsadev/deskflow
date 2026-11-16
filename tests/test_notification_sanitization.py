@@ -49,7 +49,7 @@ from apps.notifications.providers.sanitize import (
 )
 from apps.notifications.providers.telegram import TelegramProvider
 from apps.notifications.providers.webpush import WebPushProvider
-from apps.notifications.providers.whatsapp import WhatsAppProvider
+from apps.notifications.providers.whatsapp import MetaCloudAdapter, WhatsAppProvider
 
 from .factories import make_org, make_user
 
@@ -347,10 +347,12 @@ class WhatsAppProviderSanitizationTests(TestCase):
             return False, http_error_detail(401, body)
 
         provider = WhatsAppProvider(
-            phone_number_id="phone-123",
-            access_token=WHATSAPP_TOKEN,
-            template_name="deskflow_notification",
-            transport=transport,
+            adapter=MetaCloudAdapter(
+                phone_number_id="phone-123",
+                access_token=WHATSAPP_TOKEN,
+                template_name="deskflow_notification",
+                transport=transport,
+            )
         )
 
         outcome = provider.send(self.delivery)
@@ -365,10 +367,15 @@ class WhatsAppProviderSanitizationTests(TestCase):
             {"error": {"code": 131026, "message": "recipient not valid"}}
         ).encode()
         provider = WhatsAppProvider(
-            phone_number_id="phone-123",
-            access_token=WHATSAPP_TOKEN,
-            template_name="deskflow_notification",
-            transport=lambda *args, **kwargs: (False, http_error_detail(400, body)),
+            adapter=MetaCloudAdapter(
+                phone_number_id="phone-123",
+                access_token=WHATSAPP_TOKEN,
+                template_name="deskflow_notification",
+                transport=lambda *args, **kwargs: (
+                    False,
+                    http_error_detail(400, body),
+                ),
+            )
         )
 
         outcome = provider.send(self.delivery)

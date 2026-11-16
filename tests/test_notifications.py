@@ -21,7 +21,7 @@ from apps.notifications.models import (
 from apps.notifications.providers.base import DeliveryOutcome
 from apps.notifications.providers.http import post_json
 from apps.notifications.providers.registry import register_provider, reset_providers
-from apps.notifications.providers.whatsapp import WhatsAppProvider
+from apps.notifications.providers.whatsapp import MetaCloudAdapter, WhatsAppProvider
 from apps.notifications.services import notify
 
 from .factories import add_member, make_org, make_project, make_task, make_user
@@ -90,10 +90,12 @@ class WhatsAppProviderTests(TestCase):
             return True, "200 ok"
 
         provider = WhatsAppProvider(
-            phone_number_id="phone-123",
-            access_token="secret-whatsapp-token",
-            template_name="deskflow_notification",
-            transport=transport,
+            adapter=MetaCloudAdapter(
+                phone_number_id="phone-123",
+                access_token="secret-whatsapp-token",
+                template_name="deskflow_notification",
+                transport=transport,
+            )
         )
 
         outcome = provider.send(self.delivery)
@@ -107,9 +109,11 @@ class WhatsAppProviderTests(TestCase):
     def test_missing_credentials_skip_without_a_request(self):
         calls = []
         provider = WhatsAppProvider(
-            phone_number_id="",
-            access_token="",
-            transport=lambda *args, **kwargs: calls.append(args) or (True, "ok"),
+            adapter=MetaCloudAdapter(
+                phone_number_id="",
+                access_token="",
+                transport=lambda *args, **kwargs: calls.append(args) or (True, "ok"),
+            )
         )
 
         outcome = provider.send(self.delivery)

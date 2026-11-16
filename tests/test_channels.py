@@ -10,10 +10,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import threading
 from datetime import timedelta
 from unittest import mock
 
-from django.test import TestCase, override_settings
+from django.db import connection, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -46,14 +48,22 @@ from apps.notifications.models import (
 )
 from apps.notifications.preferences import user_has_channel
 from apps.notifications.providers.base import DeliveryOutcome
-from apps.notifications.providers.registry import register_provider, reset_providers
+from apps.notifications.dispatcher import dispatch_delivery
+from apps.notifications.providers.registry import (
+    get_provider,
+    register_provider,
+    reset_providers,
+)
 from apps.notifications.providers.whatsapp import (
     WhatsAppConfigurationError,
     WhatsAppProvider,
     WhatsAppResult,
 )
 from apps.notifications.providers.whatsapp.meta_cloud import MetaCloudAdapter
-from apps.notifications.providers.whatsapp.registry import get_adapter
+from apps.notifications.providers.whatsapp.registry import (
+    ADAPTER_FACTORIES,
+    get_adapter,
+)
 from apps.notifications.services import notify
 from apps.notifications.webhooks import apply_delivery_status
 
@@ -459,6 +469,27 @@ def whatsapp_signature(body: bytes, secret: str = "whatsapp-app-secret") -> str:
     )
 
 
+_UNSET = object()
+
+
+def whatsapp_payload(
+    *, messages=None, statuses=None, metadata=_UNSET, changes=None
+) -> dict:
+    """Build a Meta-shaped webhook body with the configured destination."""
+    if changes is None:
+        value = {}
+        if metadata is _UNSET:
+            metadata = {"phone_number_id": "phone-number-id"}
+        if metadata is not None:
+            value["metadata"] = metadata
+        if messages is not None:
+            value["messages"] = messages
+        if statuses is not None:
+            value["statuses"] = statuses
+        changes = [{"value": value}]
+    return {"object": "whatsapp_business_account", "entry": [{"changes": changes}]}
+
+
 @override_settings(**WHATSAPP_SETTINGS)
 class WhatsAppWebhookTests(TestCase):
     def setUp(self):
@@ -509,27 +540,16 @@ class WhatsAppWebhookTests(TestCase):
         _number, code = start_whatsapp_verification(self.user, self.phone)
 
         response = self.post(
-            {
-                "object": "whatsapp_business_account",
-                "entry": [
+            whatsapp_payload(
+                messages=[
                     {
-                        "changes": [
-                            {
-                                "value": {
-                                    "messages": [
-                                        {
-                                            "from": self.phone.lstrip("+"),
-                                            "id": "wamid.inbound",
-                                            "type": "text",
-                                            "text": {"body": f"CONNECT {code}"},
-                                        }
-                                    ]
-                                }
-                            }
-                        ]
+                        "from": self.phone.lstrip("+"),
+                        "id": "wamid.inbound",
+                        "type": "text",
+                        "text": {"body": f"CONNECT {code}"},
                     }
-                ],
-            }
+                ]
+            )
         )
 
         self.assertEqual(response.status_code, 200)
@@ -550,26 +570,15 @@ class WhatsAppWebhookTests(TestCase):
         with mock.patch("apps.notifications.webhooks.get_adapter") as factory:
             factory.return_value = FakeWhatsAppAdapter()
             self.post(
-                {
-                    "object": "whatsapp_business_account",
-                    "entry": [
+                whatsapp_payload(
+                    messages=[
                         {
-                            "changes": [
-                                {
-                                    "value": {
-                                        "messages": [
-                                            {
-                                                "from": self.phone.lstrip("+"),
-                                                "id": "wamid.inbound",
-                                                "text": {"body": f"CONNECT {code}"},
-                                            }
-                                        ]
-                                    }
-                                }
-                            ]
+                            "from": self.phone.lstrip("+"),
+                            "id": "wamid.inbound",
+                            "text": {"body": f"CONNECT {code}"},
                         }
-                    ],
-                }
+                    ]
+                )
             )
         self.assertEqual(WhatsAppLink.objects.filter(user=self.user).count(), 1)
 
@@ -593,6 +602,153 @@ class WhatsAppWebhookTests(TestCase):
             headers={"X-Hub-Signature-256": whatsapp_signature(body)},
         )
         self.assertEqual(response.status_code, 413)
+
+    def make_delivery(self, message_id="wamid.dest"):
+        user = make_user(f"wa-dest-{message_id}@example.com")
+        organization = make_org(f"Acme {message_id}", user)
+        notification = Notification.objects.create(
+            recipient=user,
+            organization=organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Destination check",
+        )
+        return NotificationDelivery.objects.create(
+            notification=notification,
+            channel=Channel.WHATSAPP,
+            provider_message_id=message_id,
+        )
+
+    def test_status_for_the_configured_destination_is_recorded(self):
+        delivery = self.make_delivery()
+
+        response = self.post(
+            whatsapp_payload(
+                statuses=[
+                    {
+                        "id": "wamid.dest",
+                        "status": "delivered",
+                        "timestamp": "1700000000",
+                    }
+                ]
+            )
+        )
+
+        self.assertEqual(response.status_code, 200)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.provider_status, "delivered")
+
+    def test_status_for_another_destination_is_ignored(self):
+        delivery = self.make_delivery("wamid.other-dest")
+
+        response = self.post(
+            whatsapp_payload(
+                statuses=[
+                    {
+                        "id": "wamid.other-dest",
+                        "status": "read",
+                        "timestamp": "1700000000",
+                    }
+                ],
+                metadata={"phone_number_id": "another-business-number"},
+            )
+        )
+
+        self.assertEqual(response.status_code, 200)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.provider_status, "")
+
+    @mock.patch("apps.notifications.webhooks.get_adapter")
+    def test_missing_or_malformed_metadata_is_ignored(self, adapter_factory):
+        adapter = FakeWhatsAppAdapter()
+        adapter_factory.return_value = adapter
+
+        for metadata in (
+            None,
+            "not-an-object",
+            {},
+            {"phone_number_id": None},
+            {"phone_number_id": True},
+            {"phone_number_id": ""},
+        ):
+            with self.subTest(metadata=metadata):
+                # Each subtest needs its own challenge budget.
+                WhatsAppVerification.objects.all().delete()
+                _number, code = start_whatsapp_verification(self.user, self.phone)
+                response = self.post(
+                    whatsapp_payload(
+                        messages=[
+                            {
+                                "from": self.phone.lstrip("+"),
+                                "id": "wamid.inbound",
+                                "text": {"body": f"CONNECT {code}"},
+                            }
+                        ],
+                        metadata=metadata,
+                    )
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(WhatsAppLink.objects.exists())
+
+    def test_no_configured_destination_ignores_events(self):
+        delivery = self.make_delivery("wamid.no-config")
+
+        with override_settings(WHATSAPP_PHONE_NUMBER_ID=""):
+            response = self.post(
+                whatsapp_payload(
+                    statuses=[
+                        {
+                            "id": "wamid.no-config",
+                            "status": "delivered",
+                            "timestamp": "1700000000",
+                        }
+                    ]
+                )
+            )
+
+        self.assertEqual(response.status_code, 200)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.provider_status, "")
+
+    @mock.patch("apps.notifications.webhooks.get_adapter")
+    def test_multiple_changes_only_the_matching_destination_is_processed(
+        self, adapter_factory
+    ):
+        adapter_factory.return_value = FakeWhatsAppAdapter()
+        _number, code = start_whatsapp_verification(self.user, self.phone)
+
+        response = self.post(
+            whatsapp_payload(
+                changes=[
+                    {
+                        "value": {
+                            "metadata": {"phone_number_id": "wrong-number-id"},
+                            "messages": [
+                                {
+                                    "from": self.phone.lstrip("+"),
+                                    "id": "wamid.inbound",
+                                    "text": {"body": f"CONNECT {code}"},
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "value": {
+                            "metadata": {"phone_number_id": "phone-number-id"},
+                            "messages": [
+                                {
+                                    "from": self.phone.lstrip("+"),
+                                    "id": "wamid.inbound",
+                                    "text": {"body": f"CONNECT {code}"},
+                                }
+                            ],
+                        }
+                    },
+                ]
+            )
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(WhatsAppLink.objects.get(user=self.user).is_verified)
 
 
 @override_settings(**WHATSAPP_SETTINGS)
@@ -636,6 +792,88 @@ class DeliveryReceiptTests(TestCase):
 
     def test_unknown_message_id_is_ignored(self):
         self.assertFalse(apply_delivery_status("wamid.unknown", "delivered"))
+
+    def test_provider_timestamps_order_receipts(self):
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "sent", timestamp="1700000100")
+        )
+        # Older than the stored receipt: stale, even though the rank is higher.
+        self.assertFalse(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="1700000050")
+        )
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="1700000200")
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "delivered")
+        self.assertEqual(int(self.delivery.provider_status_at.timestamp()), 1700000200)
+
+    def test_higher_rank_with_an_older_timestamp_is_stale(self):
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "read", timestamp="1700000300")
+        )
+        self.assertFalse(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="1700000200")
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "read")
+
+    def test_stale_failure_does_not_overwrite_a_newer_receipt(self):
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="1700000200")
+        )
+        self.assertFalse(
+            apply_delivery_status("wamid.abc", "failed", timestamp="1700000100")
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "delivered")
+
+    def test_failure_at_or_after_the_latest_receipt_is_recorded_and_terminal(self):
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="1700000200")
+        )
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "failed", timestamp="1700000300")
+        )
+        # A later success cannot clear a recorded failure.
+        self.assertFalse(
+            apply_delivery_status("wamid.abc", "read", timestamp="1700000400")
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "failed")
+
+    def test_equal_timestamps_move_rank_forward_but_are_idempotent(self):
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "sent", timestamp="1700000300")
+        )
+        self.assertTrue(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="1700000300")
+        )
+        self.assertFalse(
+            apply_delivery_status("wamid.abc", "delivered", timestamp="1700000300")
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.provider_status, "delivered")
+
+    def test_invalid_or_missing_timestamps_fall_back_to_arrival_order(self):
+        for timestamp in ("", "not-a-number", "0", "-5", "9" * 40):
+            with self.subTest(timestamp=timestamp):
+                self.delivery.provider_status = ""
+                self.delivery.provider_status_at = None
+                self.delivery.save(
+                    update_fields=["provider_status", "provider_status_at"]
+                )
+
+                self.assertTrue(
+                    apply_delivery_status("wamid.abc", "delivered", timestamp=timestamp)
+                )
+                self.delivery.refresh_from_db()
+                self.assertIsNotNone(self.delivery.provider_status_at)
 
 
 # --- Provider and adapter -----------------------------------------------------
@@ -762,6 +1000,164 @@ class WhatsAppDispatcherProviderTests(TestCase):
         outcome = WhatsAppProvider(adapter=adapter).send(self.delivery)
         self.assertEqual(outcome.status, DeliveryStatus.FAILED)
         self.assertFalse(outcome.retryable)
+
+
+@override_settings(**WHATSAPP_SETTINGS)
+class WhatsAppOutboundRegistryTests(TestCase):
+    """Outbound delivery must select its adapter from the same registry as
+    availability and webhooks; a configured non-default adapter must be used."""
+
+    def setUp(self):
+        self.user = make_user("wa-registry@example.com")
+        self.organization = make_org("Registry Org", self.user)
+        WhatsAppLink.objects.create(
+            user=self.user,
+            phone_number="+14155550123",
+            is_verified=True,
+            opted_in_at=timezone.now(),
+        )
+        self.notification = Notification.objects.create(
+            recipient=self.user,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Registry",
+            body="Delivery",
+        )
+        self.delivery = NotificationDelivery.objects.create(
+            notification=self.notification, channel=Channel.WHATSAPP
+        )
+
+    def tearDown(self):
+        reset_providers()
+
+    def test_dispatcher_delivers_through_the_configured_registry_adapter(self):
+        adapter = FakeWhatsAppAdapter(
+            WhatsAppResult("sent", "ok", message_id="wamid.registry")
+        )
+
+        with (
+            mock.patch.dict(ADAPTER_FACTORIES, {"fake": lambda: adapter}),
+            override_settings(WHATSAPP_PROVIDER="fake"),
+        ):
+            reset_providers()
+            dispatch_delivery(self.delivery.pk)
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.status, DeliveryStatus.SENT)
+        self.assertEqual(self.delivery.provider_message_id, "wamid.registry")
+        self.assertEqual(adapter.template_calls[0][0], "+14155550123")
+
+    def test_provider_resolves_the_configured_adapter_from_the_registry(self):
+        adapter = FakeWhatsAppAdapter()
+
+        with (
+            mock.patch.dict(ADAPTER_FACTORIES, {"fake": lambda: adapter}),
+            override_settings(WHATSAPP_PROVIDER="fake"),
+        ):
+            provider = WhatsAppProvider()
+            self.assertIs(provider.adapter, adapter)
+            outcome = provider.send(self.delivery)
+
+        self.assertEqual(outcome.status, DeliveryStatus.SENT)
+        self.assertTrue(adapter.template_calls)
+
+    def test_injected_adapter_still_overrides_selection(self):
+        injected = FakeWhatsAppAdapter()
+        provider = WhatsAppProvider(adapter=injected)
+
+        with override_settings(WHATSAPP_PROVIDER="not_a_provider"):
+            outcome = provider.send(self.delivery)
+
+        self.assertEqual(outcome.status, DeliveryStatus.SENT)
+        self.assertEqual(provider.adapter, injected)
+
+    def test_unsupported_provider_is_skipped_without_breaking_other_channels(self):
+        with override_settings(WHATSAPP_PROVIDER="not_a_provider"):
+            reset_providers()
+            whatsapp = get_provider(Channel.WHATSAPP)
+            # Building every provider must not raise for the broken selection.
+            telegram = get_provider(Channel.TELEGRAM)
+            outcome = whatsapp.send(self.delivery)
+            configured = whatsapp.is_configured()
+            availability = channel_availability(Channel.WHATSAPP)
+
+        self.assertEqual(outcome.status, DeliveryStatus.SKIPPED)
+        self.assertIn("provider is not configured", outcome.detail)
+        self.assertFalse(configured)
+        self.assertIsNotNone(telegram)
+        self.assertFalse(availability.available)
+        self.assertIn("Unknown WhatsApp provider", availability.reason)
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.status, DeliveryStatus.PENDING)
+
+    def test_meta_cloud_remains_the_default_adapter(self):
+        self.assertIsInstance(WhatsAppProvider().adapter, MetaCloudAdapter)
+
+
+class DeliveryStatusLockingTests(TransactionTestCase):
+    """The receipt read and write must hold a row lock.
+
+    A concurrent webhook is executed in a second connection. While the main
+    transaction holds `select_for_update` on the delivery row, the worker cannot
+    finish; after release it must observe the stored receipt and reject its
+    stale event rather than overwrite it.
+    """
+
+    def test_concurrent_receipt_update_waits_for_the_row_lock(self):
+        user = make_user("wa-lock@example.com")
+        organization = make_org("Lock Org", user)
+        notification = Notification.objects.create(
+            recipient=user,
+            organization=organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Locked",
+        )
+        delivery = NotificationDelivery.objects.create(
+            notification=notification,
+            channel=Channel.WHATSAPP,
+            provider_message_id="wamid.lock",
+            provider_status="delivered",
+            provider_status_at=timezone.now(),
+        )
+
+        outcome: dict[str, object] = {}
+        started = threading.Event()
+        finished = threading.Event()
+
+        def worker() -> None:
+            started.set()
+            try:
+                outcome["changed"] = apply_delivery_status(
+                    "wamid.lock", "read", timestamp="1"
+                )
+            except Exception as exc:  # pragma: no cover - surfaced as a failure
+                outcome["error"] = type(exc).__name__
+            finally:
+                connection.close()
+                finished.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        try:
+            with transaction.atomic():
+                list(
+                    NotificationDelivery.objects.select_for_update().filter(
+                        pk=delivery.pk
+                    )
+                )
+                thread.start()
+                self.assertTrue(started.wait(2))
+                self.assertFalse(
+                    finished.wait(0.5),
+                    "a receipt update must wait for the delivery row lock",
+                )
+        finally:
+            thread.join(10)
+
+        self.assertTrue(finished.wait(10))
+        self.assertNotIn("error", outcome)
+        self.assertFalse(outcome["changed"])
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.provider_status, "delivered")
 
 
 # --- Availability, preferences, test messages ---------------------------------

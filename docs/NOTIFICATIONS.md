@@ -171,6 +171,13 @@ name raises `WhatsAppConfigurationError` and the channel becomes unavailable.
 There is no fallback. Adding a provider means adding an adapter and its factory;
 no domain code changes.
 
+Outbound delivery resolves its adapter through that same registry: the channel
+provider holds no provider-specific code and no default adapter. Resolution is
+lazy so a broken `WHATSAPP_PROVIDER` value makes WhatsApp `SKIPPED`
+(`whatsapp provider is not configured`) instead of raising inside the dispatcher
+for every channel. Tests inject an adapter object or register a factory in the
+registry; both paths exercise the production code.
+
 **Implemented adapter: `meta_cloud`** — the documented WhatsApp Business Cloud
 API. `POST https://graph.facebook.com/v21.0/<phone_number_id>/messages` using a
 pre-approved **template** (`WHATSAPP_TEMPLATE_NAME`, two body parameters) and
@@ -219,10 +226,33 @@ The GET handshake requires the configured verify token and returns the
 challenge as `text/plain`. POSTs without a valid signature get 403, bodies over
 512 KiB get 413, unknown objects are ignored with 200.
 
+**Destination validation**: every POSTed change must carry
+`metadata.phone_number_id` equal to the configured `WHATSAPP_PHONE_NUMBER_ID`.
+A missing or malformed metadata block, another business number, or an
+unconfigured server is ignored with `200` and a fixed log marker; no delivery,
+link, or challenge is touched. A payload may contain several entries/changes —
+each is validated independently, so a legitimate change is still processed when
+another is for a different number. The GET verification handshake is unaffected.
+
 **Delivery receipts**: statuses (`sent`, `delivered`, `read`, `failed`) update
-`provider_status` only when they move forward, so duplicated or out-of-order
-webhooks are idempotent and `failed` is terminal. The delivery's own retry
-state is not changed by a receipt.
+`provider_status` inside a transaction that locks the delivery row with
+`select_for_update()`, so concurrent or retried webhooks cannot both read the
+old receipt and then overwrite each other. Ordering rules:
+
+- rank is `sent` < `delivered` < `read`; `failed` is terminal;
+- an event older than the stored `provider_status_at` is stale and ignored, even
+  when its rank is higher;
+- equal timestamps may move the rank forward; a duplicate event is a no-op;
+- a missing, non-numeric, zero, or negative timestamp falls back to arrival
+  time, so arrival order is authoritative when the provider gave none;
+- a `failed` event at or after the recorded receipt time replaces a success and
+  is then final; an older `failed` event is treated as stale. This is the
+documented conflict rule: delivery failure is never silently discarded when it
+is the newer fact, and a late stale failure cannot erase a newer success.
+
+The delivery's own retry state (`status`, `attempts`, `next_attempt_at`) is not
+changed by a receipt; receipts record what the provider reported, while retries
+remain the dispatcher's decision.
 
 ### Test messages
 
