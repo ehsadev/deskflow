@@ -266,3 +266,111 @@ class ApiProjectCreationTests(TestCase):
                 organization=organization, name="Rolled back"
             ).exists()
         )
+
+
+class ApiTaskAssignmentTests(TestCase):
+    """The API must accept exactly the assignees the HTML workflow accepts."""
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.task = make_task(
+            self.organization, self.project, self.owner, title="Assign me"
+        )
+
+        self.member = make_user("member@example.com")
+        add_member(self.organization, self.member)
+
+        self.inactive = make_user("inactive@example.com")
+        inactive_membership = add_member(self.organization, self.inactive)
+        inactive_membership.is_active = False
+        inactive_membership.save(update_fields=["is_active"])
+
+        self.outsider = make_user("outsider@example.com")
+        self.other_organization = make_org("Other", self.outsider)
+
+    def assign_url(self):
+        return reverse(
+            "api-v1:task-assign",
+            kwargs={"org_slug": self.organization.slug, "pk": self.task.pk},
+        )
+
+    def assign(self, assignee_id):
+        return self.client.post(
+            self.assign_url(),
+            {"assignee_id": assignee_id},
+            content_type="application/json",
+        )
+
+    def test_active_member_can_be_assigned(self):
+        self.client.force_login(self.owner)
+
+        response = self.assign(str(self.member.pk))
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["assignee"]["id"], str(self.member.pk))
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.assignee, self.member)
+
+    def test_inactive_member_is_rejected(self):
+        self.client.force_login(self.owner)
+
+        response = self.assign(str(self.inactive.pk))
+
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("inactive@example.com", response.content.decode())
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.assignee)
+
+    def test_member_of_another_organization_is_rejected(self):
+        self.client.force_login(self.owner)
+
+        response = self.assign(str(self.outsider.pk))
+
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("outsider@example.com", response.content.decode())
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.assignee)
+
+    def test_unknown_user_is_rejected(self):
+        self.client.force_login(self.owner)
+
+        response = self.assign("00000000-0000-0000-0000-000000000000")
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_anonymous_caller_is_denied(self):
+        response = self.assign(str(self.member.pk))
+
+        self.assertIn(response.status_code, (401, 403))
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.assignee)
+
+    def test_non_member_caller_is_forbidden(self):
+        self.client.force_login(self.outsider)
+
+        response = self.assign(str(self.member.pk))
+
+        self.assertEqual(response.status_code, 403)
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.assignee)
+
+    def test_self_assignment_is_allowed(self):
+        self.client.force_login(self.owner)
+
+        response = self.assign(str(self.owner.pk))
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.assignee, self.owner)
+
+    def test_null_clears_the_assignee(self):
+        self.client.force_login(self.owner)
+        self.assign(str(self.member.pk))
+
+        response = self.assign(None)
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.assignee)

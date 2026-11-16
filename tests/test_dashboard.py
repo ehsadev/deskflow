@@ -13,6 +13,7 @@ from django.urls import reverse
 
 from apps.organizations.middleware import SESSION_KEY
 from apps.tasks.models import Task, TaskStatus
+from apps.tasks.services import create_task
 
 from .factories import add_member, make_org, make_project, make_task, make_user
 
@@ -182,3 +183,92 @@ class DashboardTaskCountTests(TestCase):
         self.assertTrue(listed)
         self.assertFalse(listed & set(CLOSED_STATUSES))
         self.assertIn(TaskStatus.BACKLOG, listed)
+
+
+class DashboardTaskOrderingTests(TestCase):
+    """`my_tasks` is ordered urgent → high → medium → low, then by due date."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = make_user("owner@example.com")
+        cls.organization = make_org("Acme", cls.owner)
+        cls.assignee = make_user("assignee@example.com")
+        add_member(cls.organization, cls.assignee)
+        cls.project = make_project(cls.organization, cls.owner)
+
+    def login(self):
+        self.client.force_login(self.assignee)
+        session = self.client.session
+        session[SESSION_KEY] = str(self.organization.pk)
+        session.save()
+
+    def place(self, title, priority, *, assignee=None, due_date=None):
+        return create_task(
+            organization=self.organization,
+            project=self.project,
+            title=title,
+            priority=priority,
+            assignee=assignee or self.assignee,
+            due_date=due_date,
+            actor=self.owner,
+        )
+
+    def listed_titles(self):
+        self.login()
+        response = self.client.get(reverse("dashboard:index"))
+        self.assertEqual(response.status_code, 200)
+        return [task.title for task in response.context["my_tasks"]]
+
+    def test_priorities_are_ordered_from_urgent_to_low(self):
+        # Created in a deliberately unhelpful order; alphabetical ordering of
+        # the stored strings would put high first and urgent last.
+        self.place("medium-task", "medium")
+        self.place("urgent-task", "urgent")
+        self.place("low-task", "low")
+        self.place("high-task", "high")
+
+        self.assertEqual(
+            self.listed_titles(),
+            ["urgent-task", "high-task", "medium-task", "low-task"],
+        )
+
+    def test_priority_groups_are_secondary_sorted_by_due_date(self):
+        from datetime import date
+
+        self.place("urgent-nodate", "urgent")
+        self.place("urgent-later", "urgent", due_date=date(2026, 12, 3))
+        self.place("urgent-sooner", "urgent", due_date=date(2026, 12, 1))
+        self.place("high-task", "high")  # must still come after every urgent task
+
+        self.assertEqual(
+            self.listed_titles(),
+            ["urgent-sooner", "urgent-later", "urgent-nodate", "high-task"],
+        )
+
+    def test_only_partially_populated_priorities_still_order(self):
+        self.place("low-task", "low")
+        self.place("urgent-task", "urgent")
+
+        self.assertEqual(self.listed_titles(), ["urgent-task", "low-task"])
+
+    def test_other_assignees_and_other_tenants_are_excluded(self):
+        teammate = make_user("teammate@example.com")
+        add_member(self.organization, teammate)
+        self.place("mine", "medium")
+        self.place("not-mine", "urgent", assignee=teammate)
+
+        other_owner = make_user("other@example.com")
+        other_org = make_org("Other", other_owner)
+        other_project = make_project(other_org, other_owner)
+        create_task(
+            organization=other_org,
+            project=other_project,
+            title="foreign",
+            priority="urgent",
+            actor=other_owner,
+        )
+
+        self.assertEqual(self.listed_titles(), ["mine"])
+
+    def test_empty_task_list_renders(self):
+        self.assertEqual(self.listed_titles(), [])
