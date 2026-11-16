@@ -8,12 +8,34 @@ from django.http import HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
-from apps.organizations.models import Membership
 from apps.organizations.permissions import organization_required, require_role
-from apps.organizations.roles import Role
+from apps.organizations.roles import Role, role_at_least
 
 from .forms import TeamForm, TeamMemberForm, TeamMembershipRoleForm
 from .models import Team, TeamMembership, TeamRole
+
+
+def can_manage_team(request: HttpRequest, team: Team) -> bool:
+    """Whether the caller may manage this specific team's membership.
+
+    Organization administrators manage every team in their organization; a
+    team manager manages only the team where they hold that role. This is the
+    single predicate behind both the rendered controls and the endpoints, so
+    the two cannot disagree. It never grants organization-wide powers.
+    """
+    if role_at_least(request.membership.role, Role.ADMIN):
+        return True
+    return TeamMembership.objects.filter(
+        team=team,
+        user=request.user,
+        role=TeamRole.MANAGER,
+    ).exists()
+
+
+def require_team_manager(request: HttpRequest, team: Team) -> None:
+    """Reject callers who cannot manage this team (403, never a redirect)."""
+    if not can_manage_team(request, team):
+        raise PermissionDenied("Your role does not allow managing this team.")
 
 
 @organization_required
@@ -56,11 +78,6 @@ def _get_team(request: HttpRequest, pk) -> Team:
 def team_detail(request: HttpRequest, pk) -> HttpResponse:
     team = _get_team(request, pk)
     memberships = team.memberships.select_related("user").order_by("user__email")
-    is_manager = request.membership.role in (Role.OWNER, Role.ADMIN) or (
-        TeamMembership.objects.filter(
-            team=team, user=request.user, role=TeamRole.MANAGER
-        ).exists()
-    )
     return render(
         request,
         "teams/team_detail.html",
@@ -68,7 +85,7 @@ def team_detail(request: HttpRequest, pk) -> HttpResponse:
             "team": team,
             "memberships": memberships,
             "member_form": TeamMemberForm(team=team),
-            "can_manage": is_manager,
+            "can_manage": can_manage_team(request, team),
         },
     )
 
@@ -77,7 +94,7 @@ def team_detail(request: HttpRequest, pk) -> HttpResponse:
 @require_POST
 def team_add_member(request: HttpRequest, pk) -> HttpResponse:
     team = _get_team(request, pk)
-    require_role(request.membership, Role.ADMIN)
+    require_team_manager(request, team)
     form = TeamMemberForm(request.POST, team=team)
     if form.is_valid():
         membership = TeamMembership(
@@ -101,7 +118,7 @@ def team_add_member(request: HttpRequest, pk) -> HttpResponse:
 @require_POST
 def team_update_member(request: HttpRequest, pk, membership_id) -> HttpResponse:
     team = _get_team(request, pk)
-    require_role(request.membership, Role.ADMIN)
+    require_team_manager(request, team)
     membership = get_object_or_404(TeamMembership, pk=membership_id, team=team)
     form = TeamMembershipRoleForm(request.POST, instance=membership)
     if form.is_valid():
@@ -116,7 +133,7 @@ def team_update_member(request: HttpRequest, pk, membership_id) -> HttpResponse:
 @require_POST
 def team_remove_member(request: HttpRequest, pk, membership_id) -> HttpResponse:
     team = _get_team(request, pk)
-    require_role(request.membership, Role.ADMIN)
+    require_team_manager(request, team)
     membership = get_object_or_404(TeamMembership, pk=membership_id, team=team)
     membership.delete()
     messages.success(request, "Team member removed.")

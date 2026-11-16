@@ -14,7 +14,7 @@ from apps.organizations.permissions import organization_required
 
 from .forms import TicketFilterForm, TicketForm
 from .models import Ticket, TicketStatus
-from .services import change_ticket_status, create_ticket
+from .services import assign_ticket, change_ticket_status, create_ticket
 from .transitions import allowed_targets
 
 
@@ -45,7 +45,12 @@ def ticket_list(request: HttpRequest) -> HttpResponse:
     return render(
         request,
         "tickets/ticket_list.html",
-        {"page_obj": page, "tickets": page.object_list, "filter_form": filter_form},
+        {
+            "page_obj": page,
+            "tickets": page.object_list,
+            "filter_form": filter_form,
+            "pagination_query": _pagination_query(request),
+        },
     )
 
 
@@ -74,6 +79,19 @@ def ticket_create(request: HttpRequest) -> HttpResponse:
     else:
         form = TicketForm(organization=request.organization)
     return render(request, "tickets/ticket_form.html", {"form": form})
+
+
+def _pagination_query(request: HttpRequest) -> str:
+    """The active filters as a query string, with any page value removed.
+
+    Paging must not silently drop the filters that produced the list. Copying
+    the query string and popping ``page`` replaces the page number instead of
+    appending a second one, and keeps every other parameter out of the
+    application's hands.
+    """
+    query = request.GET.copy()
+    query.pop("page", None)
+    return query.urlencode()
 
 
 def _get_ticket(request: HttpRequest, pk) -> Ticket:
@@ -142,19 +160,21 @@ def ticket_change_status(request: HttpRequest, pk) -> HttpResponse:
 def ticket_assign(request: HttpRequest, pk) -> HttpResponse:
     ticket = _get_ticket(request, pk)
     assignee_id = request.POST.get("assignee") or None
+    assignee = None
     if assignee_id:
-        ticket.assignee = get_object_or_404(
+        assignee = get_object_or_404(
             User.objects.filter(
                 memberships__organization=request.organization,
                 memberships__is_active=True,
             ),
             pk=assignee_id,
         )
+    try:
+        assign_ticket(ticket=ticket, assignee=assignee, actor=request.user)
+    except ValidationError as exc:
+        messages.error(request, "; ".join(exc.messages))
     else:
-        ticket.assignee = None
-    ticket.full_clean()
-    ticket.save(update_fields=["assignee", "updated_at"])
-    messages.success(request, "Assignment updated.")
+        messages.success(request, "Assignment updated.")
     return redirect("tickets:detail", pk=ticket.pk)
 
 

@@ -17,7 +17,7 @@ from apps.accounts.models import User
 from apps.activity.models import ActivityVerb
 from apps.activity.services import record_activity
 from apps.notifications import events as notification_events
-from apps.organizations.models import Organization
+from apps.organizations.models import Membership, Organization
 
 from .models import Ticket, TicketStatus
 from .transitions import can_transition
@@ -63,6 +63,48 @@ def create_ticket(
     )
     notification_events.ticket_created(ticket=ticket)
     return ticket
+
+
+@transaction.atomic
+def assign_ticket(*, ticket: Ticket, assignee: User | None, actor: User) -> Ticket:
+    """Set or clear the assignee, recording the change and notifying them.
+
+    Only an active member of the ticket's organization can be assigned. The
+    comparison happens under a row lock and against the stored value, so a
+    repeated submission is a no-op rather than a second ledger entry.
+    """
+    locked = Ticket.objects.select_for_update().get(pk=ticket.pk)
+    new_assignee_id = assignee.pk if assignee is not None else None
+
+    if new_assignee_id is not None and not (
+        Membership.objects.active()
+        .filter(organization=locked.organization, user_id=new_assignee_id)
+        .exists()
+    ):
+        raise ValidationError(
+            "The assignee must be an active member of the organization."
+        )
+
+    if locked.assignee_id == new_assignee_id:
+        return locked
+
+    locked.assignee = assignee
+    locked.full_clean()
+    locked.save(update_fields=["assignee", "updated_at"])
+
+    target = assignee.display_name if assignee is not None else "nobody"
+    record_activity(
+        organization=locked.organization,
+        actor=actor,
+        verb=ActivityVerb.ASSIGNED,
+        summary=f"{actor.display_name} assigned ticket #{locked.number} to {target}",
+        ticket=locked,
+        metadata={"assignee_id": str(assignee.pk) if assignee is not None else None},
+    )
+    if assignee is not None:
+        # `notify()` already suppresses self-notification, so no extra check.
+        notification_events.ticket_assigned(ticket=locked, actor=actor)
+    return locked
 
 
 @transaction.atomic

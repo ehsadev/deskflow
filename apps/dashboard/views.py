@@ -10,7 +10,7 @@ regardless of data volume.
 
 from __future__ import annotations
 
-from django.db.models import Count, Q
+from django.db.models import Case, Count, F, IntegerField, Q, Value, When
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -21,6 +21,7 @@ from apps.tasks.models import (
     CLOSED_TASK_STATUSES,
     OPEN_TASK_STATUSES,
     Task,
+    TaskPriority,
     TaskStatus,
 )
 from apps.tickets.models import Ticket, TicketStatus
@@ -33,6 +34,18 @@ OPEN_TICKET_STATUSES = (
     TicketStatus.OPEN,
     TicketStatus.IN_PROGRESS,
     TicketStatus.WAITING_ON_REQUESTER,
+)
+
+# Priority is stored as text, so descending alphabetical order would put
+# "urgent" first by accident and "high" last. This ranks the declared order in
+# the database instead, keeping the personal task list sorted by what matters.
+PRIORITY_RANK = Case(
+    When(priority=TaskPriority.URGENT, then=Value(0)),
+    When(priority=TaskPriority.HIGH, then=Value(1)),
+    When(priority=TaskPriority.MEDIUM, then=Value(2)),
+    When(priority=TaskPriority.LOW, then=Value(3)),
+    default=Value(4),
+    output_field=IntegerField(),
 )
 
 
@@ -98,8 +111,13 @@ def index(request: HttpRequest) -> HttpResponse:
         "overdue_tasks": overdue_tasks.select_related("project").order_by("due_date")[
             :10
         ],
-        "my_tasks": my_open_tasks.select_related("project").order_by(
-            "due_date", "-priority"
+        "my_tasks": my_open_tasks.select_related("project")
+        .annotate(priority_rank=PRIORITY_RANK)
+        .order_by(
+            "priority_rank",
+            F("due_date").asc(nulls_last=True),
+            "created_at",
+            "pk",
         )[:10],
         "my_ticket_list": my_open_tickets.select_related("requester").order_by(
             "-created_at"

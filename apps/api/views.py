@@ -222,8 +222,13 @@ class TaskViewSet(OrganizationScopedViewSet):
         assignee_id = request.data.get("assignee_id")
         assignee = None
         if assignee_id is not None:
+            # Mirrors the HTML assignment rule: inactive memberships and other
+            # organizations are indistinguishable from an unknown user (404).
             assignee = get_object_or_404(
-                User, pk=assignee_id, memberships__organization=self.get_organization()
+                User,
+                pk=assignee_id,
+                memberships__organization=self.get_organization(),
+                memberships__is_active=True,
             )
         task = assign_task(task=task, assignee=assignee, actor=request.user)
         return Response(self.get_serializer(task).data)

@@ -59,11 +59,11 @@
 
 <div class="pagination">
   {% if page_obj.has_previous %}
-    <a class="btn btn-sm" href="?page={{ page_obj.previous_page_number }}">Previous</a>
+    <a class="btn btn-sm" href="?{% if pagination_query %}{{ pagination_query }}&amp;{% endif %}page={{ page_obj.previous_page_number }}">Previous</a>
   {% endif %}
   <span class="muted small">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} · {{ page_obj.paginator.count }} tickets</span>
   {% if page_obj.has_next %}
-    <a class="btn btn-sm" href="?page={{ page_obj.next_page_number }}">Next</a>
+    <a class="btn btn-sm" href="?{% if pagination_query %}{{ pagination_query }}&amp;{% endif %}page={{ page_obj.next_page_number }}">Next</a>
   {% endif %}
 </div>
 {% endblock %}

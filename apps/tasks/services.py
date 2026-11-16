@@ -14,6 +14,7 @@ from apps.accounts.models import User
 from apps.activity.models import ActivityVerb
 from apps.activity.services import record_activity
 from apps.notifications import events as notification_events
+from apps.organizations.models import Membership
 
 from .models import Task, TaskStatus
 from .transitions import can_transition
@@ -111,6 +112,18 @@ def change_task_status(*, task: Task, new_status: str, actor: User) -> Task:
 @transaction.atomic
 def assign_task(*, task: Task, assignee: User | None, actor: User) -> Task:
     locked = Task.objects.select_for_update().get(pk=task.pk)
+
+    # The business rule lives here, not only in the callers: whoever invokes
+    # this service gets the same answer as the HTML form and the API.
+    if assignee is not None and not (
+        Membership.objects.active()
+        .filter(organization=locked.organization, user_id=assignee.pk)
+        .exists()
+    ):
+        raise ValidationError(
+            "The assignee must be an active member of the organization."
+        )
+
     locked.assignee = assignee
     locked.full_clean()
     locked.save(update_fields=["assignee", "updated_at"])
