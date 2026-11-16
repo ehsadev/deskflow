@@ -178,11 +178,26 @@ Notes:
 2. Implement `is_configured()` and `send()` in a provider under
    `apps/notifications/providers/`.
 3. Register it in `providers/registry.py`.
-4. Add a delivery-eligibility rule in `notifications/preferences.py`
-   (`user_has_channel`).
-5. Test with a fake provider — never with a live network call.
+4. Add its availability rule in `notifications/availability.py` so the UI and
+   the outbox agree, and its destination rule in
+   `notifications/preferences.py` (`user_has_channel`).
+5. Add a connection flow (single-use token, webhook verification) rather than
+   accepting an identifier from a form.
+6. Test with a fake provider — never with a live network call.
 
 Nothing in `tasks`, `tickets`, or `activity` changes.
+
+### Adding a WhatsApp provider
+
+Implement the adapter protocol in `providers/whatsapp/base.py`, add its factory
+to `providers/whatsapp/registry.py`, and select it with
+`WHATSAPP_PROVIDER`. An unknown or misconfigured name makes the channel
+unavailable; there is deliberately no fallback. Provider-specific HTTP,
+payloads, and error codes stay inside the adapter.
+
+Webhook endpoints need a public HTTPS URL. They are authenticated by the
+provider (Telegram's secret header, Meta's HMAC signature), never by a session,
+and must remain reachable while the dispatcher runs elsewhere.
 
 ## Useful checks before committing
 

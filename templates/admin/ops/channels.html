@@ -1,0 +1,90 @@
+{% extends "admin/ops/base.html" %}
+
+{% block crumbs %}&rsaquo; Channel health{% endblock %}
+
+{% block ops_content %}
+<p class="ops-hint">
+  Configuration is shown as a status only. Credentials, webhook secrets, phone
+  numbers and provider payloads are never rendered here.
+</p>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Channels</caption>
+    <thead>
+      <tr>
+        <th scope="col">Channel</th>
+        <th scope="col">Enabled</th>
+        <th scope="col">Configured</th>
+        <th scope="col">Detail</th>
+        <th scope="col" class="num">Connected users</th>
+        <th scope="col" class="num">Pending</th>
+        <th scope="col" class="num">Sent</th>
+        <th scope="col" class="num">Failed</th>
+        <th scope="col" class="num">Skipped</th>
+        <th scope="col">Last successful delivery</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in channels %}
+        <tr>
+          <td>{{ row.label }}</td>
+          <td>{{ row.availability.enabled|yesno:"yes,no" }}</td>
+          <td>{{ row.availability.configured|yesno:"yes,no" }}</td>
+          <td>
+            {% if row.availability.available %}
+              <span>available</span>
+            {% else %}
+              <span class="ops-muted">{{ row.availability.reason|default:"unavailable" }}</span>
+            {% endif %}
+          </td>
+          <td class="num">{{ row.connected }}</td>
+          <td class="num">{{ row.pending }}</td>
+          <td class="num">{{ row.sent }}</td>
+          <td class="num">{{ row.failed }}</td>
+          <td class="num">{{ row.skipped }}</td>
+          <td>
+            {% if row.last_success %}{{ row.last_success|date:"Y-m-d H:i" }}{% else %}<span class="ops-muted">&mdash;</span>{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="ops-hint">
+    WhatsApp provider: <strong>{{ whatsapp_provider|default:"not selected" }}</strong>.
+    Deliveries pending after at least one attempt: <strong>{{ retry_pending }}</strong>.
+  </p>
+</section>
+
+<section class="ops-section">
+  <table class="ops-table">
+    <caption>Recent terminal failures</caption>
+    <thead>
+      <tr>
+        <th scope="col">Updated</th>
+        <th scope="col">Channel</th>
+        <th scope="col">Recipient</th>
+        <th scope="col" class="num">Attempts</th>
+        <th scope="col">Error category</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for delivery in recent_failures %}
+        <tr>
+          <td>{{ delivery.updated_at|date:"Y-m-d H:i" }}</td>
+          <td>{{ delivery.get_channel_display }}</td>
+          <td>{{ delivery.notification.recipient.email }}</td>
+          <td class="num">{{ delivery.attempts }} / {{ delivery.max_attempts }}</td>
+          <td>{{ delivery.last_error|truncatechars:100|default:"unknown" }}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="5" class="ops-empty">No terminal failures recorded.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="ops-hint">
+    Terminal failures can be requeued from
+    <a href="{% url 'admin:notifications_notificationdelivery_changelist' %}">Notification deliveries</a>.
+  </p>
+</section>
+{% endblock %}

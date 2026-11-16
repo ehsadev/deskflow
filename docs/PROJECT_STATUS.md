@@ -28,7 +28,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **387 tests, OK** in 363.498 s (PostgreSQL 17) |
+| Test suite | `manage.py test tests` | **498 tests, OK** in 470.822 s (PostgreSQL 17) |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
@@ -128,6 +128,17 @@ with an event × channel matrix; in-app delivery; bounded retry with exponential
 backoff; idempotency constraint; dispatcher command; recipients scoped to the
 owning user.
 
+Telegram and WhatsApp are now end-to-end connection workflows rather than
+provider stubs: availability is derived from operator configuration, Telegram
+linking uses a single-use hashed token completed by the bot webhook, WhatsApp
+numbers are verified by an inbound code signed by the provider with recorded
+opt-in/opt-out, both webhooks are authenticated and idempotent, delivery receipts
+are tracked monotonically, and users can send a real test message per channel.
+Unavailable channels cannot be enabled. Staff see configuration health,
+connected counts, failure categories, and the last successful send at
+`/admin/ops/channels/`, and terminal failures can be requeued deliberately. No
+live Telegram or WhatsApp delivery has been observed; see `NOTIFICATIONS.md`.
+
 ### Security hardening — `TESTED`
 Database-backed login throttling (per email+IP and per IP, temporary lockout,
 no email-only lockout, opt-in `X-Forwarded-For`); Django-native password
@@ -167,8 +178,8 @@ query counts are asserted exactly at two data volumes.
 
 | Feature | State | What is missing |
 |---|---|---|
-| Telegram | `IMPLEMENTED` | Provider and link model complete; no bot token, so live sending is unverified. Provider tested with fakes only. |
-| WhatsApp | `IMPLEMENTED` | Template-based provider complete; no Meta account or approved template. Tested with fakes only. |
+| Telegram | `IMPLEMENTED` | Complete connection lifecycle (single-use `/start` token, verified bot webhook, disconnect/reconnect), availability gating, test message, error classification. No bot token was available, so live delivery is unverified; every path is tested with fake transports. |
+| WhatsApp | `IMPLEMENTED` | Provider-neutral adapter contract with one implemented adapter (`meta_cloud`), explicit provider selection, inbound-code ownership verification with opt-in/opt-out, signed idempotent webhooks, delivery receipts, availability gating, test message. No Meta account, approved template, or phone number was available, so live delivery is unverified. |
 | Production readiness | `IMPLEMENTED` | Production configuration validation, static manifest verification, reference proxy, and a local PostgreSQL 17 backup/restore rehearsal are complete. No real deployment, SMTP delivery, TLS/proxy, or production-scale restore has been exercised. |
 
 ## Missing / not started
@@ -188,8 +199,9 @@ bugs" is a statement about coverage, not a guarantee.
 1. **Query counts are guarded on six list/dashboard views only.** Detail pages,
    the API, and the dispatcher can still regress silently, and nothing is measured
    at production scale (the largest data set here is 40 tasks).
-2. **Provider HTTP has no per-request timeout tuning or circuit breaking** beyond
-   a 10-second timeout; repeated failures rely on delivery backoff.
+2. **Provider HTTP has no circuit breaking.** Timeouts are configurable
+   (`NOTIFICATION_HTTP_TIMEOUT`, default 10 s) and repeated failures rely on
+   delivery backoff; there is no per-provider breaker or adaptive throttling.
 3. **No Ruff configuration.** `requirements/dev.txt` pins `ruff==0.17.5` and the
    tree is formatted with it, but there is no `[tool.ruff]` file, so lint runs on
    defaults. 129 advisory findings remain (mostly `RUF012`); CI enforces syntax
@@ -261,7 +273,11 @@ the file is read.
 
 ## Immediate next steps
 
-1. Rehearse `docs/DEPLOYMENT.md` on a real host, including SMTP delivery, TLS,
+1. Verify Telegram and WhatsApp live: register the bot webhook, connect a real
+   Telegram account, obtain a Meta test number and approved template, verify a
+   real phone number, and observe one notification plus its delivery receipts.
+   Everything short of that is automated with fake transports.
+2. Rehearse `docs/DEPLOYMENT.md` on a real host, including SMTP delivery, TLS,
    proxy headers, and an off-host backup/restore. The local rehearsal is done;
    production infrastructure is not.
 2. Observe a real push delivery end to end: a public HTTPS origin (or localhost

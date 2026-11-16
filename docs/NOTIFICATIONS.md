@@ -22,8 +22,14 @@ distributed fan-out. See `DECISIONS/ADR-0006-notification-delivery.md`.
 | `NotificationDelivery` | One row per (notification, channel): status, attempts, max_attempts, last_error, next_attempt_at, sent_at |
 | `NotificationPreference` | Explicit per-user opt-out; absence means enabled |
 | `PushSubscription` | Browser endpoint + keys; `is_active` toggled off on 404/410 |
-| `TelegramLink` | 1:1 chat id, `is_verified` only after the user starts the bot |
-| `WhatsAppLink` | 1:1 phone number, verification + recorded opt-in |
+| `TelegramLink` | 1:1 chat id, `is_verified` only after the bot webhook consumes a link token |
+| `TelegramLinkToken` | SHA-256 of a single-use `/start` token, user, expiry, consumption |
+| `WhatsAppLink` | 1:1 phone number, verification, `verified_at`, recorded opt-in and opt-out |
+| `WhatsAppVerification` | Pending phone challenge: keyed code hash, expiry, attempts, consumption |
+
+`NotificationDelivery` also stores `provider_message_id` (Telegram message id or
+WhatsApp `wamid`), `provider_status`, and `provider_status_at`, which is how
+asynchronous provider receipts are matched back and displayed.
 
 Idempotency comes from `unique_delivery_per_notification_channel`.
 
@@ -33,8 +39,23 @@ Idempotency comes from `unique_delivery_per_notification_channel`.
 |---|---|---|
 | In-app | `TESTED` | Always available; the notification row is the message |
 | Web Push | `COMPLETED` (automated) | VAPID keys **and** `pywebpush` installed, plus an active browser subscription |
-| Telegram | `IMPLEMENTED`, not activated | `TELEGRAM_BOT_TOKEN` + verified link |
-| WhatsApp | `IMPLEMENTED`, not activated | Phone number id, access token, approved template, verified opt-in |
+| Telegram | `IMPLEMENTED`, automated only | Enabled + token + bot username + webhook secret, plus a verified link |
+| WhatsApp | `IMPLEMENTED`, automated only | Enabled + selected provider fully configured, plus a verified, opted-in number |
+
+**Live delivery is not verified for either Telegram or WhatsApp.** No bot token,
+Meta business account, approved template, or real phone number was available.
+Every send path is covered by tests with fake transports; the provider API
+requirements below are taken from the documented APIs, not observed traffic.
+
+### Availability
+
+`apps/notifications/availability.py` is the single source of truth. A channel is
+available only when the operator enabled it **and** every setting it needs is
+present (including webhook secrets and the public identifiers the connection
+flow requires). The preferences matrix disables unavailable channels and shows
+the reason, `target_channels()` refuses to create delivery rows for them, and
+the operations page reports the same status. A stored preference for an
+unavailable channel is preserved, not rewritten.
 
 ## Event types
 
@@ -48,10 +69,18 @@ nothing.
 ## Preferences
 
 `target_channels(user, event_type)` returns `[in_app]` plus every external
-channel where the user has a verified destination **and** has not disabled that
-event type. Preferences are edited at `/notifications/preferences/`, which
-renders an event × channel matrix and upserts all combinations in one
-`bulk_create(update_conflicts=True)`.
+channel that is available (see above), where the user has a verified destination
+**and** has not disabled that event type. Preferences are edited at
+`/notifications/preferences/`, which renders an event × channel matrix and
+upserts all combinations in one `bulk_create(update_conflicts=True)`. An
+unavailable channel renders a disabled checkbox with its reason and its stored
+value is left untouched.
+
+The same page hosts the connection workflows: Telegram connect/disconnect, the
+WhatsApp number form and verification instructions, the current push
+subscription count, and **Send test message** for each connected channel. A
+disconnect is the opt-out; no separate preference can keep a disconnected
+channel delivering.
 
 ## Dispatcher
 
@@ -72,6 +101,10 @@ python manage.py dispatch_notifications --limit 10
 Schedule it however the deployment prefers — cron, a systemd timer, or a
 supervisor loop. There is no built-in scheduler, and none is pretended.
 
+A single delivery can also be attempted immediately (`dispatch_delivery`), which
+is used only by the user-facing test-message action. It takes the same row lock
+and calls the same attempt function, so there is no second delivery pipeline.
+
 ## Provider contract
 
 ```python
@@ -91,17 +124,115 @@ Registry: `providers/registry.py` (`get_provider`, `register_provider`,
 `reset_providers`). Tests register fakes here instead of patching HTTP.
 
 ### Telegram
+
 `POST https://api.telegram.org/bot<token>/sendMessage` with the notification
-title, body, and an absolute link built from `SITE_BASE_URL`.
+title, body, and an absolute link built from `SITE_BASE_URL`. Text is sent
+plain: user content containing Markdown characters used to fail with a
+permanent 400 when `parse_mode=Markdown` was set.
+
+Error classification: 400/401/403/404 are permanent (403 also unverifies the
+link, because the user blocked the bot); 429 and transport failures stay
+retryable and use the normal backoff.
+
+**Connecting an account** (`/notifications/preferences/`):
+
+1. The signed-in user presses **Connect Telegram**.
+2. The server creates a 32-byte `secrets.token_urlsafe` token, stores only its
+   keyed SHA-256, and shows a `https://t.me/<bot>?start=<token>` link once.
+   Tokens expire after `TELEGRAM_LINK_TTL_SECONDS` (default 900) and at most
+   `TELEGRAM_LINK_MAX_PER_HOUR` may be created per user per hour; a new token
+   invalidates the previous one.
+3. The user presses Start. Telegram calls the webhook with
+   `X-Telegram-Bot-Api-Secret-Token`, which must equal
+   `TELEGRAM_WEBHOOK_SECRET` (constant-time comparison).
+4. The webhook consumes the token under `select_for_update`, binds the
+   **chat id Telegram reports** to that user, and refuses a chat already linked
+   to another account. A typed chat id is never accepted.
+5. **Disconnect** deletes the link and spends any pending token.
+
+The webhook lives at `POST /notifications/webhooks/telegram/`. Register it with:
+
+```bash
+curl -X POST "https://api.telegram.org/bot<token>/setWebhook" \
+  -d "url=https://your-host/notifications/webhooks/telegram/" \
+  -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>"
+```
+
+The endpoint returns 404 when the secret is unset, 403 for a wrong secret, and
+200 for valid updates it chooses to ignore, because Telegram retries non-2xx.
 
 ### WhatsApp
-`POST https://graph.facebook.com/v21.0/<phone_number_id>/messages` using a
-**template** (`WHATSAPP_TEMPLATE_NAME`, default `deskflow_notification`) with two
-body parameters and `Authorization: Bearer <access token>`. The token is a
-header, never part of the URL, so transport logs cannot capture it.
-Business-initiated messages cannot be free-form; this is a platform rule, not an
-implementation shortcut. Requires a Meta business account and an approved
-template. Live delivery is unverified.
+
+The domain depends on a small adapter contract (`providers/whatsapp/base.py`):
+`delivery_problems()`, `configuration_problems()`, `send_template()`, and
+`send_text()`, with explicit `supports_webhook` / `supports_inbound` flags.
+Selection is `WHATSAPP_PROVIDER` → `providers/whatsapp/registry.py`; an unknown
+name raises `WhatsAppConfigurationError` and the channel becomes unavailable.
+There is no fallback. Adding a provider means adding an adapter and its factory;
+no domain code changes.
+
+**Implemented adapter: `meta_cloud`** — the documented WhatsApp Business Cloud
+API. `POST https://graph.facebook.com/v21.0/<phone_number_id>/messages` using a
+pre-approved **template** (`WHATSAPP_TEMPLATE_NAME`, two body parameters) and
+`Authorization: Bearer <access token>` in a header, never the URL.
+Business-initiated messages cannot be free-form; that is a platform rule, not an
+implementation shortcut. Free-form `send_text()` is used only for replies inside
+an open customer service window. Requires a Meta business account, a phone
+number id, an approved template, and internet access. Live delivery is
+unverified.
+
+Error classification: 400/401/403/404 and the documented permanent recipient
+codes (e.g. 131026, 131047, 131053, 132000) are permanent; 429 and 5xx are
+retryable. Details pass through the existing sanitizer before persistence.
+
+**Connecting a number** (ownership is never taken from the form):
+
+1. The user submits an E.164 number; the server normalizes it and rejects
+   local-format input rather than guessing a country.
+2. A six-digit code is generated with `secrets.randbelow`, stored only as a
+   keyed hash, and shown to the signed-in user with a `wa.me` link that
+   prefills `CONNECT <code>`.
+3. The user sends that message **from the phone** to the business number.
+   Meta delivers it to `POST /notifications/webhooks/whatsapp/`.
+4. The webhook verifies `X-Hub-Signature-256` (HMAC-SHA256 of the raw body with
+   `WHATSAPP_APP_SECRET`), matches the sender's number to an unexpired
+   challenge, compares the code in constant time, and records
+   `is_verified`, `verified_at`, and `opted_in_at`.
+   Wrong codes burn one of `WHATSAPP_CHALLENGE_MAX_ATTEMPTS` (default 3); a
+   spent or expired challenge can never verify. Challenges are limited to
+   `WHATSAPP_CHALLENGE_MAX_PER_HOUR` per user and expire after
+   `WHATSAPP_CHALLENGE_TTL_SECONDS` (default 600).
+5. **Disconnect & opt out** sets `is_verified=False` and `opted_out_at`; the row
+   is kept as the consent record. Reconnecting requires a new challenge.
+
+Meta subscription setup:
+
+```bash
+# GET handshake (Meta calls this when you subscribe)
+#   hub.mode=subscribe & hub.verify_token=$WHATSAPP_VERIFY_TOKEN & hub.challenge=...
+# Callback URL
+https://your-host/notifications/webhooks/whatsapp/
+# Subscribe to the "messages" field so inbound messages and statuses arrive.
+```
+
+The GET handshake requires the configured verify token and returns the
+challenge as `text/plain`. POSTs without a valid signature get 403, bodies over
+512 KiB get 413, unknown objects are ignored with 200.
+
+**Delivery receipts**: statuses (`sent`, `delivered`, `read`, `failed`) update
+`provider_status` only when they move forward, so duplicated or out-of-order
+webhooks are idempotent and `failed` is terminal. The delivery's own retry
+state is not changed by a receipt.
+
+### Test messages
+
+`POST /notifications/channels/<channel>/test/` (authenticated, POST, CSRF)
+creates a real `Notification` with event type `channel.test` plus one delivery
+for that channel, then calls `dispatcher.dispatch_delivery()` for that row. The
+user sees the actual outcome: sent, skipped, failed, or queued for retry. A
+channel that is unavailable or not connected is refused before any row is
+written. The test message does not use the preferences matrix and is never sent
+to `in_app`.
 
 ### Web Push
 
@@ -189,7 +320,67 @@ existing browser subscription.
 
 Transport failures in `providers/http.py` log only the provider hostname and
 exception class. They never log the request URL (Telegram embeds its token in
-the path), request headers, or message bodies.
+the path), request headers, or message bodies. Webhook handlers never log bodies
+or headers either; the only webhook log lines are fixed markers such as
+`telegram.webhook.linked`.
+
+## Configuration quick reference
+
+```env
+# Telegram
+TELEGRAM_ENABLED=true
+TELEGRAM_BOT_TOKEN=<bot token>
+TELEGRAM_BOT_USERNAME=<bot username without @>
+TELEGRAM_WEBHOOK_SECRET=<random 32+ bytes>
+TELEGRAM_LINK_TTL_SECONDS=900
+TELEGRAM_LINK_MAX_PER_HOUR=5
+
+# WhatsApp (meta_cloud adapter)
+WHATSAPP_ENABLED=true
+WHATSAPP_PROVIDER=meta_cloud
+WHATSAPP_PHONE_NUMBER_ID=<phone number id>
+WHATSAPP_ACCESS_TOKEN=<system user token>
+WHATSAPP_APP_SECRET=<Meta app secret>
+WHATSAPP_VERIFY_TOKEN=<random string, also configured in Meta>
+WHATSAPP_BUSINESS_NUMBER=<E.164 without +>
+WHATSAPP_TEMPLATE_NAME=deskflow_notification
+WHATSAPP_TEMPLATE_LANGUAGE=en
+WHATSAPP_API_VERSION=v21.0
+WHATSAPP_CHALLENGE_TTL_SECONDS=600
+WHATSAPP_CHALLENGE_MAX_ATTEMPTS=3
+WHATSAPP_CHALLENGE_MAX_PER_HOUR=5
+
+NOTIFICATION_HTTP_TIMEOUT=10
+```
+
+`WHATSAPP_APP_SECRET` and `WHATSAPP_ACCESS_TOKEN` are distinct credentials: the
+first verifies inbound webhooks, the second authenticates outbound sends.
+
+## Operations
+
+`/admin/ops/channels/` (staff only, `GET`, read-only) shows, per channel:
+enabled/configured/available with the reason, connected-user counts, delivery
+counts by status, last successful send, recently failed deliveries with their
+sanitized error text, and the number of deliveries waiting on a retry. Only
+status and reason strings are rendered; no setting value, token, phone number,
+or webhook secret reaches the page.
+
+Terminal `FAILED` deliveries can be requeued from the Django admin
+(**Notification deliveries → Requeue selected failed deliveries**). That action
+resets status to pending, attempts to 0, clears the old provider message id, and
+leaves the rest of the row intact. It is the only requeue path and requires an
+staff action, so there is no automatic infinite retry.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Channel shows “unavailable” with a setting name | That environment variable is empty on the server; values are never shown back |
+| Telegram connect link does nothing | Webhook not registered, or `secret_token` does not match `TELEGRAM_WEBHOOK_SECRET` (Telegram then receives 403) |
+| Telegram delivery `FAILED` with 403 | The user blocked the bot; the link is unverified and they must reconnect |
+| WhatsApp never verifies | The webhook is not subscribed to `messages`, the signature fails, or the message came from a different number than the one entered |
+| WhatsApp send fails after 24 h of inactivity | Business-initiated messages require an approved template; free-form replies only work inside the customer service window |
+| Delivery is `SKIPPED: provider is not configured` | The dispatcher ran while the channel was disabled or before credentials were added |
 
 **Requirements** — `pywebpush==2.5.0` with its direct dependencies pinned in
 `requirements/base.txt`. Web Push requires a secure context: `https://` or
@@ -215,6 +406,14 @@ uniqueness, channel resolution with verified/unverified links, preference
 opt-out, `SKIPPED` for unconfigured providers, success, transient retry with
 backoff, exhaustion to `FAILED`, non-retryable failure, no duplicate sends,
 provider exceptions not aborting the batch, and recipient scoping of the UI.
+
+`tests/test_channels.py` covers Telegram linking (hash-only storage, expiry,
+replay, rate limit, duplicate chat, disconnect, webhook secret handling),
+WhatsApp phone normalization, challenges (expiry, attempts, reuse, rate limit,
+opt-in/opt-out/reconnect), adapter selection and payloads, error
+classification, provider delegation, availability and preference gating,
+test-message outcomes, delivery-receipt ordering, staff operations page, and
+the admin requeue action.
 
 `tests/test_webpush.py` (34 tests) covers: the subscription endpoints
 (anonymous, authentication, payload validation, non-https rejection, ownership,

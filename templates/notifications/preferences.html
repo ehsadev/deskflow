@@ -11,6 +11,126 @@
   <a class="btn" href="{% url 'notifications:list' %}">Back to notifications</a>
 </div>
 
+<section class="card" id="channel-connections">
+  <h2>Channel connections</h2>
+  <p class="small muted">
+    External channels only deliver after you connect a verified destination.
+    A channel without server configuration cannot be enabled.
+  </p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Channel</th><th>Status</th><th>Actions</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Telegram</td>
+          <td>
+            {% if telegram_link %}
+              <strong>Connected</strong>
+              <span class="small muted">since {{ telegram_link.verified_at|date:"Y-m-d H:i"|default:"—" }}</span>
+            {% elif availability.telegram.available %}
+              <span class="muted">Not connected</span>
+            {% else %}
+              <span class="muted">Unavailable</span>
+              <div class="small muted">{{ availability.telegram.reason }}</div>
+            {% endif %}
+          </td>
+          <td>
+            {% if telegram_link %}
+              <form method="post" action="{% url 'notifications:telegram_disconnect' %}" style="display:inline">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-sm">Disconnect</button>
+              </form>
+              <form method="post" action="{% url 'notifications:channel_test' channel='telegram' %}" style="display:inline">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-sm">Send test message</button>
+              </form>
+            {% elif availability.telegram.available %}
+              <form method="post" action="{% url 'notifications:telegram_connect' %}" style="display:inline">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-sm btn-primary">Connect Telegram</button>
+              </form>
+            {% else %}
+              <span class="small muted">Ask an administrator to configure Telegram.</span>
+            {% endif %}
+          </td>
+        </tr>
+        <tr>
+          <td>WhatsApp</td>
+          <td>
+            {% if whatsapp_link %}
+              <strong>Connected</strong>
+              <span class="small muted">{{ whatsapp_link.phone_number }}</span>
+            {% elif availability.whatsapp.available %}
+              <span class="muted">Not connected</span>
+            {% else %}
+              <span class="muted">Unavailable</span>
+              <div class="small muted">{{ availability.whatsapp.reason }}</div>
+            {% endif %}
+          </td>
+          <td>
+            {% if whatsapp_link %}
+              <form method="post" action="{% url 'notifications:whatsapp_disconnect' %}" style="display:inline">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-sm">Disconnect &amp; opt out</button>
+              </form>
+              <form method="post" action="{% url 'notifications:channel_test' channel='whatsapp' %}" style="display:inline">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-sm">Send test message</button>
+              </form>
+            {% elif availability.whatsapp.available %}
+              <form method="post" action="{% url 'notifications:whatsapp_connect' %}" class="inline-form">
+                {% csrf_token %}
+                <label class="small" for="phone_number">Phone number</label>
+                <input type="tel" id="phone_number" name="phone_number"
+                       placeholder="+14155550123" required>
+                <button type="submit" class="btn btn-sm btn-primary">Send code</button>
+              </form>
+            {% else %}
+              <span class="small muted">Ask an administrator to configure WhatsApp.</span>
+            {% endif %}
+          </td>
+        </tr>
+        <tr>
+          <td>Browser notifications</td>
+          <td>
+            {% if webpush_configured %}
+              <strong>{{ active_push_subscriptions }}</strong>
+              <span class="small muted">browser{{ active_push_subscriptions|pluralize }} subscribed (limit {{ max_push_subscriptions }})</span>
+            {% else %}
+              <span class="muted">Unavailable</span>
+              <div class="small muted">{{ availability.web_push.reason }}</div>
+            {% endif %}
+          </td>
+          <td>
+            <a class="btn btn-sm" href="#web-push-settings">Manage</a>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  {% if telegram_connect_url %}
+    <p class="alert small">
+      Open <a href="{{ telegram_connect_url }}" rel="noopener" target="_blank">this Telegram link</a>
+      and press <strong>Start</strong>. The link is single-use and expires shortly.
+      Reload this page to see the connected state.
+    </p>
+  {% endif %}
+
+  {% if whatsapp_challenge %}
+    <p class="alert small">
+      Verification code for {{ whatsapp_challenge.number }}:
+      <strong>{{ whatsapp_challenge.code }}</strong>.
+      Open <a href="{{ whatsapp_challenge.link }}" rel="noopener" target="_blank">WhatsApp</a>
+      and send the prepared message from the phone you are verifying.
+      The code expires in a few minutes; reload this page afterwards.
+    </p>
+  {% endif %}
+</section>
+
 <form method="post">
   {% csrf_token %}
   <div class="table-wrap">
@@ -27,9 +147,14 @@
             <td>{{ row.label }}</td>
             {% for cell in row.cells %}
               <td>
-                <input type="checkbox" name="{{ cell.key }}" id="{{ cell.key }}"
-                       {% if cell.enabled %}checked{% endif %}>
-                <label class="small muted" for="{{ cell.key }}" style="display:inline">{{ cell.label }}</label>
+                {% if cell.available %}
+                  <input type="checkbox" name="{{ cell.key }}" id="{{ cell.key }}"
+                         {% if cell.enabled %}checked{% endif %}>
+                  <label class="small muted" for="{{ cell.key }}" style="display:inline">{{ cell.label }}</label>
+                {% else %}
+                  <input type="checkbox" disabled aria-label="{{ cell.label }} unavailable">
+                  <span class="small muted" title="{{ cell.reason }}">unavailable</span>
+                {% endif %}
               </td>
             {% endfor %}
           </tr>
@@ -38,8 +163,8 @@
     </table>
   </div>
   <p class="small muted" style="margin-top:12px">
-    External channels only deliver when a verified destination exists for your account.
-    Web push additionally requires VAPID keys to be configured by the administrator.
+    Channels marked unavailable cannot be toggled: the server has no working
+    configuration for them, and their stored preference is left untouched.
   </p>
   <button type="submit" class="btn btn-primary">Save preferences</button>
 </form>

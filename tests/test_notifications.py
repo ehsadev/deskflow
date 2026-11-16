@@ -4,7 +4,7 @@ from unittest import mock
 from urllib.error import URLError
 
 from django.db import IntegrityError, transaction
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from apps.notifications.dispatcher import dispatch_due
@@ -188,6 +188,17 @@ class NotificationCreationTests(TestCase):
                 )
 
 
+# Channel resolution is now gated on operator configuration as well as a
+# verified destination, so these tests enable Telegram explicitly.
+TELEGRAM_CONFIGURED = dict(
+    TELEGRAM_ENABLED=True,
+    TELEGRAM_BOT_TOKEN="123456:TEST-TOKEN",
+    TELEGRAM_BOT_USERNAME="deskflow_test_bot",
+    TELEGRAM_WEBHOOK_SECRET="test-webhook-secret",
+)
+
+
+@override_settings(**TELEGRAM_CONFIGURED)
 class ChannelResolutionTests(TestCase):
     def setUp(self):
         self.actor = make_user("actor@example.com")
@@ -246,6 +257,7 @@ class ChannelResolutionTests(TestCase):
         )
 
 
+@override_settings(**TELEGRAM_CONFIGURED)
 class DispatcherTests(TestCase):
     def setUp(self):
         self.actor = make_user("actor@example.com")
@@ -267,8 +279,10 @@ class DispatcherTests(TestCase):
         reset_providers()
 
     def test_unconfigured_provider_marks_delivery_skipped(self):
-        # Real Telegram provider, but no token in settings.
-        report = dispatch_due()
+        # Real Telegram provider, but no token in settings, so no request is
+        # attempted at all (the channel was configured to create the delivery).
+        with override_settings(TELEGRAM_BOT_TOKEN=""):
+            report = dispatch_due()
         self.delivery.refresh_from_db()
 
         self.assertEqual(self.delivery.status, DeliveryStatus.SKIPPED)

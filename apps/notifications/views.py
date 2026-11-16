@@ -22,6 +22,15 @@ from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.http import safe_redirect_target
 
+from .availability import all_availability
+from .channels import ChannelError, send_test_message
+from .linking import (
+    LinkError,
+    create_telegram_link_token,
+    disconnect_telegram,
+    disconnect_whatsapp,
+    start_whatsapp_verification,
+)
 from .models import (
     EXTERNAL_CHANNELS,
     Channel,
@@ -29,7 +38,10 @@ from .models import (
     Notification,
     NotificationPreference,
     PushSubscription,
+    TelegramLink,
+    WhatsAppLink,
 )
+from .providers.whatsapp.registry import WhatsAppConfigurationError, get_adapter
 
 # Push subscription key material is base64url. Reject anything that is not, so
 # garbage cannot reach the push library and turn into a confusing failure.
@@ -91,6 +103,7 @@ def mark_all_read(request: HttpRequest) -> HttpResponse:
 @login_required
 def preferences(request: HttpRequest) -> HttpResponse:
     channels = [Channel.IN_APP, *EXTERNAL_CHANNELS]
+    availability = all_availability()
     stored = {
         (pref.channel, pref.event_type): pref.is_enabled
         for pref in NotificationPreference.objects.filter(user=request.user)
@@ -100,12 +113,18 @@ def preferences(request: HttpRequest) -> HttpResponse:
         rows = []
         for event_value, _label in EventType.choices:
             for channel in channels:
+                if availability[channel].available:
+                    enabled = f"pref:{channel}:{event_value}" in request.POST
+                else:
+                    # An unavailable channel cannot be enabled, and an existing
+                    # stored preference is not silently rewritten either.
+                    enabled = stored.get((channel, event_value), True)
                 rows.append(
                     NotificationPreference(
                         user=request.user,
                         channel=channel,
                         event_type=event_value,
-                        is_enabled=f"pref:{channel}:{event_value}" in request.POST,
+                        is_enabled=enabled,
                     )
                 )
         NotificationPreference.objects.bulk_create(
@@ -129,18 +148,28 @@ def preferences(request: HttpRequest) -> HttpResponse:
                         "label": Channel(channel).label,
                         "key": f"pref:{channel}:{event_value}",
                         "enabled": stored.get((channel, event_value), True),
+                        "available": availability[channel].available,
+                        "reason": availability[channel].reason,
                     }
                     for channel in channels
                 ],
             }
         )
 
-    webpush_configured = bool(
-        settings.WEBPUSH_VAPID_PUBLIC_KEY and settings.WEBPUSH_VAPID_PRIVATE_KEY
-    )
+    webpush_configured = availability[Channel.WEB_PUSH].available
     active_subscriptions = PushSubscription.objects.filter(
         user=request.user, is_active=True
     ).count()
+
+    telegram_link = TelegramLink.objects.filter(
+        user=request.user, is_verified=True
+    ).first()
+    whatsapp_link = WhatsAppLink.objects.filter(
+        user=request.user,
+        is_verified=True,
+        opted_in_at__isnull=False,
+        opted_out_at__isnull=True,
+    ).first()
 
     return render(
         request,
@@ -155,6 +184,11 @@ def preferences(request: HttpRequest) -> HttpResponse:
             "webpush_configured": webpush_configured,
             "active_push_subscriptions": active_subscriptions,
             "max_push_subscriptions": settings.WEBPUSH_MAX_SUBSCRIPTIONS_PER_USER,
+            "availability": availability,
+            "telegram_link": telegram_link,
+            "whatsapp_link": whatsapp_link,
+            "telegram_connect_url": request.session.pop("telegram_connect_url", ""),
+            "whatsapp_challenge": request.session.pop("whatsapp_challenge", None),
         },
     )
 
@@ -305,4 +339,87 @@ def push_unsubscribe(request: HttpRequest) -> HttpResponse:
         messages.success(
             request, "This browser will no longer receive push notifications."
         )
+    return redirect("notifications:preferences")
+
+
+# --- Channel connections ------------------------------------------------------
+# Every endpoint below is authenticated, POST-only, CSRF protected, and scoped
+# to `request.user`. None of them accepts a user id from the client.
+
+
+@login_required
+@require_POST
+def telegram_connect(request: HttpRequest) -> HttpResponse:
+    try:
+        url, _token = create_telegram_link_token(request.user)
+    except LinkError as exc:
+        messages.error(request, str(exc))
+    else:
+        # Rendered once on the next page view, then discarded.
+        request.session["telegram_connect_url"] = url
+        messages.info(
+            request,
+            "Open the Telegram link and press Start to finish connecting.",
+        )
+    return redirect("notifications:preferences")
+
+
+@login_required
+@require_POST
+def telegram_disconnect(request: HttpRequest) -> HttpResponse:
+    if disconnect_telegram(request.user):
+        messages.success(request, "Telegram disconnected.")
+    else:
+        messages.info(request, "No Telegram account was connected.")
+    return redirect("notifications:preferences")
+
+
+@login_required
+@require_POST
+def whatsapp_connect(request: HttpRequest) -> HttpResponse:
+    phone_number = request.POST.get("phone_number", "")
+    try:
+        number, code = start_whatsapp_verification(request.user, phone_number)
+        adapter = get_adapter()
+    except LinkError as exc:
+        messages.error(request, str(exc))
+        return redirect("notifications:preferences")
+    except WhatsAppConfigurationError:
+        messages.error(request, "WhatsApp is not configured on this server.")
+        return redirect("notifications:preferences")
+    else:
+        from urllib.parse import quote
+
+        text = f"CONNECT {code}"
+        request.session["whatsapp_challenge"] = {
+            "number": number,
+            "code": code,
+            "link": f"{adapter.wa_me_url()}?text={quote(text)}",
+        }
+        messages.info(
+            request,
+            "Send the code from your phone to finish verifying the number.",
+        )
+    return redirect("notifications:preferences")
+
+
+@login_required
+@require_POST
+def whatsapp_disconnect(request: HttpRequest) -> HttpResponse:
+    if disconnect_whatsapp(request.user):
+        messages.success(request, "WhatsApp disconnected and opt-out recorded.")
+    else:
+        messages.info(request, "No WhatsApp number was connected.")
+    return redirect("notifications:preferences")
+
+
+@login_required
+@require_POST
+def channel_test(request: HttpRequest, channel: str) -> HttpResponse:
+    try:
+        _delivery, summary = send_test_message(request.user, channel)
+    except ChannelError as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, summary)
     return redirect("notifications:preferences")

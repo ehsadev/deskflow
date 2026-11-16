@@ -26,10 +26,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from django.conf import settings
 from django.contrib import admin
 from django.contrib.admin.views.decorators import staff_member_required
 from django.core.paginator import Paginator
-from django.db.models import Count, Min, Q
+from django.db.models import Count, Max, Min, Q
 from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -37,11 +38,15 @@ from django.views.decorators.http import require_GET
 
 from apps.accounts.models import User
 from apps.activity.models import Activity
+from apps.notifications.availability import all_availability
 from apps.notifications.models import (
     Channel,
     DeliveryStatus,
     Notification,
     NotificationDelivery,
+    PushSubscription,
+    TelegramLink,
+    WhatsAppLink,
 )
 from apps.organizations.models import Organization
 from apps.projects.models import Project, ProjectStatus
@@ -71,6 +76,76 @@ HELP_PAGES: dict[str, tuple[str, str]] = {
     ),
     "precautions": ("admin/ops/help/precautions.html", "Operational precautions"),
 }
+
+
+@staff_member_required
+@require_GET
+def channel_health(request: HttpRequest) -> HttpResponse:
+    """Safe, read-only view of channel configuration and delivery receipts.
+
+    Only booleans and reasons are rendered for configuration: no setting value,
+    credential, phone number or webhook secret reaches this page.
+    """
+    availability = all_availability()
+    connected = {
+        Channel.TELEGRAM: TelegramLink.objects.filter(is_verified=True).count(),
+        Channel.WHATSAPP: WhatsAppLink.objects.filter(
+            is_verified=True, opted_in_at__isnull=False, opted_out_at__isnull=True
+        ).count(),
+        Channel.WEB_PUSH: PushSubscription.objects.filter(is_active=True).count(),
+    }
+    counts = {
+        (row["channel"], row["status"]): row["total"]
+        for row in NotificationDelivery.objects.values("channel", "status").annotate(
+            total=Count("id")
+        )
+    }
+    last_success = {
+        row["channel"]: row["last"]
+        for row in NotificationDelivery.objects.filter(sent_at__isnull=False)
+        .values("channel")
+        .annotate(last=Max("sent_at"))
+    }
+
+    channels = [
+        {
+            "channel": channel,
+            "label": Channel(channel).label,
+            "availability": availability[channel],
+            "connected": connected.get(channel),
+            "pending": counts.get((channel, DeliveryStatus.PENDING), 0),
+            "sent": counts.get((channel, DeliveryStatus.SENT), 0),
+            "failed": counts.get((channel, DeliveryStatus.FAILED), 0),
+            "skipped": counts.get((channel, DeliveryStatus.SKIPPED), 0),
+            "last_success": last_success.get(channel),
+        }
+        for channel in (
+            Channel.IN_APP,
+            Channel.WEB_PUSH,
+            Channel.TELEGRAM,
+            Channel.WHATSAPP,
+        )
+    ]
+
+    recent_failures = (
+        NotificationDelivery.objects.filter(status=DeliveryStatus.FAILED)
+        .select_related("notification", "notification__recipient")
+        .order_by("-updated_at")[:10]
+    )
+    retry_pending = NotificationDelivery.objects.filter(
+        status=DeliveryStatus.PENDING, attempts__gt=0
+    ).count()
+
+    return _render(
+        request,
+        "admin/ops/channels.html",
+        title="Channel health",
+        availability=availability,
+        channels=channels,
+        whatsapp_provider=settings.WHATSAPP_PROVIDER,
+        retry_pending=retry_pending,
+        recent_failures=recent_failures,
+    )
 
 
 def _render(

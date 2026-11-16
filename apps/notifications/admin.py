@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from django.contrib import admin
+from django.contrib import messages
+from django.utils import timezone
 
 from .models import (
+    DeliveryStatus,
     Notification,
     NotificationDelivery,
     NotificationPreference,
@@ -42,10 +45,47 @@ class NotificationAdmin(admin.ModelAdmin):
 
 @admin.register(NotificationDelivery)
 class NotificationDeliveryAdmin(admin.ModelAdmin):
-    list_display = ("notification", "channel", "status", "attempts", "next_attempt_at")
-    list_filter = ("channel", "status")
+    list_display = (
+        "notification",
+        "channel",
+        "status",
+        "attempts",
+        "next_attempt_at",
+        "provider_status",
+    )
+    list_filter = ("channel", "status", "provider_status")
     search_fields = ("notification__recipient__email", "notification__title")
-    readonly_fields = ("created_at", "updated_at")
+    readonly_fields = (
+        "created_at",
+        "updated_at",
+        "provider_message_id",
+        "provider_status",
+        "provider_status_at",
+    )
+    actions = ("requeue_failed",)
+
+    @admin.action(description="Requeue selected failed deliveries")
+    def requeue_failed(self, request, queryset) -> None:
+        """Put terminal failures back in the outbox with a fresh attempt budget.
+
+        This is the only requeue path, and it is explicit staff action. The
+        previous provider message id is cleared because a new send produces a
+        new one.
+        """
+        updated = queryset.filter(status=DeliveryStatus.FAILED).update(
+            status=DeliveryStatus.PENDING,
+            attempts=0,
+            next_attempt_at=timezone.now(),
+            provider_message_id="",
+            provider_status="",
+            provider_status_at=None,
+            updated_at=timezone.now(),
+        )
+        self.message_user(
+            request,
+            f"{updated} failed delivery(ies) requeued.",
+            level=messages.SUCCESS,
+        )
 
 
 @admin.register(NotificationPreference)

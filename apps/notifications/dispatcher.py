@@ -85,6 +85,27 @@ def dispatch_due(limit: int | None = None) -> DispatchReport:
     return report
 
 
+def dispatch_delivery(delivery_id) -> DispatchReport:
+    """Attempt one specific delivery now, under the same locking rules.
+
+    Used by the user-facing test-message action and by nothing else: normal
+    traffic still goes through `dispatch_due`. It is deliberately not a second
+    pipeline - it takes the same lock and calls the same `_attempt`.
+    """
+    report = DispatchReport()
+    with transaction.atomic():
+        delivery = (
+            NotificationDelivery.objects.select_for_update()
+            .select_related("notification", "notification__recipient")
+            .get(pk=delivery_id)
+        )
+        if delivery.status != DeliveryStatus.PENDING:
+            return report
+        report.processed = 1
+        _attempt(delivery, report)
+    return report
+
+
 def _attempt(delivery: NotificationDelivery, report: DispatchReport) -> None:
     provider = get_provider(delivery.channel)
 
@@ -105,8 +126,17 @@ def _attempt(delivery: NotificationDelivery, report: DispatchReport) -> None:
         delivery.sent_at = timezone.now()
         delivery.last_error = ""
         delivery.attempts += 1
+        if outcome.message_id:
+            delivery.provider_message_id = outcome.message_id[:128]
         delivery.save(
-            update_fields=["status", "sent_at", "last_error", "attempts", "updated_at"]
+            update_fields=[
+                "status",
+                "sent_at",
+                "last_error",
+                "attempts",
+                "provider_message_id",
+                "updated_at",
+            ]
         )
         report.sent += 1
         logger.info(

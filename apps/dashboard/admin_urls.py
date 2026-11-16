@@ -15,6 +15,7 @@ app_name = "admin_ops"
 
 urlpatterns = [
     path("ops/", admin_views.overview, name="overview"),
+    path("ops/channels/", admin_views.channel_health, name="channel_health"),
     path("ops/reports/tasks/", admin_views.task_report, name="task_report"),
     path("ops/reports/tickets/", admin_views.ticket_report, name="ticket_report"),
     path(

@@ -44,6 +44,7 @@ class EventType(models.TextChoices):
     TICKET_COMMENTED = "ticket.commented", "Ticket commented"
     TICKET_STATUS_CHANGED = "ticket.status_changed", "Ticket status changed"
     MEMBERSHIP_CHANGED = "membership.changed", "Membership changed"
+    CHANNEL_TEST = "channel.test", "Channel test"
 
 
 class NotificationQuerySet(models.QuerySet["Notification"]):
@@ -154,6 +155,13 @@ class NotificationDelivery(TimeStampedModel):
     last_error = models.TextField(blank=True)
     next_attempt_at = models.DateTimeField(default=timezone.now)
     sent_at = models.DateTimeField(null=True, blank=True)
+    # Provider-side identifiers and delivery receipts. A WhatsApp message id
+    # (wamid) is needed to match asynchronously delivered status webhooks; the
+    # status is the provider's own vocabulary, kept verbatim but bounded and
+    # only ever moved forward by the monotonic ranking in `webhooks.py`.
+    provider_message_id = models.CharField(max_length=128, blank=True)
+    provider_status = models.CharField(max_length=32, blank=True)
+    provider_status_at = models.DateTimeField(null=True, blank=True)
 
     objects = NotificationDeliveryQuerySet.as_manager()
 
@@ -276,11 +284,77 @@ class WhatsAppLink(TimeStampedModel):
     )
     phone_number = models.CharField(max_length=20, unique=True)
     is_verified = models.BooleanField(default=False)
+    verified_at = models.DateTimeField(null=True, blank=True)
     opted_in_at = models.DateTimeField(
         null=True,
         blank=True,
         help_text="Business-initiated WhatsApp messages require recorded opt-in.",
     )
+    opted_out_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Set on opt-out; kept as the consent record rather than deleting the row.",
+    )
 
     def __str__(self) -> str:
         return f"whatsapp:{self.phone_number}"
+
+
+class TelegramLinkToken(TimeStampedModel):
+    """A short-lived, single-use proof that a Telegram account belongs to a user.
+
+    Only the SHA-256 of the token is stored, so a database read cannot replay a
+    pending link. The token is spent by the bot webhook, which is the only
+    channel that can report the Telegram account that actually used it.
+    """
+
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="telegram_link_tokens",
+    )
+    token_hash = models.CharField(max_length=64, unique=True)
+    expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["user", "consumed_at"], name="tg_link_token_user_idx"),
+        ]
+
+    def __str__(self) -> str:
+        state = "used" if self.consumed_at else "pending"
+        return f"telegram link token ({state})"
+
+
+class WhatsAppVerification(TimeStampedModel):
+    """A pending phone-ownership challenge.
+
+    The code is delivered the other way round: the user sends it from the phone
+    number to the business account, and the provider webhook proves the number.
+    Only a keyed hash of the code is stored.
+    """
+
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="whatsapp_verifications",
+    )
+    phone_number = models.CharField(max_length=20)
+    code_hash = models.CharField(max_length=64)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["phone_number", "consumed_at"], name="wa_challenge_phone_idx"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        state = "used" if self.consumed_at else "pending"
+        return f"whatsapp verification ({state})"

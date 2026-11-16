@@ -24,10 +24,13 @@ class DeliveryOutcome:
     status: str
     detail: str = ""
     retryable: bool = True
+    # Provider-side message id, when the provider returns one. Persisted so an
+    # asynchronously delivered status webhook can be matched back to the row.
+    message_id: str = ""
 
     @classmethod
-    def sent(cls, detail: str = "") -> "DeliveryOutcome":
-        return cls(DeliveryStatus.SENT, detail=detail)
+    def sent(cls, detail: str = "", *, message_id: str = "") -> "DeliveryOutcome":
+        return cls(DeliveryStatus.SENT, detail=detail, message_id=message_id)
 
     @classmethod
     def skipped(cls, detail: str) -> "DeliveryOutcome":

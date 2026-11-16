@@ -270,16 +270,43 @@ REST_FRAMEWORK = {
 SITE_BASE_URL = env.str("SITE_BASE_URL", default="http://localhost:8000")
 
 # External notification providers (all optional).
+# Telegram. `TELEGRAM_ENABLED` is the operator's switch: credentials alone do
+# not enable a channel. The bot username is what makes the t.me deep link
+# possible, and the webhook secret is the shared token Telegram echoes in the
+# `X-Telegram-Bot-Api-Secret-Token` header.
 TELEGRAM_BOT_TOKEN = env.str("TELEGRAM_BOT_TOKEN", default="")
+TELEGRAM_BOT_USERNAME = env.str("TELEGRAM_BOT_USERNAME", default="")
+TELEGRAM_WEBHOOK_SECRET = env.str("TELEGRAM_WEBHOOK_SECRET", default="")
 TELEGRAM_ENABLED = env.bool("TELEGRAM_ENABLED", default=False)
+# Seconds a `/start <token>` link stays usable. Short by design.
+TELEGRAM_LINK_TTL_SECONDS = env.int("TELEGRAM_LINK_TTL_SECONDS", default=900)
+# At most this many link tokens may be created per user per hour.
+TELEGRAM_LINK_MAX_PER_HOUR = env.int("TELEGRAM_LINK_MAX_PER_HOUR", default=5)
 
+# WhatsApp. The provider name selects an adapter; an unknown name is a hard
+# configuration error, never a silent fallback to Meta or anything else.
+WHATSAPP_ENABLED = env.bool("WHATSAPP_ENABLED", default=False)
+WHATSAPP_PROVIDER = env.str("WHATSAPP_PROVIDER", default="meta_cloud")
 WHATSAPP_PHONE_NUMBER_ID = env.str("WHATSAPP_PHONE_NUMBER_ID", default="")
 WHATSAPP_ACCESS_TOKEN = env.str("WHATSAPP_ACCESS_TOKEN", default="")
+# Public business number users message to prove phone ownership (E.164, no +).
+WHATSAPP_BUSINESS_NUMBER = env.str("WHATSAPP_BUSINESS_NUMBER", default="")
+# Meta app secret used to verify `X-Hub-Signature-256` on webhook POSTs.
+WHATSAPP_APP_SECRET = env.str("WHATSAPP_APP_SECRET", default="")
+# Token echoed back during Meta's GET webhook verification handshake.
 WHATSAPP_VERIFY_TOKEN = env.str("WHATSAPP_VERIFY_TOKEN", default="")
 WHATSAPP_TEMPLATE_NAME = env.str(
     "WHATSAPP_TEMPLATE_NAME", default="deskflow_notification"
 )
-WHATSAPP_ENABLED = env.bool("WHATSAPP_ENABLED", default=False)
+WHATSAPP_TEMPLATE_LANGUAGE = env.str("WHATSAPP_TEMPLATE_LANGUAGE", default="en")
+WHATSAPP_API_VERSION = env.str("WHATSAPP_API_VERSION", default="v21.0")
+WHATSAPP_CHALLENGE_TTL_SECONDS = env.int("WHATSAPP_CHALLENGE_TTL_SECONDS", default=600)
+WHATSAPP_CHALLENGE_MAX_ATTEMPTS = env.int("WHATSAPP_CHALLENGE_MAX_ATTEMPTS", default=3)
+WHATSAPP_CHALLENGE_MAX_PER_HOUR = env.int("WHATSAPP_CHALLENGE_MAX_PER_HOUR", default=5)
+
+# Outbound provider HTTP calls are bounded; a hung provider must not hold a
+# dispatcher worker indefinitely.
+NOTIFICATION_HTTP_TIMEOUT = env.int("NOTIFICATION_HTTP_TIMEOUT", default=10)
 
 WEBPUSH_VAPID_PUBLIC_KEY = env.str("WEBPUSH_VAPID_PUBLIC_KEY", default="")
 WEBPUSH_VAPID_PRIVATE_KEY = env.str("WEBPUSH_VAPID_PRIVATE_KEY", default="")
