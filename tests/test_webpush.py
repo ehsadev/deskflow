@@ -289,7 +289,16 @@ class UnconfiguredPreferencesTests(TestCase):
         self.assertFalse(response.context["webpush_configured"])
 
 
+@override_settings(**PUSH_SETTINGS)
 class WebPushProviderTests(TestCase):
+    """Provider behavior with a configured channel.
+
+    The VAPID settings are pinned here because `notify()` only creates a
+    Web Push delivery when `channel_available()` reports the channel as
+    configured. Without the override these tests silently depend on the
+    developer's `.env` and fail in CI, where no VAPID keys exist.
+    """
+
     def setUp(self):
         self.recipient = make_user("recipient@example.com")
         self.actor = make_user("actor@example.com")
@@ -459,7 +468,10 @@ class WebPushProviderTests(TestCase):
         self.assertNotIn(urlsplit(ENDPOINT).path, outcome.detail)
 
 
+@override_settings(**PUSH_SETTINGS)
 class DispatcherIntegrationTests(TestCase):
+    """End-to-end delivery creation and dispatch for a configured channel."""
+
     def setUp(self):
         self.actor = make_user("actor@example.com")
         self.recipient = make_user("recipient@example.com")
@@ -543,6 +555,52 @@ class DispatcherIntegrationTests(TestCase):
 
         delivery = notification.deliveries.get(channel=Channel.WEB_PUSH)
         self.assertEqual(delivery.status, DeliveryStatus.SKIPPED)
+
+
+class WebPushEligibilityTests(TestCase):
+    """Push delivery creation must follow VAPID configuration, not ambient env.
+
+    Regression coverage for the CI failure: with keys absent, no Web Push
+    delivery record may be created; with keys present, exactly one must be.
+    The settings are pinned in both directions so the result cannot depend on
+    a developer's `.env` file or the CI environment.
+    """
+
+    def setUp(self):
+        self.actor = make_user("actor@example.com")
+        self.recipient = make_user("recipient@example.com")
+        self.organization = make_org("Acme", self.actor)
+        PushSubscription.objects.create(
+            user=self.recipient,
+            endpoint=ENDPOINT,
+            p256dh="BPk" + "m" * 60,
+            auth="m" * 22,
+        )
+
+    def make_notification(self):
+        return notify(
+            recipient=self.recipient,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Eligibility",
+            actor=self.actor,
+        )
+
+    @override_settings(WEBPUSH_VAPID_PUBLIC_KEY="", WEBPUSH_VAPID_PRIVATE_KEY="")
+    def test_unconfigured_keys_produce_no_push_delivery(self):
+        notification = self.make_notification()
+
+        self.assertFalse(
+            notification.deliveries.filter(channel=Channel.WEB_PUSH).exists()
+        )
+        self.assertTrue(notification.deliveries.filter(channel=Channel.IN_APP).exists())
+
+    @override_settings(**PUSH_SETTINGS)
+    def test_configured_keys_produce_one_push_delivery(self):
+        notification = self.make_notification()
+
+        deliveries = notification.deliveries.filter(channel=Channel.WEB_PUSH)
+        self.assertEqual(deliveries.count(), 1)
 
 
 class VapidKeyCommandTests(TestCase):

@@ -80,7 +80,10 @@ class TeamManagerEndpointTests(TeamManagementTestCase):
         self.login(self.manager)
 
         response = self.client.post(
-            reverse("teams:update_member", kwargs={"pk": self.team.pk, "membership_id": created.pk}),
+            reverse(
+                "teams:update_member",
+                kwargs={"pk": self.team.pk, "membership_id": created.pk},
+            ),
             {"role": TeamRole.MANAGER},
         )
 
@@ -113,9 +116,7 @@ class TeamManagerEndpointTests(TeamManagementTestCase):
         )
 
         self.assertEqual(response.status_code, 403)
-        self.assertFalse(
-            TeamMembership.objects.filter(team=self.other_team).exists()
-        )
+        self.assertFalse(TeamMembership.objects.filter(team=self.other_team).exists())
 
     def test_regular_member_cannot_manage_a_team(self):
         self.login(self.member)

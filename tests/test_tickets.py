@@ -231,7 +231,9 @@ class TicketAssignmentTests(TestCase):
         self.ticket.refresh_from_db()
         self.assertIsNone(self.ticket.assignee)
         self.assertEqual(self.assigned_activity().count(), 2)
-        self.assertEqual(Notification.objects.filter(event_type=EventType.TICKET_ASSIGNED).count(), 1)
+        self.assertEqual(
+            Notification.objects.filter(event_type=EventType.TICKET_ASSIGNED).count(), 1
+        )
 
     def test_assignment_to_a_non_member_is_rejected(self):
         outsider = make_user("outsider@example.com")
@@ -356,9 +358,7 @@ class TicketPaginationTests(TestCase):
         self.assertContains(response, 'href="?priority=high&amp;page=3"')
 
     def test_multiple_filters_are_preserved(self):
-        response = self.client.get(
-            self.list_url("status=open&priority=high&page=2")
-        )
+        response = self.client.get(self.list_url("status=open&priority=high&page=2"))
 
         self.assertEqual(
             response.context["pagination_query"], "status=open&priority=high"
@@ -370,9 +370,7 @@ class TicketPaginationTests(TestCase):
     def test_search_is_preserved_with_filters(self):
         response = self.client.get(self.list_url("q=High&status=open&page=2"))
 
-        self.assertEqual(
-            response.context["pagination_query"], "q=High&status=open"
-        )
+        self.assertEqual(response.context["pagination_query"], "q=High&status=open")
         self.assertContains(response, 'href="?q=High&amp;status=open&amp;page=3"')
 
     def test_backward_navigation_keeps_filters(self):
