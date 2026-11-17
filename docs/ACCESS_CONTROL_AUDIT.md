@@ -1,0 +1,1011 @@
+# Access control audit
+
+**Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`
+**Audit date:** 2026-11-17
+**Method:** static inspection of the working tree at the revision above.
+**Tests executed during this audit:** none. No migrations were run, no server
+was started, and no browser surface was exercised. Every behavioural statement
+below is derived from source; where that is not enough to be certain, the
+finding says so explicitly.
+
+Severity is used as follows:
+
+| Level | Meaning |
+|---|---|
+| **Critical** | Blocks an approved product requirement; the required capability cannot be added without replacing the mechanism. |
+| **High** | Confirmed authorization gap or missing control on a real data path. |
+| **Medium** | Confirmed weakness, exposure that only matters once external users exist, or duplicated/inconsistent authorization logic. |
+| **Low** | Architectural limitation, hardening gap, or maintenance risk. |
+| **Informational** | Verified absence of a surface, or a positive control worth preserving. |
+
+No finding below is described as exploitable unless the code path was read end
+to end. Findings that are *architectural* (the capability does not exist) are
+labelled as such rather than as live vulnerabilities.
+
+---
+
+## 1. How authorization works today
+
+### 1.1 The three layers that do exist
+
+**FACT — tenant context.** `apps/organizations/middleware.py:16-62`
+(`CurrentOrganizationMiddleware`) loads every active membership for the request
+user in one query, stores only the organization **id** in the session under
+`SESSION_KEY = "current_organization_id"`, and re-resolves it against that
+membership list on every request. A session value that no longer matches an
+active membership is ignored, and the first membership is selected instead. This
+is a correct design and should be preserved verbatim.
+
+**FACT — object scoping.** Object lookups include the organization:
+
+- `apps/tasks/views.py:81-86` (`_get_task`) — `Task.objects.for_organization(request.organization).with_relations()`.
+- `apps/projects/views.py:68-72` (`_get_project`) — `organization=request.organization`.
+- `apps/teams/views.py:72-75` (`_get_team`) — `organization=request.organization`.
+- `apps/tickets/views.py:97-101` (`_get_ticket`) — organization-scoped.
+- `apps/api/views.py:55-70` (`OrganizationScopedViewSet.get_organization`) — resolves the organization from the `org_slug` path segment, never from a body field.
+
+**FACT — role checks.** `apps/organizations/permissions.py:42-53`
+(`require_role`) and `:81-99` (`role_required`) compare a ranked minimum via
+`apps/organizations/roles.py:18-32` (`ROLE_RANK`, `role_at_least`). Their call
+sites are:
+
+| Call site | Minimum | Purpose |
+|---|---|---|
+| `apps/organizations/views.py:109-114` | `admin` | invite member |
+| `apps/organizations/views.py:147-152` | `admin` | change member role |
+| `apps/organizations/views.py:170-175` | `admin` | remove member |
+| `apps/projects/views.py:49` | `admin` | create project |
+| `apps/projects/views.py:94` | `admin` | update project |
+| `apps/projects/views.py:114` | `admin` | add project member |
+| `apps/teams/views.py:53` | `admin` | create team |
+| `apps/api/permissions.py:33-39` | `admin` | API writes (teams, projects) |
+| `apps/teams/views.py:18-28` | admin **or** team manager | team membership management |
+
+### 1.2 The three role vocabularies
+
+| Vocabulary | Location | Values | Used for authorization? |
+|---|---|---|---|
+| `Role` | `apps/organizations/roles.py:9-13` | `owner`, `admin`, `member` | Yes, ranked |
+| `ProjectRole` | `apps/projects/models.py:30-33` | `lead`, `member` | **No** — see AC-07 |
+| `TeamRole` | `apps/teams/models.py:11-13` | `manager`, `member` | **Only** in `can_manage_team` |
+
+`ProjectMembership.role` and `TeamMembership.role` are written by forms and
+displayed in templates but are read by no permission decision except
+`apps/teams/views.py:18-28`:
+
+```python
+def can_manage_team(request, team):
+    if role_at_least(request.membership.role, Role.ADMIN):
+        return True
+    return TeamMembership.objects.filter(
+        team=team, user=request.user, role=TeamRole.MANAGER
+    ).exists()
+```
+
+`ProjectMembership` is created in three places — project create
+(`apps/projects/views.py:58-60`), API project create
+(`apps/api/views.py:141-150`), and `project_add_member`
+(`apps/projects/views.py:113-125`) — and read in exactly one place for
+authorization purposes: nowhere. Its only reads are display
+(`apps/projects/views.py:76-90`) and a form exclusion
+(`apps/projects/forms.py:53-61`).
+
+### 1.3 Everything else is organization membership
+
+Every tenant data view and API endpoint is gated by
+`organization_required` (`apps/organizations/permissions.py:56-78`) or
+`IsOrganizationMember` (`apps/api/permissions.py:14-27`). Both answer one
+question: *is there an active membership in the active organization?* No view
+asks a second question about the specific project or team.
+
+**FACT — list querysets.** `apps/tasks/views.py:21-22` filters
+`Task.objects.for_organization(request.organization)`; `apps/api/views.py:157-172`
+does the same; `apps/projects/views.py:19-28` filters projects by organization;
+`apps/tickets/views.py:22-30` by organization; `apps/dashboard/views.py:55-118`
+aggregates every task and ticket in the organization.
+
+**Consequence.** Any user with one `Membership` row can read every project,
+task, comment, activity entry, ticket and member list in that organization, and
+can create/edit/assign/transition tasks and comment on them.
+
+---
+
+## 2. Findings
+
+### AC-01 — No project-scoped authorization anywhere
+
+**Severity:** Critical (architectural; blocks requirements 2.2, 2.4, 2.5)
+
+**Files / symbols**
+- `apps/tasks/views.py:21-22` `task_list`
+- `apps/tasks/views.py:81-86` `_get_task`
+- `apps/projects/views.py:75-91` `project_detail`
+- `apps/api/views.py:125-132` `ProjectViewSet.get_queryset`
+- `apps/api/views.py:157-172` `TaskViewSet.get_queryset`
+- `apps/projects/models.py:104-125` `ProjectMembership`
+
+**Current behaviour.** The only filter on project and task reads is
+`organization=<active organization>`. `ProjectMembership` exists, is maintained,
+and is never consulted. A member of the organization who has no relationship
+with a project still reads it, its tasks, its comments and its activity, and can
+edit and comment on those tasks.
+
+**Evidence.**
+
+```python
+# apps/tasks/views.py:21-22
+def task_list(request):
+    tasks = Task.objects.for_organization(request.organization).with_relations()
+```
+
+```python
+# apps/api/views.py:157-161
+def get_queryset(self):
+    qs = (Task.objects.filter(organization=self.get_organization())
+          .select_related("project", "assignee") ...)
+```
+
+No call site reads `ProjectMembership` inside a permission decision; the grep
+for `ProjectMembership` yields models, migrations, admin, two creation sites, one
+display site and one form exclusion.
+
+**Risk.** Requirement 2.2 (client access limited to explicitly assigned
+projects) and 2.5 (being a project member is not sufficient; being an
+organization member is not sufficient) are unimplementable on this mechanism:
+there is no per-project gate to narrow. If a client membership were added today,
+that client would read the entire organization.
+
+**Not currently a live vulnerability:** every `Membership` at this revision is
+an internal colleague. The gap is that the architecture has no seam where the
+requirement could be enforced.
+
+**Required future change.** Project-scoped permission resolution
+(`PROJECT_PERMS`), project membership required for `project.view`/`task.view`
+unless the organization role grants them at organization reach, and
+`TaskQuerySet.visible_to(actor, organization)` used by every list, detail,
+dashboard, API and search path. See design §8.
+
+**Dependencies.** AC-07 (project roles must carry the permission set),
+AC-02 (`visible_to` must become real).
+
+---
+
+### AC-02 — `TaskQuerySet.visible_to()` is dead code
+
+**Severity:** High
+
+**Files / symbols:** `apps/tasks/models.py:47-52`
+
+```python
+def visible_to(self, user) -> "TaskQuerySet":
+    return self.filter(
+        organization__memberships__user=user,
+        organization__memberships__is_active=True,
+    ).distinct()
+```
+
+**Current behaviour.** Defined, never called. A repository-wide search finds
+only the definition. Its body re-expresses organization membership, so even if it
+were called it would not narrow access versus `for_organization`.
+
+**Risk.** Two problems in one. A future contributor reasonably reads this name
+as "the visibility API", calls it, and believes access is scoped. And its
+existence makes the visibility gap harder to see during review. This is a
+correctness and maintenance hazard, not an exposure on its own.
+
+**Required future change.** Replace it with the real policy queryset in
+`apps/access/policies.py`, taking the actor context rather than a bare user, and
+delete the misleading method. Add a test that a project non-member's list
+excludes the project, so the method cannot silently regress to organization
+membership.
+
+**Dependencies.** AC-01.
+
+---
+
+### AC-03 — Task assignment is organization-wide; no responsible team exists
+
+**Severity:** High (architectural; blocks requirement 2.3)
+
+**Files / symbols**
+- `apps/tasks/models.py:55-101` (no `team` field)
+- `apps/tasks/models.py:139-155` `Task.clean` — assignee must be an active **organization** member
+- `apps/tasks/services.py:131-166` `assign_task` — same rule, duplicated
+- `apps/tasks/views.py:155-177` `task_assign` — queryset of all active org members
+- `apps/tasks/forms.py:44-47` — assignee queryset of all active org members
+- `apps/api/serializers.py:122-135` `TaskSerializer.validate_assignee_id`
+- `apps/api/views.py:246-261` `TaskViewSet.assign`
+
+**Current behaviour.** Four independent implementations of one rule: "the
+assignee must hold an active membership in the organization". Any of them can
+assign any colleague to any task in any project.
+
+**Evidence.**
+
+```python
+# apps/tasks/services.py:135-143
+if assignee is not None and not (
+    Membership.objects.active()
+    .filter(organization=locked.organization, user_id=assignee.pk)
+    .exists()
+):
+    raise ValidationError("The assignee must be an active member of the organization.")
+```
+
+```python
+# apps/tasks/forms.py:44-47
+self.fields["assignee"].queryset = User.objects.filter(
+    memberships__organization=organization, memberships__is_active=True
+).order_by("email")
+```
+
+**Risk.** Requirement 2.3 cannot be expressed at all: there is no `Task.team`,
+so "assignee must be an active member of the responsible team" has no referent.
+The duplicate rule in four places also means a fix applied to one (as happened
+in the previous phase for the HTML/API pairing) does not reach the others.
+
+**Required future change.** `Task.team` FK (`PROTECT`), `ProjectTeam` join,
+`assign_task` as the single authority, form/serializer querysets narrowed to the
+task's responsible team, and the model `clean()` kept as defence in depth. See
+design §5.8–5.9 and §13.2.
+
+**Dependencies.** AC-04 (project–team connection), migration plan Phase 4.
+
+---
+
+### AC-04 — `Project.team` is a single nullable FK and is not an authorization input
+
+**Severity:** High
+
+**Files / symbols:** `apps/projects/models.py:47-53`
+
+```python
+team = models.ForeignKey("teams.Team", null=True, blank=True,
+                         on_delete=models.SET_NULL, related_name="projects")
+```
+
+Used at: `apps/projects/forms.py:32`, `apps/projects/views.py:22,70`
+(`select_related("team")`), `apps/projects/admin.py:15`,
+`apps/projects/models.py:94` (same-organization `clean`),
+`apps/api/serializers.py:62-74` (`validate_team`), templates
+`projects/project_list.html:33`, `projects/project_detail.html:10`.
+
+**Current behaviour.** A project has at most one team. The relationship is not
+consulted by any permission decision, and `on_delete=SET_NULL` means deleting a
+team silently unlinks every project with no audit row and no warning. There is
+no `ProjectTeam` model.
+
+**Risk.** Requirement 2.3 ("a Project can contain multiple Teams", "the
+responsible Team must be connected to the Project") is not representable. The
+`SET_NULL` behaviour also destroys the only link between a project and its work
+group without leaving evidence — which will matter once team responsibility
+gates assignment.
+
+**Required future change.** `ProjectTeam(project, team)` with a unique
+constraint and an application-level same-organization check; backfill one row per
+project that currently has a team; retain the `Project.team` column unused until
+a later release. See design §5.8.
+
+**Dependencies.** Migration plan Phase 2.
+
+---
+
+### AC-05 — External (client) membership cannot be represented
+
+**Severity:** High (architectural; blocks requirement 2.2)
+
+**Files / symbols**
+- `apps/organizations/models.py:87-143` `Membership` — no `membership_type`
+- `apps/organizations/models.py:76-85` `MembershipQuerySet.active`
+- `apps/invitations` path: `apps/organizations/services.py:47-120` `add_or_invite_member`
+
+**Current behaviour.** `Membership` has `role`, `is_active` and nothing else.
+`MembershipQuerySet.active()` is the sole admission test used by middleware,
+decorators, API permissions and every resolver. Invitations carry
+`Role` choices (`apps/organizations/models.py:179`), so an invited party always
+becomes a full organization member.
+
+**Risk.** Adding a client as a member today grants the client the entire
+organization's projects, tasks, comments, activity, tickets and member
+directory (AC-01). There is no field, no queryset and no serializer where the
+distinction could be introduced without a schema change.
+
+**Required future change.** `membership_type` (`internal`/`external`),
+`EXTERNAL_PERMISSION_ALLOWLIST`, empty `ORG_PERMS` for external members,
+refusal of `TeamMembership` for external members, a client-safe middleware
+branch in `organization_required`, and a client project picker. See design
+§5.5, §9.3–9.4.
+
+**Dependencies.** AC-01, AC-06.
+
+---
+
+### AC-06 — No visibility or publication model for Task, Comment or Activity
+
+**Severity:** High (architectural; blocks requirements 2.5 and 2.6)
+
+**Files / symbols**
+- `apps/tasks/models.py:55-155` — no visibility fields
+- `apps/activity/models.py:35-97` `Activity`, `:99-146` `Comment` — no visibility fields
+- `apps/activity/services.py:24-43` `record_activity`, `:46-88` `add_comment`
+- `apps/tasks/views.py:88-113` `task_detail` — renders all comments and all activity to any member
+- `apps/api/views.py:208-224` `TaskViewSet.comments` — returns every comment on the task
+
+**Current behaviour.** Comments and activity are visible to every member of the
+organization. There is no `visibility`, `published_at`, `published_by`,
+`client_title`, `client_summary`, or any equivalent. `visibility.publish` has no
+field to act on.
+
+**Evidence.**
+
+```python
+# apps/tasks/views.py:90-92
+comments = task.comments.select_related("author").order_by("created_at")
+activities = task.activities.select_related("actor").order_by("-created_at")[:30]
+```
+
+```python
+# apps/api/views.py:221-224
+queryset = task.comments.select_related("author").order_by("created_at")
+return Response(CommentSerializer(queryset, many=True).data)
+```
+
+**Risk.** Requirement 2.5 (Observer sees only explicitly published tasks) and
+2.6 (publishing is a distinct, auditable permissioned operation) cannot be
+implemented by narrowing an existing filter — the state does not exist. Any
+future "just hide it in the template" attempt would leave the API, the inbox and
+the dashboard leaking.
+
+**Required future change.** Visibility fields with a paired CHECK constraint
+(`visibility='client'` iff `published_at IS NOT NULL`), a mandatory
+`client_title`, comment-level visibility, activity `is_client_visible` plus
+`client_summary`, `publish_task`/`unpublish_task` services, and a separate
+client serializer. See design §5.10, §10, §11.
+
+**Dependencies.** AC-05, migration plan Phases 5–7.
+
+---
+
+### AC-07 — Project and team roles carry no permissions
+
+**Severity:** High
+
+**Files / symbols**
+- `apps/projects/models.py:104-125` `ProjectMembership.role`
+- `apps/teams/models.py:48-85` `TeamMembership.role`
+- `apps/projects/forms.py:64-72` `ProjectMemberForm.role` (hard-coded choices)
+- `apps/projects/views.py:59` hard-coded `role="lead"`
+- `apps/api/views.py:141-150` hard-coded `role=ProjectRole.LEAD`
+- `apps/teams/views.py:18-28` `can_manage_team` — the only read
+
+**Current behaviour.** A project "lead" and a project "member" have identical
+authorization: both are merely organization members. A team "manager" can manage
+that team's roster; a team "member" cannot — the single place where a
+non-organization role has any effect. Assigning someone `lead` on a project
+changes a badge in `projects/project_detail.html:47-52` and nothing else.
+
+**Evidence.** `ProjectMembership` appears in no permission check. The only
+`TeamMembership.role` read is `apps/teams/views.py:24-28`.
+
+**Risk.** Requirement 2.4 and 3.1's separation of Role/Permission/Scope cannot
+be built on decorative strings, and the misleading labels create a false sense of
+delegated authority: an operator who sets a project lead expects that person to
+manage the project, and today they cannot (while every other member can edit its
+tasks). This is both a usability and an auditability defect.
+
+**Required future change.** Replace both `role` columns with FKs to
+scope-appropriate Roles; seed `project_lead`, `project_contributor`,
+`project_observer`, `team_manager`, `team_member`; move the hard-coded `"lead"`
+literals into constants/services.
+
+**Dependencies.** AC-08, migration plan Phase 3.
+
+---
+
+### AC-08 — Numeric role ranking cannot express the required capabilities
+
+**Severity:** Medium
+
+**Files / symbols:** `apps/organizations/roles.py:18-32`, `:25-28`
+(`role_at_least`), `:31-33` (`roles_at_least`, unused); consumers listed in §1.1.
+
+**Current behaviour.** Authorization is `ROLE_RANK[role] >= ROLE_RANK[minimum]`.
+Membership in a higher rank implies every lower-rank capability.
+
+**Evidence.**
+
+```python
+ROLE_RANK = {Role.MEMBER: 10, Role.ADMIN: 20, Role.OWNER: 30}
+def role_at_least(role, minimum):
+    return ROLE_RANK.get(role, 0) >= ROLE_RANK[minimum]
+```
+
+**Risk.** Requirements 2.6 and 6 conflict with a total order: publishing must be
+grantable without granting member management, and members must not automatically
+see every project. A rank either grants both or neither. Two further
+consequences: `role_at_least` silently returns `False` for an unknown role string
+(safe, but indistinguishable from a deliberate denial), and `roles_at_least` is
+dead code.
+
+**Required future change.** Permission sets per role; no rank in the resolver.
+Keep `ROLE_RANK` only as a migration shim and delete it at cutover. See design
+§4, §5.4.
+
+**Dependencies.** AC-07.
+
+---
+
+### AC-09 — Authorization predicates are duplicated and diverge between HTML and API
+
+**Severity:** Medium
+
+**Files / symbols**
+- `apps/projects/views.py:87` — inline `request.membership.role in (Role.OWNER, Role.ADMIN)` for the template's `can_manage`
+- `apps/projects/views.py:49,94,114` — three `require_role(..., Role.ADMIN)` calls for the same concept
+- `apps/api/views.py:111-119,134-139` — per-viewset `get_permissions` duplicating the same rule
+- `apps/api/permissions.py:33-39` — `IsOrganizationAdmin`
+- `apps/teams/views.py:18-37` — `can_manage_team` plus `require_team_manager`
+- `apps/projects/forms.py:64-68` and `apps/projects/views.py:59` — hard-coded project role literals
+
+**Current behaviour.** The same policy ("admins manage projects") is written in
+at least five places in three styles: decorator, inline comparison, and DRF
+permission class. `can_manage` (template context) is computed with a set literal
+rather than the helper used by the endpoints.
+
+**Risk.** Not a live bypass today — the expressions happen to agree. It is the
+maintenance failure mode this redesign exists to remove: a new rule added to
+`require_role` will not reach the template context, the serializer, or the
+viewset. The previous phase already had to fix one instance of divergent
+HTML/API assignment rules (`apps/tasks/services.py:131-166` history), which is
+direct evidence that this duplication causes real defects.
+
+**Required future change.** One `@permission_required(code, scope=...)` and one
+`has_permission()`; template context built from a permission map; DRF
+`HasPermission` reading the same resolver. See design §13.
+
+**Dependencies.** AC-07, AC-08.
+
+---
+
+### AC-10 — API exposes organization-wide data to any member
+
+**Severity:** Medium
+
+**Files / symbols**
+- `apps/api/views.py:89-99` `MembershipViewSet` — every member's email and role
+- `apps/api/serializers.py:29-35` `MembershipSerializer`
+- `apps/api/views.py:157-172` `TaskViewSet.get_queryset`
+- `apps/api/views.py:208-224` `comments` action
+- `apps/api/serializers.py:179-186` `CommentSerializer` — author email + body
+- `apps/api/serializers.py:76-135` `TaskSerializer`
+
+**Current behaviour.** Any active member can `GET` the full membership list with
+emails and roles, every task in the organization, and every comment on any task.
+The API has no project scoping and no visibility concept.
+
+**Evidence.** `MembershipViewSet.get_queryset` filters only by organization;
+`CommentSerializer` includes `author` (with `email`) and `body`; the `comments`
+action returns the task's full comment queryset.
+
+**Risk.** The API is the most likely place for the future client to be pointed
+at, because it is documented and stable (`docs/API.md`). Once external members
+exist, this endpoint set becomes a complete data dump unless it is scoped before
+the client feature ships. The member directory is a narrower concern: showing
+colleagues' addresses to internal members is the current, accepted behaviour of
+`organizations:detail` and is needed to pick an assignee, but the same endpoint
+must never be reachable by an external membership, where it would disclose the
+client's account contacts and internal staff addresses.
+
+**Required future change.** `organization.view_members` for the member list
+(granted to internal `member`/`admin`/`owner`, never to external memberships),
+`project.view_members` for project rosters, visibility-filtered task and comment
+querysets, and a separate client serializer. See design §10.
+
+**Dependencies.** AC-01, AC-05, AC-06.
+
+---
+
+### AC-11 — Notification payloads embed internal detail with no audience guard
+
+**Severity:** Medium
+
+**Files / symbols**
+- `apps/notifications/events.py:26-57` `task_assigned`, `task_status_changed`
+- `apps/notifications/events.py:108-148` `comment_added`
+- `apps/notifications/services.py` `notify`
+- `apps/notifications/views.py:54-68` `notification_list`
+- `apps/api/views.py:330-336` `NotificationViewSet.get_queryset`
+
+**Current behaviour.** Titles and bodies contain internal task titles, project
+names, priorities, and up to 200 characters of comment text:
+
+```python
+# apps/notifications/events.py:34-35
+title=f"You were assigned “{task.title}”",
+body=f"Project: {task.project.name} · Priority: {task.get_priority_display()}",
+```
+
+```python
+# apps/notifications/events.py:124-125
+title=f"New comment on “{task.title}”",
+body=comment.body[:200],
+```
+
+`notify()` performs no check on the recipient's membership type or current
+access to the object.
+
+**Risk.** Notifications are durable. If an external member ever becomes a
+recipient of an internal event, or if a membership is downgraded to external,
+the inbox keeps an internal title, project name and comment excerpt indefinitely
+— a leak that survives every fix applied to the task views. The inbox and API
+list are recipient-scoped only, so no later check removes the content.
+
+**Required future change.** `notify()` refuses external recipients for internal
+event types; `CLIENT_SAFE_EVENTS` starts empty; a client-facing event type is
+added only with a client-safe payload; `open_notification` re-checks object
+access. See design §10.1.
+
+**Dependencies.** AC-05, AC-12.
+
+---
+
+### AC-12 — `open_notification` validates the URL and the tenant, but not the object
+
+**Severity:** Medium
+
+**Files / symbols:** `apps/notifications/views.py:84-125`
+(`open_notification`), `apps/core/http.py` (`safe_redirect_target`)
+
+**Current behaviour (verified control).** The view marks the notification read,
+validates the stored URL with `safe_redirect_target(..., fallback="")`, finds the
+notification's organization among `request.memberships`, switches the session
+only after that membership check, and otherwise shows an informational message
+and returns to the inbox. This correctly prevents open redirects and
+cross-organization navigation — it is the right shape and should be kept.
+
+**Gap.** The redirect target is not resolved through the object policy. After
+this redesign, a user can hold a valid organization membership and still have
+lost access to the task (project membership revoked, task unpublished, task moved
+to another project). The stored URL will then 404 rather than explain.
+
+**Risk.** Low security risk; a real UX and consistency risk. A 404 here also
+leaks existence semantics inconsistently with the inbox's "no longer available"
+message.
+
+**Required future change.** Resolve the target object through the same policy
+used by the destination view; on failure return the inbox with the message that
+already exists. Do **not** delete notifications on unpublish (design §11.3).
+
+**Dependencies.** AC-01, AC-06.
+
+---
+
+### AC-13 — Django admin has no tenant scoping
+
+**Severity:** Medium
+
+**Files / symbols**
+- `apps/projects/admin.py` `ProjectAdmin`, `ProjectMembershipAdmin`
+- `apps/tasks/admin.py` `TaskAdmin`
+- `apps/teams/admin.py` `TeamAdmin`, `TeamMembershipAdmin`
+- `apps/tickets/admin.py` `TicketAdmin`
+- `apps/organizations/admin.py` `OrganizationAdmin`, `MembershipAdmin`, `InvitationAdmin`
+- `apps/activity/admin.py` `ActivityAdmin` (read-only — positive control)
+- `apps/dashboard/admin_views.py:81-440` operational pages
+
+**Current behaviour.** Every registered tenant model is editable by any
+`is_staff` user, across every organization. `list_filter` includes
+`organization`, which is a convenience, not a restriction. The operational pages
+under `/admin/ops/` aggregate across tenants by design and are `staff_member_required`
+and `@require_GET`; their channel-health page deliberately renders no secrets
+(module docstring, `:118-140`).
+
+**Risk.** This is a platform-administration surface, not a tenant surface, and
+staff are trusted. Two residual risks: (a) the distinction is not documented as
+a boundary, so a future "let organization admins use the admin" decision would
+silently grant cross-tenant access; (b) admin writes bypass every service-level
+invariant introduced by this redesign (team responsibility, assignee membership,
+publication permissions), because `ModelAdmin.save_model` never calls
+`full_clean()`.
+
+**Required future change.** Either keep admin as staff-only platform tooling and
+document that explicitly, or add `get_queryset` scoping plus `has_*_permission`
+for any tenant-facing use. At minimum, add `form` validation for `Task.team`
+consistency and do not expose publication fields as editable admin fields.
+
+**Dependencies.** Design §14.1; migration plan Phase 8 (admin review).
+
+---
+
+### AC-14 — Template and navigation gating is presentation-only
+
+**Severity:** Low
+
+**Files / symbols**
+- `templates/base.html:16-38` — every nav link rendered for every authenticated member
+- `templates/projects/project_list.html:10`, `templates/teams/team_list.html:10` — `current_membership.can_manage_members`
+- `templates/organizations/organization_detail.html:38,54,68` — `can_manage`
+- `templates/projects/project_detail.html:16,65`, `templates/teams/team_detail.html:26,40,56` — `can_manage`
+
+**Current behaviour.** Controls are hidden with a boolean computed in the view
+or from `Membership.can_manage_members` (`apps/organizations/models.py:131-135`).
+Server-side checks exist for every corresponding endpoint, so hiding is not the
+only control.
+
+**Risk.** Navigation exposes surfaces a user cannot use (a member sees "Teams"
+and "Organization" management links), and the template booleans are a second
+place where policy is expressed. `current_membership.can_manage_members` is an
+organization-wide predicate used to hide team controls on a page whose real rule
+is `can_manage_team` — the two can disagree for a team manager.
+
+**Required future change.** Render navigation and controls from a permission
+map produced by the resolver; remove `can_manage_members` from templates in
+favour of the same predicate the endpoints use. Keep the server-side checks —
+templates are never the control.
+
+**Dependencies.** AC-09.
+
+---
+
+### AC-15 — Membership deactivation leaves project and team rows active-looking
+
+**Severity:** Low
+
+**Files / symbols**
+- `apps/organizations/services.py:150-166` `remove_member`
+- `apps/organizations/models.py:250-262` `Invitation.accept` (reactivates and resets role)
+- `apps/projects/models.py:104-125`, `apps/teams/models.py:48-85` — no `is_active`
+- `apps/teams/models.py:75-85` `TeamMembership.clean` — validation only, not re-run on revocation
+
+**Current behaviour.** `remove_member` flips `Membership.is_active` and nothing
+else. `ProjectMembership` and `TeamMembership` rows remain, with no active flag
+of their own. They are currently harmless because every check starts at
+`Membership`. Reactivating the membership (via a new invitation,
+`apps/organizations/models.py:257-262`) restores the old project and team rows
+silently and simultaneously resets the organization role to the invitation's
+role.
+
+**Risk.** "Membership removal leaves no active-looking team/project membership"
+is an explicit roadmap item (Phase 23 of `PRODUCT_ROADMAP.md:316-321`). Today the
+UI would still show the person in project and team rosters. Once project/team
+rows carry real permissions, a reactivation path that does not re-review them
+becomes a privilege-restoration bug.
+
+**Required future change.** Add `is_active` to both membership models; on
+organization membership deactivation, either deactivate dependants in the same
+transaction or make the resolver ignore them (it does, but the rows stay
+visible). On reactivation, require explicit re-assignment rather than silently
+restoring. Report affected rows before saving.
+
+**Dependencies.** AC-07.
+
+---
+
+### AC-16 — Ownership rules live partly in forms; `Invitation.role` accepts `owner`
+
+**Severity:** Low
+
+**Files / symbols**
+- `apps/organizations/forms.py:44-75` `MembershipRoleForm` (owner-only grant, last-owner guard)
+- `apps/organizations/services.py:57-62` `add_or_invite_member` (rejects `Role.OWNER`)
+- `apps/organizations/models.py:179-186` `Invitation.role` choices include `owner`
+- `apps/organizations/admin.py:34-42` `InvitationAdmin` (excludes `invited_by` only)
+- `apps/organizations/services.py:150-166` `remove_member` (last-owner guard — service, good)
+
+**Current behaviour.** Rejecting ownership transfer through an invitation is
+correct in the service, but the model and admin still permit an `owner`
+invitation row to be created directly. The last-owner invariant is enforced in
+two places (`forms.py:68-75` and `services.py:153-162`), so a future writer that
+skips the form bypasses half of it.
+
+**Risk.** An operator creating an owner invitation through the admin, or a
+script creating one through the ORM, produces an invitation whose acceptance
+grants ownership without the `organization.transfer_ownership` concept — and
+`Invitation.accept` will happily apply it (`apps/organizations/models.py:245-262`).
+Not reachable from the public UI; reachable from admin, which is staff-only.
+
+**Required future change.** Remove `owner` from `Invitation.role` choices or
+validate it in `Invitation.clean()`; move the last-owner invariant into
+`remove_member`/role-change services only and have forms call the service. Add
+`organization.transfer_ownership` as the sole ownership-granting path.
+
+**Dependencies.** AC-08.
+
+---
+
+### AC-17 — Comment content is editable and deletable in admin
+
+**Severity:** Low
+
+**Files / symbols:** `apps/activity/admin.py:47-52` `CommentAdmin`
+
+**Current behaviour.** `ActivityAdmin` correctly disables add, change and delete
+(`apps/activity/admin.py:26-45`). `CommentAdmin` registers with no such
+restrictions, so a staff user can rewrite or delete a comment while the activity
+row that references it (`metadata={"comment_id": ...}`,
+`apps/activity/services.py:78-84`) remains.
+
+**Risk.** Once comments can be published to clients, an editable comment body is
+an editable client-facing record with an unchanged audit trail. The mismatch
+between immutable activity and mutable comments undermines the ledger's value.
+
+**Required future change.** Make `CommentAdmin` read-only for body/author/target,
+or route edits through a service that records an activity row. Publication state
+must never be admin-editable.
+
+**Dependencies.** AC-06.
+
+---
+
+### AC-18 — No attachment or file surface exists
+
+**Severity:** Informational
+
+**Files / symbols:** repository-wide search for `FileField`, `ImageField`,
+`attachment` returned no matches in `apps/`, `templates/` or `docs/API.md`.
+`config/urls.py:46-48` serves `MEDIA_URL` only when `DEBUG` is true.
+
+**Current behaviour.** There is nothing to download and nothing to authorize.
+
+**Risk.** None today. The design brief lists attachments in the visibility
+matrix; the honest answer is that the row is empty. If attachments are added
+later, they inherit the owning task's publication state and must be served
+through a view that re-checks it — never from a static/media URL.
+
+**Required future change.** None in this phase. Record the rule in the design
+(§10) so the first attachment implementation cannot bypass it.
+
+---
+
+### AC-19 — No tenant search, report or export surface
+
+**Severity:** Informational
+
+**Files / symbols**
+- `apps/tasks/views.py:27-30` — the only tenant search: `title`/`description` `icontains` within the organization queryset
+- `apps/dashboard/views.py:53-163` — tenant dashboard aggregates
+- `apps/dashboard/admin_views.py:266-370` — staff-only reports, cross-tenant by design
+- No `csv`, export view, or export route anywhere in `apps/`
+
+**Current behaviour.** Search exists only as a task-list filter. Reports exist
+only under `/admin/ops/reports/` for staff. There is no CSV/PDF/export endpoint.
+
+**Risk.** `report.export` in the catalog would have no consumer today. The
+task-list search inherits whatever queryset it is given, so it will inherit the
+new visibility filter automatically provided the filter is applied before
+`q`-filtering — that ordering is a test requirement, not an implementation
+detail.
+
+**Required future change.** None now. Add `report.export` to the catalog as
+reserved and keep it out of the default `member`/`contributor` presets.
+
+---
+
+### AC-20 — Migration compatibility constraints
+
+**Severity:** Low (delivery risk)
+
+**Files / symbols**
+- `apps/organizations/migrations/0001_initial.py` — `membership.role` CharField + `membership_role_valid` CHECK
+- `apps/projects/migrations/0001_initial.py:104-160` — `ProjectMembership.role`, `unique_project_membership`
+- `apps/teams/migrations/0001_initial.py` — `TeamMembership.role`, `team_membership_role_valid`
+- `apps/tasks/migrations/0001_initial.py:106-146` — indexes and CHECK constraints
+- `apps/projects/models.py:47-53` — `Project.team` nullable FK
+
+**Current behaviour.** Roles are `CharField(max_length=16)` with `choices` and
+CHECK constraints. Converting them to FKs is a type change on three tables, and
+`apps/organizations/models.py:118-127`'s unique constraint is on
+`(organization, user)`, which is unaffected.
+
+**Risk.** A direct `AlterField` from `CharField` to `ForeignKey` on populated
+tables is destructive and unreversible in practice. The CHECK constraints
+(`membership_role_valid`, `team_membership_role_valid`) must be dropped before
+the column changes and cannot be recreated against an FK. Also `Task.team`
+cannot be `NOT NULL` until legacy tasks are reconciled, and `Project.team` being
+`SET_NULL` means the backfill must run before any team deletion.
+
+**Required future change.** Additive columns, `RunPython` backfill, application
+cutover, then a separate release that removes the legacy columns. Detailed in
+`ACCESS_CONTROL_MIGRATION_PLAN.md`.
+
+**Dependencies.** All model findings.
+
+---
+
+### AC-21 — Test coverage of access control: what exists and what is missing
+
+**Severity:** Informational
+
+**Verified test files and test counts (counted, not executed):**
+
+| File | `def test_` count | Access-control relevance |
+|---|---|---|
+| `tests/test_security_regressions.py` | 26 | `ProjectTeamIsolationTests` (`:227`), `MembershipRevocationTests` (`:309`), `CommentServiceIsolationTests` (`:502`), `UnverifiedMembershipTests` (`:26`) |
+| `tests/test_organizations.py` | 25 | `RoleTests` (`:23`) pins the rank; `OrganizationAccessTests` (`:49`); `InvitationTests` (`:112`); `MiddlewareTests` (`:351`) |
+| `tests/test_api.py` | 30 | `ApiAuthTests` (`:23`), `ApiTeamPermissionTests` (`:210`), `ApiTaskEditTests` (`:272`), `ApiTaskAssignmentTests` (`:404`) |
+| `tests/test_tasks.py` | 34 | `TaskIsolationTests` (`:226`) — organization isolation only |
+| `tests/test_team_permissions.py` | 13 | `can_manage_team` boundary, team-manager endpoints |
+| `tests/test_teams_projects.py` | 16 | team/project isolation, `Project.team` same-organization |
+| `tests/test_notifications.py` | 28 | `NotificationAccessTests` (`:372`) |
+| `tests/test_dashboard.py` | 13 | tenant isolation of aggregates |
+
+**Existing invariants that the redesign must not break** (all are organization
+boundary tests): foreign id → 404; member cannot invite/create team/create
+project/change role → 403; foreign organization session switch → 404; last owner
+cannot be removed; invitation requires matching verified email; comment target
+must belong to the passed organization.
+
+**Missing coverage — every one of these will need a new test in the migration
+plan:**
+
+1. A user with no `ProjectMembership` cannot read a project's tasks (does not
+   exist; today the opposite behaviour is implicitly correct for everyone).
+2. An external member sees only `visibility=client` **and** published tasks.
+3. `visibility='client'` with `published_at IS NULL` is invisible to clients.
+4. A `project.view` check for a project in another organization returns 404, for
+   a project in the same organization without membership returns 404.
+5. `visibility.publish` denied to a contributor, allowed to a lead/admin, and
+   `PATCH` cannot set `visibility`/`published_at`.
+6. `visibility.unpublish` removes the task from every client list, detail,
+   dashboard aggregate, search result and comment listing.
+7. Assignment to a user outside the responsible team is rejected by the service,
+   the form, the API and `Task.clean()`.
+8. A task whose team is not connected to its project is rejected.
+9. Role deactivation empties effective permissions on the next request.
+10. Membership deactivation empties `PROJECT_PERMS`/`TEAM_PERMS`.
+11. External member cannot create a `TeamMembership`, and an existing one grants
+    nothing.
+12. `open_notification` for a task the user can no longer see lands in the inbox.
+13. Comment-level publish state is respected by both HTML and API.
+14. Custom role from organization A cannot be assigned in organization B.
+15. Role authoring cannot grant a permission the author does not hold.
+
+---
+
+## 3. Inventory of data-exposure paths
+
+Every path below was opened and read. "Gate" is what actually decides access
+today.
+
+| Surface | Path / symbol | Gate | Scoping | Finding |
+|---|---|---|---|---|
+| Task list (HTML) | `tasks:list` → `apps/tasks/views.py:21` | org membership | organization only | AC-01, AC-02 |
+| Task detail (HTML) | `tasks:detail` → `:88` | org membership | organization | AC-01, AC-06 |
+| Task edit (HTML) | `tasks:update` → `:115` | org membership | organization | AC-01 |
+| Task transition/assign/comment | `:138,155,180` | org membership | organization | AC-01, AC-03 |
+| Project list/detail | `apps/projects/views.py:18,75` | org membership | organization | AC-01 |
+| Project create/update/add member | `:48,93,113` | `admin` | organization | AC-09 |
+| Team list/detail | `apps/teams/views.py:42,78` | org membership | organization | AC-07 |
+| Team create | `:52` | `admin` | organization | AC-09 |
+| Team membership writes | `:95,119,134` | `can_manage_team` | team | AC-07 |
+| Ticket list/detail/edit | `apps/tickets/views.py:22,104,126` | org membership | organization | AC-05 |
+| Organization detail / member list | `apps/organizations/views.py:58-88` | org membership | organization | AC-10 |
+| Member invite / role / remove | `:109,147,170` | `admin` (`owner` for owner targets) | organization | AC-16 |
+| Dashboard | `apps/dashboard/views.py:53` | org membership | organization-wide aggregates | AC-01 |
+| Notifications inbox | `apps/notifications/views.py:54` | recipient | none (personal) | AC-11 |
+| Notification open | `:84` | recipient + same-origin + active org membership | organization only | AC-12 |
+| API organizations | `apps/api/views.py:72-87` | membership filter | own memberships | — |
+| API members | `:89-99` | org membership | organization | AC-10 |
+| API teams | `:101-120` | org membership / `admin` writes | organization | AC-09 |
+| API projects | `:122-151` | org membership / `admin` writes | organization | AC-01 |
+| API tasks | `:153-261` | org membership | organization | AC-01, AC-03 |
+| API task comments | `:208-224` | org membership | organization | AC-06, AC-10 |
+| API tickets | `:263-328` | org membership | organization | AC-05 |
+| API notifications | `:330-347` | recipient | personal | AC-11 |
+| Django admin (tenant models) | `apps/*/admin.py` | `is_staff` | **none** | AC-13 |
+| Operational admin pages | `apps/dashboard/admin_views.py` | `is_staff`, GET-only | cross-tenant (intended) | AC-13 |
+| Task search | `apps/tasks/views.py:27-30` | org membership | inherits task queryset | AC-19 |
+| Task-list CSV/export | — | — | — | AC-19 |
+| Attachments | — | — | — | AC-18 |
+| Webhooks | `apps/notifications/webhooks.py` | provider signature | not a tenant surface | — |
+| Service worker | `apps/notifications/views.py:232-258` | public, no data | — | positive |
+| Health endpoints | `apps/core/views.py` | public, no tenant data | — | positive |
+
+---
+
+## 4. Positive controls to preserve
+
+These are correct today and the redesign must not weaken them:
+
+1. **Session org id is re-validated per request** against active memberships
+   (`apps/organizations/middleware.py:35-58`).
+2. **Organization comes from the URL slug, never a body field**
+   (`apps/api/views.py:55-70`), with `is_active=True` in the lookup.
+3. **Foreign object ids produce 404** through organization-scoped
+   `get_object_or_404` (`apps/tasks/views.py:81-86`, `apps/projects/views.py:68-72`,
+   `apps/teams/views.py:72-75`).
+4. **Recipient-only notifications** (`apps/notifications/views.py:71-79,84-90`;
+   `apps/api/views.py:330-347`).
+5. **Safe redirect validation** in `apps/core/http.py`, used by
+   `open_notification`, `mark_read` and `organization_switch`.
+6. **Comment target organization check** in
+   `apps/activity/services.py:64-70`.
+7. **Immutable activity ledger** — `ActivityAdmin` disables add/change/delete
+   (`apps/activity/admin.py:26-45`).
+8. **Transactional service boundary** for task mutations, with row locks
+   (`apps/tasks/services.py:90-100,131-135,168-172`).
+9. **No credential in admin channel health** — only booleans and reasons
+   (`apps/dashboard/admin_views.py:118-140`).
+10. **Push subscription ownership refusal** instead of silent takeover
+    (`apps/notifications/views.py:300-330`).
+
+---
+
+## 5. Documentation vs. implementation
+
+| Document claim | Verified reality |
+|---|---|
+| `docs/SECURITY.md:144-146` "Object scoping: `get_object_or_404(Task, pk=pk, organization=request.organization)`" | True, and it is the *entire* object-level control. The document does not claim project scoping, so it is accurate but incomplete for the new product model. |
+| `docs/SECURITY.md:147-152` "The REST API uses the same model through `IsOrganizationMember`/`IsOrganizationAdmin`" | True. Both are organization-level only. |
+| `docs/SECURITY.md:169-174` "Team and project membership forms only offer users who are active members of the organization" | True (`apps/teams/forms.py:47-50`, `apps/projects/forms.py:53-58`). It does not claim those memberships grant anything. |
+| `docs/SECURITY.md:176-181` project creation writes project + lead membership atomically | True (`apps/projects/views.py:54-61`, `apps/api/views.py:141-150`). Note the membership is inert (AC-07). |
+| `docs/API.md` "Administrative writes require the `admin` role" | True. No document claims project-level API authorization. |
+| `docs/DATABASE_DESIGN.md:73-77` project/team membership tables | Accurate as schema description; contains no authorization claim. |
+| `docs/PROJECT_STATUS.md` "Current phase 00–17, 19, 20 complete" | Accurate at audit time; it does not mention Phase 22 (`d87b4f2` is that work) or this design phase. Updating it is out of scope for a read-only phase. |
+| `PRODUCT_ROADMAP.md:316-321` (roadmap Phase 23) requires "Membership removal leaves no active-looking team/project membership" | Not implemented — see AC-15. Note this roadmap numbering is unrelated to the Phase 23 label of the current design brief. |
+| `apps/projects/models.py:28` comment "A closed project keeps its existing tasks editable, but accepts no new ones" | True (`apps/tasks/services.py:47-51`, `apps/api/serializers.py:106-121`). |
+
+No documentation claims a capability that does not exist. The gap is the
+opposite: the documents describe exactly the organization-level model that the
+audit found, and none of them anticipates project scope, roles as permissions, or
+client visibility.
+
+---
+
+## 6. Repository coverage checklist
+
+| Area | Inspected | Notes |
+|---|---|---|
+| Git state | Yes | `master`, HEAD `d87b4f2`, clean tree, no staged/unstaged/untracked files |
+| `apps/accounts` models, middleware, admin | Yes | Identity only; no tenant role logic |
+| `apps/organizations` models, roles, permissions, middleware, services, views, forms, admin | Yes | Core of the current model |
+| `apps/projects` models, views, forms, admin, urls | Yes | No services module exists |
+| `apps/teams` models, views, forms, admin, urls | Yes | No services module exists |
+| `apps/tasks` models, views, forms, services, transitions, admin, urls | Yes | |
+| `apps/tickets` models, views, forms, services, transitions, admin, urls | Yes | Ticket views read by name/route; service bodies read for assign rule |
+| `apps/activity` models, services, admin | Yes | No `views.py` exists (activity is rendered from task detail) |
+| `apps/notifications` models, events, services, views, linking, admin, context processor | Yes | Provider internals (`providers/`, `webhooks.py`, `dispatcher.py`) read only for surface determination, not audited for delivery logic |
+| `apps/dashboard` views, admin_views, admin_forms, urls | Yes | |
+| `apps/api` permissions, views, serializers, urls, exceptions | Yes | `pagination.py` inspected for page-size cap only |
+| `apps/core` middleware, http, identifiers, views | Yes | `safe_redirect_target` read |
+| Templates (all 38) | Yes, listed and the authorization-relevant ones read in full | `task_detail`, `project_detail`, `base.html`, `notification_list`, list pages |
+| Migrations (10 files) | Yes | Constraint and column inventory; no migration executed |
+| `config/settings/base.py`, `config/urls.py` | Yes | Middleware order, DRF defaults, media serving |
+| Tests (8 access-relevant files) | Yes, counts and class inventory | **Not executed** |
+| `docs/` set | Yes, targeted | `SECURITY.md`, `API.md`, `DATABASE_DESIGN.md`, `PROJECT_STATUS.md`, headings of others |
+| `PRODUCT_ROADMAP.md` | Yes, Phase 22/23 sections | Roadmap numbering differs from the brief's Phase 23 |
+| Background commands / management commands | Yes, filenames and purposes | `dispatch_notifications`, `purge_throttle_counters`, `generate_vapid_keys` — none touch authorization |
+| Runtime behaviour, browser, query counts | **No** | Out of scope for a read-only design phase |
+| Live database state | **No** | No connection or query was made against project data |
+| Git history beyond `d87b4f2` and the two preceding commits | Partially | `git log --oneline -8` inspected; no file blame analysis |
+
+---
+
+## 7. Finding → required-change index
+
+| Finding | Addressed by (design section) | Migration phase |
+|---|---|---|
+| AC-01 | §8.1, §8.3, §12, §13.2 | 6 |
+| AC-02 | §12, §13.1 | 6 |
+| AC-03 | §5.9, §9.3, §13.2 | 4 |
+| AC-04 | §5.8 | 2 |
+| AC-05 | §5.5, §9.3, §9.4 | 3 |
+| AC-06 | §5.10, §10, §11 | 5, 7 |
+| AC-07 | §5.6, §5.7, §7 | 3 |
+| AC-08 | §4, §5.4, §8 | 3 |
+| AC-09 | §13 | 6 |
+| AC-10 | §10, §13.2 | 6 |
+| AC-11 | §10.1 | 7 |
+| AC-12 | §10.1, §11.3 | 7 |
+| AC-13 | §14 | 8 |
+| AC-14 | §13.2 | 6 |
+| AC-15 | §8.4 | 3 |
+| AC-16 | §7.4, §8.4 | 3 |
+| AC-17 | §11.3 | 7 |
+| AC-18 | §10 | — (no action) |
+| AC-19 | §6.4 | — (no action) |
+| AC-20 | — | all phases |
+| AC-21 | — | 1–8 (test plan per phase) |
+
+`ACCESS_CONTROL_MIGRATION_PLAN.md` carries one phase per group above and a test
+plan that closes AC-21.
