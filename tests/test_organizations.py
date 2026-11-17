@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import threading
+
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.test import TestCase
+from django.db import connection
+from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
@@ -181,6 +184,72 @@ class InvitationTests(TestCase):
         with self.assertRaises(ValidationError):
             invitation.accept(user)
 
+    def test_expired_invitation_stops_being_pending(self):
+        _, invitation = add_or_invite_member(
+            organization=self.organization,
+            email="future@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        invitation.expires_at = timezone.now() - timezone.timedelta(seconds=1)
+        invitation.save(update_fields=["expires_at"])
+
+        self.assertFalse(Invitation.objects.pending().filter(pk=invitation.pk).exists())
+        # It still occupies the partial unique constraint until the lifecycle
+        # moves it to a terminal state.
+        self.assertTrue(
+            Invitation.objects.unresolved().filter(pk=invitation.pk).exists()
+        )
+
+    def test_expired_invitation_is_revoked_and_address_can_be_reinvited(self):
+        _, expired = add_or_invite_member(
+            organization=self.organization,
+            email="future@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        expired.expires_at = timezone.now() - timezone.timedelta(days=1)
+        expired.save(update_fields=["expires_at"])
+
+        outcome, replacement = add_or_invite_member(
+            organization=self.organization,
+            email="FUTURE@example.com",
+            role=Role.ADMIN,
+            invited_by=self.owner,
+        )
+
+        self.assertEqual(outcome, "invitation")
+        self.assertNotEqual(replacement.pk, expired.pk)
+        self.assertEqual(replacement.email, "future@example.com")
+        expired.refresh_from_db()
+        self.assertIsNotNone(expired.revoked_at)
+        self.assertFalse(expired.is_actionable)
+        self.assertFalse(Invitation.objects.pending().filter(pk=expired.pk).exists())
+        self.assertTrue(Invitation.objects.pending().filter(pk=replacement.pk).exists())
+
+        # The superseded link stays dead even for the right address.
+        user = make_user("future@example.com")
+        with self.assertRaises(ValidationError):
+            expired.accept(user)
+
+    def test_revoked_invitation_frees_the_address(self):
+        _, revoked = add_or_invite_member(
+            organization=self.organization,
+            email="future@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        revoked.revoke()
+
+        outcome, replacement = add_or_invite_member(
+            organization=self.organization,
+            email="future@example.com",
+            role=Role.MEMBER,
+            invited_by=self.owner,
+        )
+        self.assertEqual(outcome, "invitation")
+        self.assertNotEqual(replacement.pk, revoked.pk)
+
     def test_accept_view_requires_matching_email(self):
         owner_of_nothing = make_user("nobody@example.com")
         _, invitation = add_or_invite_member(
@@ -196,6 +265,49 @@ class InvitationTests(TestCase):
             )
         )
         self.assertEqual(response.status_code, 403)
+
+
+class InvitationConcurrencyTests(TransactionTestCase):
+    """Two simultaneous invites must not create two live invitations."""
+
+    def test_concurrent_invitations_leave_exactly_one_live_invitation(self):
+        owner = make_user("owner@example.com")
+        organization = make_org("Acme", owner)
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+
+        def invite() -> None:
+            try:
+                barrier.wait(timeout=10)
+                add_or_invite_member(
+                    organization=organization,
+                    email="future@example.com",
+                    role=Role.MEMBER,
+                    invited_by=owner,
+                )
+                results.append("created")
+            except ValidationError:
+                results.append("rejected")
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=invite) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        self.assertEqual(sorted(results), ["created", "rejected"])
+        live = Invitation.objects.pending().filter(
+            organization=organization, email="future@example.com"
+        )
+        self.assertEqual(live.count(), 1)
+        self.assertEqual(
+            Invitation.objects.filter(
+                organization=organization, email="future@example.com"
+            ).count(),
+            1,
+        )
 
 
 class MembershipRemovalTests(TestCase):

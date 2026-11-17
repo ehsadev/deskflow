@@ -15,9 +15,20 @@ from apps.activity.models import ActivityVerb
 from apps.activity.services import record_activity
 from apps.notifications import events as notification_events
 from apps.organizations.models import Membership
+from apps.projects.models import CLOSED_PROJECT_STATUSES
 
 from .models import Task, TaskStatus
 from .transitions import can_transition
+
+# Fields whose change is material enough for the ledger. Status and assignee
+# have their own events, so they are deliberately absent here.
+TASK_UPDATED_FIELDS: tuple[str, ...] = (
+    "title",
+    "description",
+    "project",
+    "priority",
+    "due_date",
+)
 
 
 @transaction.atomic
@@ -33,6 +44,13 @@ def create_task(
     due_date=None,
     actor: User,
 ) -> Task:
+    if project.status in CLOSED_PROJECT_STATUSES:
+        raise ValidationError(
+            {
+                "project": "New tasks cannot be created in a completed or archived project."
+            }
+        )
+
     task = Task(
         organization=organization,
         project=project,
@@ -124,6 +142,10 @@ def assign_task(*, task: Task, assignee: User | None, actor: User) -> Task:
             "The assignee must be an active member of the organization."
         )
 
+    if locked.assignee_id == (assignee.pk if assignee is not None else None):
+        # Re-submitting the same assignee is not a business event.
+        return locked
+
     locked.assignee = assignee
     locked.full_clean()
     locked.save(update_fields=["assignee", "updated_at"])
@@ -139,4 +161,51 @@ def assign_task(*, task: Task, assignee: User | None, actor: User) -> Task:
     )
     if assignee is not None:
         notification_events.task_assigned(task=locked, actor=actor)
+    return locked
+
+
+@transaction.atomic
+def update_task(*, task: Task, actor: User, changes: dict) -> Task:
+    """Apply an edit through one path, whatever the caller (form or API).
+
+    Material field changes produce a single ``UPDATED`` entry; assignment is
+    delegated to :func:`assign_task`, so it keeps its own event and
+    notification and cannot be duplicated by an edit that does not change it.
+    """
+    locked = Task.objects.select_for_update().get(pk=task.pk)
+    changed: list[str] = []
+
+    for field in TASK_UPDATED_FIELDS:
+        if field not in changes:
+            continue
+        value = changes[field]
+        if field == "title" and isinstance(value, str):
+            value = value.strip()
+        current = getattr(locked, field)
+        if field == "project":
+            current_id = getattr(locked, "project_id")
+            if current_id == (value.pk if value is not None else None):
+                continue
+        elif current == value:
+            continue
+        setattr(locked, field, value)
+        changed.append(field)
+
+    if changed:
+        locked.full_clean()
+        locked.save(update_fields=[*changed, "updated_at"])
+        record_activity(
+            organization=locked.organization,
+            actor=actor,
+            verb=ActivityVerb.UPDATED,
+            summary=f"{actor.display_name} updated task “{locked.title}”",
+            task=locked,
+            project=locked.project,
+            metadata={"fields": changed},
+        )
+
+    if "assignee" in changes:
+        assignee = changes["assignee"]
+        locked = assign_task(task=locked, assignee=assignee, actor=actor)
+
     return locked

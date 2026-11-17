@@ -21,6 +21,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.http import safe_redirect_target
+from apps.organizations.middleware import SESSION_KEY
 
 from .availability import all_availability
 from .channels import ChannelError, send_test_message
@@ -81,11 +82,45 @@ def mark_read(request: HttpRequest, pk) -> HttpResponse:
 
 @login_required
 def open_notification(request: HttpRequest, pk) -> HttpResponse:
+    """Open a notification's target inside its own organization context.
+
+    A notification can outlive the active organization selection: the user may
+    be working in one workspace while the notification belongs to another one
+    they still belong to. Switching the session before the redirect makes the
+    tenant-scoped detail route resolve the object it names, without ever
+    widening a queryset or trusting the stored URL.
+
+    Every refusal path falls back to the notification list: a target is only
+    followed when it is a same-origin path and its organization still has an
+    active membership for this recipient.
+    """
     notification = get_object_or_404(Notification, pk=pk, recipient=request.user)
     notification.mark_read()
-    if notification.url:
-        return redirect(notification.url)
-    return redirect("notifications:list")
+
+    target = safe_redirect_target(request, notification.url, fallback="")
+    if not target:
+        return redirect("notifications:list")
+
+    if notification.organization_id:
+        membership = next(
+            (
+                item
+                for item in request.memberships
+                if item.organization_id == notification.organization_id
+            ),
+            None,
+        )
+        if membership is None:
+            # The notification is the recipient's own record, so this is not a
+            # 404; the destination, however, must stay out of reach.
+            messages.info(
+                request,
+                "That notification's workspace is no longer available to you.",
+            )
+            return redirect("notifications:list")
+        request.session[SESSION_KEY] = str(notification.organization_id)
+
+    return redirect(target)
 
 
 @login_required

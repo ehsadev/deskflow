@@ -22,6 +22,15 @@ from apps.organizations.models import Membership, Organization
 from .models import Ticket, TicketStatus
 from .transitions import can_transition
 
+# Assignee and status have dedicated events, so editing them is not an
+# ``UPDATED`` entry.
+TICKET_UPDATED_FIELDS: tuple[str, ...] = (
+    "subject",
+    "description",
+    "category",
+    "priority",
+)
+
 
 @transaction.atomic
 def create_ticket(
@@ -104,6 +113,46 @@ def assign_ticket(*, ticket: Ticket, assignee: User | None, actor: User) -> Tick
     if assignee is not None:
         # `notify()` already suppresses self-notification, so no extra check.
         notification_events.ticket_assigned(ticket=locked, actor=actor)
+    return locked
+
+
+@transaction.atomic
+def update_ticket(*, ticket: Ticket, actor: User, changes: dict) -> Ticket:
+    """Apply an edit through one path, recording material changes once."""
+    locked = Ticket.objects.select_for_update().get(pk=ticket.pk)
+    changed: list[str] = []
+
+    for field in TICKET_UPDATED_FIELDS:
+        if field not in changes:
+            continue
+        value = changes[field]
+        if field == "subject" and isinstance(value, str):
+            value = value.strip()
+        current = getattr(locked, field)
+        if field == "category":
+            current_id = getattr(locked, "category_id")
+            if current_id == (value.pk if value is not None else None):
+                continue
+        elif current == value:
+            continue
+        setattr(locked, field, value)
+        changed.append(field)
+
+    if changed:
+        locked.full_clean()
+        locked.save(update_fields=[*changed, "updated_at"])
+        record_activity(
+            organization=locked.organization,
+            actor=actor,
+            verb=ActivityVerb.UPDATED,
+            summary=f"{actor.display_name} updated ticket #{locked.number}",
+            ticket=locked,
+            metadata={"fields": changed},
+        )
+
+    if "assignee" in changes:
+        locked = assign_ticket(ticket=locked, assignee=changes["assignee"], actor=actor)
+
     return locked
 
 

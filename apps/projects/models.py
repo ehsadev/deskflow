@@ -15,6 +15,18 @@ class ProjectStatus(models.TextChoices):
     ARCHIVED = "archived", "Archived"
 
 
+# A closed project keeps its existing tasks editable, but accepts no new ones.
+CLOSED_PROJECT_STATUSES: tuple[str, ...] = (
+    ProjectStatus.COMPLETED,
+    ProjectStatus.ARCHIVED,
+)
+OPEN_PROJECT_STATUSES: tuple[str, ...] = tuple(
+    status.value
+    for status in ProjectStatus
+    if status.value not in CLOSED_PROJECT_STATUSES
+)
+
+
 class ProjectRole(models.TextChoices):
     LEAD = "lead", "Lead"
     MEMBER = "member", "Member"

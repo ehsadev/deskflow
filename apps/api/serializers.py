@@ -6,7 +6,7 @@ from apps.accounts.models import User
 from apps.activity.models import Comment
 from apps.notifications.models import Notification
 from apps.organizations.models import Membership, Organization
-from apps.projects.models import Project
+from apps.projects.models import CLOSED_PROJECT_STATUSES, Project
 from apps.tasks.models import Task
 from apps.teams.models import Team
 from apps.tickets.models import Ticket
@@ -108,6 +108,14 @@ class TaskSerializer(serializers.ModelSerializer):
         if project.organization_id != organization.pk:
             raise serializers.ValidationError(
                 "Project belongs to another organization."
+            )
+        # A closed project keeps its tasks editable, but only in place: creating
+        # there, or moving a task in, is rejected.
+        if project.status in CLOSED_PROJECT_STATUSES and (
+            self.instance is None or project.pk != self.instance.project_id
+        ):
+            raise serializers.ValidationError(
+                "Tasks cannot be added to a completed or archived project."
             )
         return project
 

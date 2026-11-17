@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from django import forms
+from django.db.models import Q
 
 from apps.accounts.models import User
-from apps.projects.models import Project
+from apps.projects.models import OPEN_PROJECT_STATUSES, Project
 
 from .models import Task, TaskPriority, TaskStatus
 
@@ -30,9 +31,18 @@ class TaskForm(forms.ModelForm):
     def __init__(self, *args, organization, **kwargs):
         self.organization = organization
         super().__init__(*args, **kwargs)
-        self.fields["project"].queryset = Project.objects.filter(
-            organization=organization, status__in=["planned", "active", "on_hold"]
+        # New tasks only go into projects that accept them. An existing task's
+        # own project stays selectable even after it closes, so editing that task
+        # does not fail; any *other* closed project remains unavailable, which
+        # keeps the move-into-a-closed-project rule explicit.
+        projects = Project.objects.filter(
+            organization=organization, status__in=OPEN_PROJECT_STATUSES
         )
+        if self.instance.pk and self.instance.project_id:
+            projects = Project.objects.filter(organization=organization).filter(
+                Q(status__in=OPEN_PROJECT_STATUSES) | Q(pk=self.instance.project_id)
+            )
+        self.fields["project"].queryset = projects
         self.fields["assignee"].queryset = User.objects.filter(
             memberships__organization=organization, memberships__is_active=True
         ).order_by("email")

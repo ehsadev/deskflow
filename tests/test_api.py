@@ -6,8 +6,9 @@ from django.test import TestCase
 from django.urls import reverse
 
 from apps.activity.models import Activity
-from apps.projects.models import Project, ProjectMembership, ProjectRole
-from apps.tasks.models import TaskStatus
+from apps.notifications.models import EventType, Notification
+from apps.projects.models import Project, ProjectMembership, ProjectRole, ProjectStatus
+from apps.tasks.models import Task, TaskStatus
 
 from .factories import (
     add_member,
@@ -266,6 +267,138 @@ class ApiProjectCreationTests(TestCase):
                 organization=organization, name="Rolled back"
             ).exists()
         )
+
+
+class ApiTaskEditTests(TestCase):
+    """PATCH must share the HTML edit rules and side effects."""
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.task = make_task(
+            self.organization, self.project, self.owner, title="Original"
+        )
+        self.member = make_user("member@example.com")
+        add_member(self.organization, self.member)
+        self.client.force_login(self.owner)
+
+    def detail_url(self):
+        return reverse(
+            "api-v1:task-detail",
+            kwargs={"org_slug": self.organization.slug, "pk": self.task.pk},
+        )
+
+    def test_patch_assignment_records_activity_and_notification_once(self):
+        response = self.client.patch(
+            self.detail_url(),
+            {"assignee_id": str(self.member.pk)},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.assignee, self.member)
+        self.assertEqual(
+            Activity.objects.filter(task=self.task, verb="assigned").count(), 1
+        )
+        self.assertEqual(
+            Notification.objects.filter(
+                recipient=self.member, event_type=EventType.TASK_ASSIGNED
+            ).count(),
+            1,
+        )
+
+    def test_patching_the_same_assignee_again_is_a_no_op(self):
+        self.client.patch(
+            self.detail_url(),
+            {"assignee_id": str(self.member.pk)},
+            content_type="application/json",
+        )
+        self.client.patch(
+            self.detail_url(),
+            {"assignee_id": str(self.member.pk), "title": "Renamed"},
+            content_type="application/json",
+        )
+
+        self.assertEqual(
+            Activity.objects.filter(task=self.task, verb="assigned").count(), 1
+        )
+        self.assertEqual(
+            Notification.objects.filter(event_type=EventType.TASK_ASSIGNED).count(), 1
+        )
+
+    def test_patch_material_change_records_updated_activity(self):
+        response = self.client.patch(
+            self.detail_url(),
+            {"title": "Renamed", "priority": "high"},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.title, "Renamed")
+        updated = Activity.objects.filter(task=self.task, verb="updated")
+        self.assertEqual(updated.count(), 1)
+        self.assertEqual(set(updated.get().metadata["fields"]), {"title", "priority"})
+        self.assertFalse(
+            Activity.objects.filter(task=self.task, verb="assigned").exists()
+        )
+
+    def test_patch_with_a_foreign_assignee_is_rejected(self):
+        outsider = make_user("outsider@example.com")
+
+        response = self.client.patch(
+            self.detail_url(),
+            {"assignee_id": str(outsider.pk)},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.assignee)
+
+    def test_existing_task_in_a_closed_project_can_be_edited(self):
+        self.project.status = ProjectStatus.COMPLETED
+        self.project.save(update_fields=["status", "updated_at"])
+
+        response = self.client.patch(
+            self.detail_url(),
+            {"description": "Still editable"},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.description, "Still editable")
+
+    def test_creating_a_task_in_a_closed_project_is_rejected(self):
+        self.project.status = ProjectStatus.ARCHIVED
+        self.project.save(update_fields=["status", "updated_at"])
+
+        response = self.client.post(
+            reverse("api-v1:task-list", kwargs={"org_slug": self.organization.slug}),
+            {"title": "Blocked", "project": str(self.project.pk)},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Task.objects.filter(title="Blocked").exists())
+
+    def test_moving_a_task_into_a_closed_project_is_rejected(self):
+        closed = make_project(self.organization, self.owner, name="Closed")
+        closed.status = ProjectStatus.COMPLETED
+        closed.save(update_fields=["status", "updated_at"])
+
+        response = self.client.patch(
+            self.detail_url(),
+            {"project": str(closed.pk)},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.project, self.project)
 
 
 class ApiTaskAssignmentTests(TestCase):

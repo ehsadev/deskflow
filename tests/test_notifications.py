@@ -391,6 +391,190 @@ class NotificationAccessTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.context["notifications"]), 1)
 
+    def test_notification_in_another_organization_switches_context(self):
+        """A push about workspace B must not 404 just because A is active."""
+        from django.urls import reverse
+
+        from apps.organizations.middleware import SESSION_KEY
+        from apps.organizations.roles import Role
+
+        other_owner = make_user("other-owner@example.com")
+        other_organization = make_org("Zulu", other_owner)
+        add_member(other_organization, self.recipient, role=Role.MEMBER)
+        project = make_project(other_organization, other_owner)
+        task = make_task(other_organization, project, other_owner, title="Elsewhere")
+        notification = notify(
+            recipient=self.recipient,
+            organization=other_organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Elsewhere assigned",
+            url=reverse("tasks:detail", kwargs={"pk": task.pk}),
+            actor=other_owner,
+        )
+
+        self.client.force_login(self.recipient)
+        # Work in Acme while the notification belongs to Zulu.
+        session = self.client.session
+        session[SESSION_KEY] = str(self.organization.pk)
+        session.save()
+
+        response = self.client.get(
+            reverse("notifications:open", kwargs={"pk": notification.pk})
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            response["Location"],
+            reverse("tasks:detail", kwargs={"pk": task.pk}),
+        )
+        self.assertEqual(self.client.session[SESSION_KEY], str(other_organization.pk))
+        detail = self.client.get(response["Location"])
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.context["task"], task)
+
+    def test_notification_in_the_active_organization_keeps_the_context(self):
+        from django.urls import reverse
+
+        from apps.organizations.middleware import SESSION_KEY
+
+        add_member(self.organization, self.recipient)
+        project = make_project(self.organization, self.actor)
+        task = make_task(self.organization, project, self.actor, title="Local")
+        notification = notify(
+            recipient=self.recipient,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Local assignment",
+            url=reverse("tasks:detail", kwargs={"pk": task.pk}),
+            actor=self.actor,
+        )
+
+        self.client.force_login(self.recipient)
+        response = self.client.get(
+            reverse("notifications:open", kwargs={"pk": notification.pk})
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            response["Location"],
+            reverse("tasks:detail", kwargs={"pk": task.pk}),
+        )
+        self.assertEqual(self.client.session[SESSION_KEY], str(self.organization.pk))
+        self.assertEqual(self.client.get(response["Location"]).status_code, 200)
+
+    def test_revoked_membership_does_not_follow_the_target(self):
+        from django.urls import reverse
+
+        from apps.organizations.models import Membership
+
+        project = make_project(self.organization, self.actor)
+        task = make_task(self.organization, project, self.actor, title="Gone")
+        notification = notify(
+            recipient=self.recipient,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Removed assignment",
+            url=reverse("tasks:detail", kwargs={"pk": task.pk}),
+            actor=self.actor,
+        )
+        Membership.objects.filter(
+            organization=self.organization, user=self.recipient
+        ).delete()
+
+        self.client.force_login(self.recipient)
+        response = self.client.get(
+            reverse("notifications:open", kwargs={"pk": notification.pk})
+        )
+
+        self.assertRedirects(response, reverse("notifications:list"))
+        detail = self.client.get(reverse("tasks:detail", kwargs={"pk": task.pk}))
+        # Without an active membership the organization guard sends the
+        # request away instead of rendering the task.
+        self.assertIn(detail.status_code, (302, 403, 404))
+        self.assertNotContains(detail, "Gone", status_code=detail.status_code)
+
+    def test_unsafe_target_url_falls_back_to_the_inbox(self):
+        from django.urls import reverse
+
+        notification = notify(
+            recipient=self.recipient,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Phishing",
+            url="https://evil.example/steal",
+            actor=self.actor,
+        )
+        add_member(self.organization, self.recipient)
+
+        self.client.force_login(self.recipient)
+        response = self.client.get(
+            reverse("notifications:open", kwargs={"pk": notification.pk})
+        )
+
+        self.assertRedirects(response, reverse("notifications:list"))
+
+    def test_protocol_relative_target_url_is_rejected(self):
+        from django.urls import reverse
+
+        notification = notify(
+            recipient=self.recipient,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Phishing",
+            url="//evil.example/steal",
+            actor=self.actor,
+        )
+        add_member(self.organization, self.recipient)
+
+        self.client.force_login(self.recipient)
+        response = self.client.get(
+            reverse("notifications:open", kwargs={"pk": notification.pk})
+        )
+
+        self.assertRedirects(response, reverse("notifications:list"))
+
+    def test_stale_target_is_reached_but_stays_tenant_scoped(self):
+        from django.urls import reverse
+
+        add_member(self.organization, self.recipient)
+        notification = notify(
+            recipient=self.recipient,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="Stale",
+            url=reverse(
+                "tasks:detail", kwargs={"pk": "00000000-0000-0000-0000-000000000000"}
+            ),
+            actor=self.actor,
+        )
+
+        self.client.force_login(self.recipient)
+        response = self.client.get(
+            reverse("notifications:open", kwargs={"pk": notification.pk})
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.client.get(response["Location"]).status_code, 404)
+
+    def test_missing_url_returns_to_the_inbox(self):
+        from django.urls import reverse
+
+        add_member(self.organization, self.recipient)
+        notification = notify(
+            recipient=self.recipient,
+            organization=self.organization,
+            event_type=EventType.TASK_ASSIGNED,
+            title="No target",
+            actor=self.actor,
+        )
+
+        self.client.force_login(self.recipient)
+        response = self.client.get(
+            reverse("notifications:open", kwargs={"pk": notification.pk})
+        )
+
+        self.assertRedirects(response, reverse("notifications:list"))
+
     def test_intruder_cannot_open_someone_elses_notification(self):
         self.client.force_login(self.intruder)
         from django.urls import reverse

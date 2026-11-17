@@ -5,6 +5,7 @@ from __future__ import annotations
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.utils import timezone
 
 from apps.accounts.models import User
 
@@ -55,12 +56,38 @@ def add_or_invite_member(
             "Transfer of ownership requires an explicit transfer action."
         )
 
+    # Serialize invitation decisions for this organization. The row lock makes
+    # the "expire stale rows, then check for a live one" sequence atomic, so two
+    # concurrent invites cannot both observe an empty set and insert.
+    locked_organization = Organization.objects.select_for_update().get(
+        pk=organization.pk
+    )
+
+    # An expired invitation no longer holds the address. Revoke it explicitly
+    # before the duplicate check: the partial unique index cannot test expiry
+    # itself (its predicate must be immutable), so the lifecycle transition is
+    # what frees the address for a new invitation.
+    now = timezone.now()
+    unresolved = Invitation.objects.select_for_update().filter(
+        organization=locked_organization,
+        email=email,
+        accepted_at__isnull=True,
+        revoked_at__isnull=True,
+    )
+    expired_ids = [row.pk for row in unresolved if row.expires_at <= now]
+    if expired_ids:
+        Invitation.objects.filter(pk__in=expired_ids).update(
+            revoked_at=now, updated_at=now
+        )
+
     user = User.objects.filter(email__iexact=email).first()
     if user is not None and user.is_email_verified:
-        if Membership.objects.filter(organization=organization, user=user).exists():
+        if Membership.objects.filter(
+            organization=locked_organization, user=user
+        ).exists():
             raise ValidationError("That user is already a member of this organization.")
         membership = Membership.objects.create(
-            organization=organization, user=user, role=role, is_active=True
+            organization=locked_organization, user=user, role=role, is_active=True
         )
         return ("membership", membership)
 
@@ -70,14 +97,14 @@ def add_or_invite_member(
     # unknown address, so membership requires proof of the mailbox.
     if (
         Invitation.objects.pending()
-        .filter(organization=organization, email=email)
+        .filter(organization=locked_organization, email=email)
         .exists()
     ):
         raise ValidationError(
             "An invitation for that email address is already pending."
         )
     invitation = Invitation.objects.create(
-        organization=organization,
+        organization=locked_organization,
         email=email,
         role=role,
         invited_by=invited_by,

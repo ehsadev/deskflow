@@ -14,7 +14,7 @@ from apps.organizations.permissions import organization_required
 
 from .forms import TicketFilterForm, TicketForm
 from .models import Ticket, TicketStatus
-from .services import assign_ticket, change_ticket_status, create_ticket
+from .services import assign_ticket, change_ticket_status, create_ticket, update_ticket
 from .transitions import allowed_targets
 
 
@@ -130,9 +130,18 @@ def ticket_update(request: HttpRequest, pk) -> HttpResponse:
             request.POST, instance=ticket, organization=request.organization
         )
         if form.is_valid():
-            form.save()
-            messages.success(request, "Ticket updated.")
-            return redirect("tickets:detail", pk=ticket.pk)
+            try:
+                update_ticket(
+                    ticket=ticket,
+                    actor=request.user,
+                    changes=dict(form.cleaned_data),
+                )
+            except ValidationError as exc:
+                for field, errors in exc.message_dict.items():
+                    form.add_error(field if field in form.fields else None, errors)
+            else:
+                messages.success(request, "Ticket updated.")
+                return redirect("tickets:detail", pk=ticket.pk)
     else:
         form = TicketForm(instance=ticket, organization=request.organization)
     return render(request, "tickets/ticket_form.html", {"form": form, "ticket": ticket})

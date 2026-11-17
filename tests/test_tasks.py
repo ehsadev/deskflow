@@ -6,10 +6,18 @@ from django.urls import reverse
 
 from apps.activity.models import Activity, Comment
 from apps.activity.services import add_comment
+from apps.notifications.models import EventType, Notification
 from apps.organizations.middleware import SESSION_KEY
 from apps.organizations.roles import Role
+from apps.projects.models import ProjectStatus
+from apps.tasks.forms import TaskForm
 from apps.tasks.models import Task, TaskStatus
-from apps.tasks.services import assign_task, change_task_status, create_task
+from apps.tasks.services import (
+    assign_task,
+    change_task_status,
+    create_task,
+    update_task,
+)
 from apps.tasks.transitions import allowed_targets, can_transition
 
 from .factories import add_member, make_org, make_project, make_task, make_user
@@ -127,6 +135,93 @@ class TaskServiceTests(TestCase):
         self.assertTrue(Comment.objects.filter(pk=comment.pk).exists())
         self.assertTrue(Activity.objects.filter(task=task, verb="commented").exists())
 
+    def test_repeated_assignment_records_one_event_and_notification(self):
+        member = make_user("member@example.com")
+        add_member(self.organization, member)
+        task = make_task(self.organization, self.project, self.owner)
+
+        assign_task(task=task, assignee=member, actor=self.owner)
+        assign_task(task=task, assignee=member, actor=self.owner)
+
+        self.assertEqual(Activity.objects.filter(task=task, verb="assigned").count(), 1)
+        self.assertEqual(
+            Notification.objects.filter(
+                recipient=member, event_type=EventType.TASK_ASSIGNED
+            ).count(),
+            1,
+        )
+
+    def test_editing_unrelated_fields_never_emits_assignment_events(self):
+        task = make_task(self.organization, self.project, self.owner)
+
+        update_task(
+            task=task,
+            actor=self.owner,
+            changes={"description": "More detail", "priority": "high"},
+        )
+
+        self.assertFalse(Activity.objects.filter(task=task, verb="assigned").exists())
+        self.assertFalse(
+            Notification.objects.filter(event_type=EventType.TASK_ASSIGNED).exists()
+        )
+        self.assertEqual(Activity.objects.filter(task=task, verb="updated").count(), 1)
+
+    def test_unchanged_edit_records_no_activity(self):
+        task = make_task(self.organization, self.project, self.owner)
+        before = Activity.objects.filter(task=task).count()
+
+        update_task(
+            task=task,
+            actor=self.owner,
+            changes={
+                "title": task.title,
+                "description": "",
+                "project": self.project,
+                "priority": "medium",
+                "due_date": None,
+                "assignee": None,
+            },
+        )
+
+        self.assertEqual(Activity.objects.filter(task=task).count(), before)
+
+    def test_edit_that_changes_the_assignee_uses_the_assignment_service(self):
+        member = make_user("member@example.com")
+        add_member(self.organization, member)
+        task = make_task(self.organization, self.project, self.owner)
+
+        update_task(
+            task=task,
+            actor=self.owner,
+            changes={"title": "Renamed", "assignee": member},
+        )
+
+        task.refresh_from_db()
+        self.assertEqual(task.assignee, member)
+        self.assertEqual(Activity.objects.filter(task=task, verb="assigned").count(), 1)
+        self.assertEqual(Activity.objects.filter(task=task, verb="updated").count(), 1)
+        self.assertEqual(
+            Notification.objects.filter(
+                recipient=member, event_type=EventType.TASK_ASSIGNED
+            ).count(),
+            1,
+        )
+
+    def test_invalid_assignee_rolls_back_the_whole_edit(self):
+        outsider = make_user("outsider@example.com")
+        task = make_task(self.organization, self.project, self.owner)
+
+        with self.assertRaises(ValidationError):
+            update_task(
+                task=task,
+                actor=self.owner,
+                changes={"title": "Should not stick", "assignee": outsider},
+            )
+
+        task.refresh_from_db()
+        self.assertEqual(task.title, "Fix the thing")
+        self.assertFalse(Activity.objects.filter(task=task, verb="assigned").exists())
+
 
 class TaskIsolationTests(TestCase):
     def setUp(self):
@@ -238,3 +333,204 @@ class TaskQueryTests(TestCase):
         task.status = TaskStatus.DONE
         task.save(update_fields=["status"])
         self.assertFalse(task.is_overdue)
+
+
+class TaskEditWorkflowTests(TestCase):
+    """The edit form must use the assignment service, not write the column."""
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.task = make_task(self.organization, self.project, self.owner)
+        self.member = make_user("member@example.com")
+        add_member(self.organization, self.member)
+
+        self.client.force_login(self.owner)
+        session = self.client.session
+        session[SESSION_KEY] = str(self.organization.pk)
+        session.save()
+
+    def payload(self, **overrides):
+        data = {
+            "title": self.task.title,
+            "description": self.task.description,
+            "project": str(self.project.pk),
+            "priority": self.task.priority,
+            "assignee": "",
+            "due_date": "",
+        }
+        data.update(overrides)
+        return data
+
+    def edit_url(self):
+        return reverse("tasks:update", kwargs={"pk": self.task.pk})
+
+    def assigned_activity(self):
+        return Activity.objects.filter(task=self.task, verb="assigned")
+
+    def test_form_assignment_records_activity_and_notification_once(self):
+        response = self.client.post(
+            self.edit_url(),
+            self.payload(assignee=str(self.member.pk), title="Renamed"),
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.assignee, self.member)
+        self.assertEqual(self.task.title, "Renamed")
+        self.assertEqual(self.assigned_activity().count(), 1)
+        self.assertEqual(
+            Notification.objects.filter(
+                recipient=self.member, event_type=EventType.TASK_ASSIGNED
+            ).count(),
+            1,
+        )
+
+    def test_editing_again_with_the_same_assignee_does_not_duplicate_events(self):
+        self.client.post(
+            self.edit_url(),
+            self.payload(assignee=str(self.member.pk), title="First"),
+        )
+        self.client.post(
+            self.edit_url(),
+            self.payload(assignee=str(self.member.pk), title="Second"),
+        )
+
+        self.assertEqual(self.assigned_activity().count(), 1)
+        self.assertEqual(
+            Notification.objects.filter(
+                recipient=self.member, event_type=EventType.TASK_ASSIGNED
+            ).count(),
+            1,
+        )
+
+    def test_foreign_assignee_is_rejected_without_partial_edits(self):
+        outsider = make_user("outsider@example.com")
+
+        response = self.client.post(
+            self.edit_url(),
+            self.payload(assignee=str(outsider.pk), title="Should not stick"),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.assignee)
+        self.assertNotEqual(self.task.title, "Should not stick")
+        self.assertFalse(self.assigned_activity().exists())
+
+
+class TaskClosedProjectTests(TestCase):
+    """Closed projects keep existing tasks editable but accept no new ones."""
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.task = make_task(self.organization, self.project, self.owner)
+        self.login()
+
+    def login(self):
+        self.client.force_login(self.owner)
+        session = self.client.session
+        session[SESSION_KEY] = str(self.organization.pk)
+        session.save()
+
+    def set_status(self, project, status):
+        project.status = status
+        project.save(update_fields=["status", "updated_at"])
+
+    def payload(self, **overrides):
+        data = {
+            "title": self.task.title,
+            "description": self.task.description,
+            "project": str(self.project.pk),
+            "priority": self.task.priority,
+            "assignee": "",
+            "due_date": "",
+        }
+        data.update(overrides)
+        return data
+
+    def test_existing_task_stays_editable_in_a_closed_project(self):
+        for status in (ProjectStatus.COMPLETED, ProjectStatus.ARCHIVED):
+            with self.subTest(status=status):
+                self.set_status(self.project, status)
+                response = self.client.post(
+                    reverse("tasks:update", kwargs={"pk": self.task.pk}),
+                    self.payload(title=f"Edited while {status}"),
+                )
+
+                self.assertEqual(response.status_code, 302)
+                self.task.refresh_from_db()
+                self.assertEqual(self.task.title, f"Edited while {status}")
+
+    def test_edit_form_keeps_the_current_closed_project_selectable(self):
+        self.set_status(self.project, ProjectStatus.COMPLETED)
+
+        response = self.client.get(reverse("tasks:update", kwargs={"pk": self.task.pk}))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(self.project, response.context["form"].fields["project"].queryset)
+
+    def test_create_form_does_not_offer_closed_projects(self):
+        self.set_status(self.project, ProjectStatus.ARCHIVED)
+
+        form = TaskForm(
+            data={
+                "title": "New",
+                "description": "",
+                "project": str(self.project.pk),
+                "priority": "medium",
+                "assignee": "",
+                "due_date": "",
+            },
+            organization=self.organization,
+        )
+
+        self.assertFalse(form.is_valid())
+        self.assertIn("project", form.errors)
+
+    def test_service_rejects_new_tasks_in_closed_projects(self):
+        for status in (ProjectStatus.COMPLETED, ProjectStatus.ARCHIVED):
+            with self.subTest(status=status):
+                self.set_status(self.project, status)
+                with self.assertRaises(ValidationError):
+                    create_task(
+                        organization=self.organization,
+                        project=self.project,
+                        title="Should not be created",
+                        actor=self.owner,
+                    )
+
+    def test_task_cannot_be_moved_into_another_closed_project(self):
+        closed = make_project(self.organization, self.owner, name="Closed")
+        self.set_status(closed, ProjectStatus.ARCHIVED)
+
+        response = self.client.post(
+            reverse("tasks:update", kwargs={"pk": self.task.pk}),
+            self.payload(project=str(closed.pk), title="Moved"),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.project, self.project)
+        self.assertNotEqual(self.task.title, "Moved")
+
+    def test_creating_from_the_view_in_a_closed_project_creates_nothing(self):
+        self.set_status(self.project, ProjectStatus.COMPLETED)
+
+        response = self.client.post(
+            reverse("tasks:create"),
+            {
+                "title": "Blocked",
+                "description": "",
+                "project": str(self.project.pk),
+                "priority": "medium",
+                "assignee": "",
+                "due_date": "",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(Task.objects.filter(title="Blocked").exists())

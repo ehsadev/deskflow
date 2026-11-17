@@ -143,8 +143,25 @@ class Membership(TimeStampedModel):
 
 
 class InvitationQuerySet(models.QuerySet["Invitation"]):
-    def pending(self) -> "InvitationQuerySet":
+    def unresolved(self) -> "InvitationQuerySet":
+        """Rows that still occupy the partial unique constraint.
+
+        This is exactly the predicate of
+        ``unique_pending_invitation_per_email``: an invitation is "unresolved"
+        until it is accepted or revoked. Expired rows stay here until the
+        invitation service moves them to ``revoked``; a partial index predicate
+        cannot depend on the current time because PostgreSQL requires
+        immutable expressions.
+        """
         return self.filter(accepted_at__isnull=True, revoked_at__isnull=True)
+
+    def pending(self) -> "InvitationQuerySet":
+        """Invitations a recipient can still accept right now.
+
+        Expired rows are excluded even before they are formally revoked, so no
+        caller can mistake them for live invitations.
+        """
+        return self.unresolved().filter(expires_at__gt=timezone.now())
 
 
 class Invitation(TimeStampedModel):
@@ -200,6 +217,15 @@ class Invitation(TimeStampedModel):
     @property
     def is_expired(self) -> bool:
         return timezone.now() >= self.expires_at
+
+    def revoke(self, *, at=None) -> None:
+        """End this invitation's claim on the address.
+
+        Revoking is terminal: an accepted or revoked invitation is never
+        actionable again, and the partial unique constraint no longer sees it.
+        """
+        self.revoked_at = at or timezone.now()
+        self.save(update_fields=["revoked_at", "updated_at"])
 
     @property
     def is_actionable(self) -> bool:

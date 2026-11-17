@@ -23,11 +23,20 @@ from apps.notifications.models import Notification
 from apps.organizations.models import Membership, Organization
 from apps.projects.models import Project, ProjectMembership, ProjectRole
 from apps.tasks.models import Task
-from apps.tasks.services import assign_task, change_task_status, create_task
+from apps.tasks.services import (
+    assign_task,
+    change_task_status,
+    create_task,
+    update_task,
+)
 from apps.tasks.transitions import allowed_targets as task_allowed_targets
 from apps.teams.models import Team
 from apps.tickets.models import Ticket
-from apps.tickets.services import change_ticket_status, create_ticket
+from apps.tickets.services import (
+    change_ticket_status,
+    create_ticket,
+    update_ticket,
+)
 from apps.tickets.transitions import allowed_targets as ticket_allowed_targets
 
 from .permissions import IsOrganizationAdmin, IsOrganizationMember, IsRecipient
@@ -178,6 +187,23 @@ class TaskViewSet(OrganizationScopedViewSet):
         )
         return Response(self.get_serializer(task).data, status=status.HTTP_201_CREATED)
 
+    def update(self, request, *args, **kwargs):
+        """Route PATCH through the same service the HTML edit form uses."""
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        try:
+            task = update_task(
+                task=instance,
+                actor=request.user,
+                changes=dict(serializer.validated_data),
+            )
+        except ValidationError as exc:
+            detail = getattr(exc, "message_dict", None) or {"detail": exc.messages}
+            return Response(detail, status=status.HTTP_400_BAD_REQUEST)
+        return Response(self.get_serializer(task).data)
+
     @action(detail=True, methods=["get", "post"], url_path="comments")
     def comments(self, request, org_slug: str, pk: str | None = None):
         task = self.get_object()
@@ -268,6 +294,22 @@ class TicketViewSet(OrganizationScopedViewSet):
         return Response(
             self.get_serializer(ticket).data, status=status.HTTP_201_CREATED
         )
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        try:
+            ticket = update_ticket(
+                ticket=instance,
+                actor=request.user,
+                changes=dict(serializer.validated_data),
+            )
+        except ValidationError as exc:
+            detail = getattr(exc, "message_dict", None) or {"detail": exc.messages}
+            return Response(detail, status=status.HTTP_400_BAD_REQUEST)
+        return Response(self.get_serializer(ticket).data)
 
     @action(detail=True, methods=["post"], url_path="transition")
     def transition(self, request, org_slug: str, pk: str | None = None):

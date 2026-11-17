@@ -13,7 +13,7 @@ from apps.organizations.permissions import organization_required
 
 from .forms import TaskFilterForm, TaskForm
 from .models import Task, TaskStatus
-from .services import assign_task, change_task_status, create_task
+from .services import assign_task, change_task_status, create_task, update_task
 from .transitions import allowed_targets
 
 
@@ -117,9 +117,17 @@ def task_update(request: HttpRequest, pk) -> HttpResponse:
     if request.method == "POST":
         form = TaskForm(request.POST, instance=task, organization=request.organization)
         if form.is_valid():
-            form.save()
-            messages.success(request, "Task updated.")
-            return redirect("tasks:detail", pk=task.pk)
+            try:
+                # One service decides side effects, exactly like the API edit.
+                update_task(
+                    task=task, actor=request.user, changes=dict(form.cleaned_data)
+                )
+            except ValidationError as exc:
+                for field, errors in exc.message_dict.items():
+                    form.add_error(field if field in form.fields else None, errors)
+            else:
+                messages.success(request, "Task updated.")
+                return redirect("tasks:detail", pk=task.pk)
     else:
         form = TaskForm(instance=task, organization=request.organization)
     return render(request, "tasks/task_form.html", {"form": form, "task": task})

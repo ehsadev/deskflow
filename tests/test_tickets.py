@@ -312,6 +312,98 @@ class TicketAssignmentTests(TestCase):
         self.assertIsNone(foreign_ticket.assignee)
 
 
+class TicketEditWorkflowTests(TestCase):
+    """Ticket edits must use the services and record material changes once."""
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.assignee = make_user("assignee@example.com")
+        add_member(self.organization, self.assignee)
+        self.ticket = make_ticket(self.organization, self.owner, subject="Original")
+
+        self.client.force_login(self.owner)
+        session = self.client.session
+        session[SESSION_KEY] = str(self.organization.pk)
+        session.save()
+
+    def payload(self, **overrides):
+        data = {
+            "subject": self.ticket.subject,
+            "description": self.ticket.description,
+            "category": "",
+            "priority": self.ticket.priority,
+            "assignee": "",
+        }
+        data.update(overrides)
+        return data
+
+    def edit_url(self):
+        return reverse("tickets:update", kwargs={"pk": self.ticket.pk})
+
+    def assigned_activity(self):
+        return self.ticket.activities.filter(verb="assigned")
+
+    def assigned_notifications(self, recipient):
+        return Notification.objects.filter(
+            recipient=recipient, event_type=EventType.TICKET_ASSIGNED
+        )
+
+    def test_form_assignment_records_activity_and_notification_once(self):
+        response = self.client.post(
+            self.edit_url(),
+            self.payload(assignee=str(self.assignee.pk), subject="Renamed"),
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.ticket.refresh_from_db()
+        self.assertEqual(self.ticket.assignee, self.assignee)
+        self.assertEqual(self.ticket.subject, "Renamed")
+        self.assertEqual(self.assigned_activity().count(), 1)
+        self.assertEqual(self.assigned_notifications(self.assignee).count(), 1)
+        self.assertEqual(self.ticket.activities.filter(verb="updated").count(), 1)
+
+    def test_editing_with_the_same_assignee_does_not_duplicate_events(self):
+        self.client.post(self.edit_url(), self.payload(assignee=str(self.assignee.pk)))
+        self.client.post(
+            self.edit_url(),
+            self.payload(assignee=str(self.assignee.pk), subject="Second"),
+        )
+
+        self.assertEqual(self.assigned_activity().count(), 1)
+        self.assertEqual(self.assigned_notifications(self.assignee).count(), 1)
+
+    def test_unrelated_edit_records_an_updated_event_only(self):
+        self.client.post(self.edit_url(), self.payload(subject="Clarified"))
+
+        self.ticket.refresh_from_db()
+        self.assertEqual(self.ticket.subject, "Clarified")
+        self.assertEqual(self.ticket.activities.filter(verb="updated").count(), 1)
+        self.assertFalse(self.assigned_activity().exists())
+        self.assertFalse(
+            Notification.objects.filter(event_type=EventType.TICKET_ASSIGNED).exists()
+        )
+
+    def test_unchanged_edit_records_nothing(self):
+        self.client.post(self.edit_url(), self.payload())
+
+        self.assertFalse(self.ticket.activities.filter(verb="updated").exists())
+
+    def test_foreign_assignee_is_rejected_without_partial_edits(self):
+        outsider = make_user("outsider@example.com")
+
+        response = self.client.post(
+            self.edit_url(),
+            self.payload(assignee=str(outsider.pk), subject="Should not stick"),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.ticket.refresh_from_db()
+        self.assertIsNone(self.ticket.assignee)
+        self.assertEqual(self.ticket.subject, "Original")
+        self.assertFalse(self.assigned_activity().exists())
+
+
 class TicketPaginationTests(TestCase):
     """Pagination links must carry the filters that produced the page."""
 
