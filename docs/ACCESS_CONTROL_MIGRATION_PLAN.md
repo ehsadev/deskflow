@@ -2,7 +2,12 @@
 
 **Target design:** `docs/ACCESS_CONTROL_DESIGN.md`
 **Evidence:** `docs/ACCESS_CONTROL_AUDIT.md` (finding IDs `AC-nn` are used here)
-**Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`
+**Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`;
+plan reviewed at `013a7c40cead19f151fce79b7e561ed2dc3c0a1d`.
+**Document revision:** 2 — Phase 23.1 corrections (staged migration order for
+the `access` ⇄ `organizations` FK cycle, nullable `organization_role`,
+role-independent enforcement, the project-lead publishing decision, and the
+membership-type transition / notification-payload work).
 **Status:** plan only. No migration, model, service, template, or test below has
 been written.
 
@@ -61,35 +66,143 @@ enforcement), 4 → 7 (team before publish workflow only if publishing requires
 team-scoped validation — see OPEN-3), 5 → 7, 6 → 7 (a client must not be able to
 reach an endpoint that has no resolver yet).
 
-### 1.3 Migration files (proposed names)
+Phase 1 is itself split into ordered migrations, because `access` and
+`organizations` end up referencing each other (§1.3). The phase boundary stays
+the same; only the migration history inside it is staged.
+
+### 1.3 Migration dependency order (breaking the FK cycle)
+
+**The problem.** The final model contains two FKs pointing into each other's
+apps:
+
+- `access.Role.organization` → `organizations.Organization`
+- `organizations.Membership.organization_role` → `access.Role`
+
+Django resolves the *runtime* references lazily (`"organizations.Organization"`
+plus function-level imports), so the final models are correct. The **migration
+history** is not: a single `access/0001_initial` declaring
+`Role.organization` requires `organizations/0001_initial`, while an
+`organizations/0002` declaring `Membership.organization_role` requires
+`access/0001`. Authoring both as one change produces a dependency cycle that
+`makemigrations --check` and `migrate` reject.
+
+**DECISION — stage the history, keep the schema.** Six stages, each its own
+reversible migration, with no cycle:
+
+| Stage | Migration(s) | Does | Depends on |
+|---|---|---|---|
+| **A** | `access/0001_initial` | `Role` **without** `organization`; `Permission`; `RolePermission`; only the constraints that do not name `organization` (`rolepermission_unique`, `role_scope_type_valid`) | `accounts` |
+| **B** | *(existing)* `organizations/0001_initial` | Unchanged. `Organization`, `Membership.role` CharField + `membership_role_valid`, invitation. **No new FK.** | `accounts` |
+| **C** | `access/0002_role_organization` | `AddField(Role.organization, FK → organizations.Organization, null=True)`; adds `unique_role_key_per_organization`, `unique_system_role_key`, `role_system_matches_organization` | `organizations/0001` |
+| **D** | `organizations/0002_membership_organization_role_expand` | Adds nullable `organization_role` FK → `access.Role`, `membership_type`, `authorization_version`, `MembershipTransition`; renames `role` → `legacy_role` (nullable), drops `membership_role_valid` | `access/0002` |
+| **E** | `access/0003_seed_permissions`, `access/0004_seed_system_roles`, `organizations/0003_backfill_membership_role` | Catalog and system roles exist; membership rows mapped; `membership_type="internal"` for every existing row | `access/0002`, `organizations/0002` |
+| **F** | `organizations/0004_organization_role_enforce` | `AlterField(organization_role)` to the final nullability plus `CHECK membership_role_matches_type`; application reads/writes switch | `organizations/0003`, `access/0004` |
+
+```mermaid
+graph LR
+    accounts[accounts.0001]
+    org1[organizations.0001]
+    acc1[access.0001 Role/Permission/RolePermission, no org FK]
+    acc2[access.0002 Role.organization FK + constraints]
+    org2[organizations.0002 organization_role FK, membership_type, transition]
+    acc3[access.0003 seed permissions]
+    acc4[access.0004 seed system roles]
+    org3[organizations.0003 backfill membership roles]
+    org4[organizations.0004 enforce nullability + CHECK]
+    teams1[teams.0001]
+    proj1[projects.0001]
+    proj2[projects.0002 ProjectTeam]
+    proj3[projects.0003 backfill ProjectTeam]
+    proj4[projects.0004 ProjectMembership.role FK]
+    teams2[teams.0002 TeamMembership.role FK]
+    task2[tasks.0002 Task.team]
+
+    accounts --> org1
+    accounts --> acc1
+    org1 --> acc2
+    acc2 --> org2
+    acc2 --> acc3
+    acc3 --> acc4
+    org2 --> org3
+    acc4 --> org3
+    org3 --> org4
+    org1 --> teams1
+    teams1 --> proj1
+    proj1 --> proj2
+    proj2 --> proj3
+    acc4 --> proj4
+    proj1 --> proj4
+    acc4 --> teams2
+    teams1 --> teams2
+    teams1 --> task2
+    proj3 --> task2
+```
+
+**Properties to verify before writing any of it.**
+
+1. The graph is acyclic: `organizations.0001 → access.0001 → access.0002 →
+   organizations.0002 → …`, and every arrow points at a migration that already
+   exists at that point in the release.
+2. `access.0001` declares no FK into `organizations`. That is the only reason it
+   can be first, and it is the whole trick.
+3. `Role.organization` is **nullable in stage C and stays nullable** — that is
+   the final model (system roles have `organization IS NULL`). The partial
+   unique constraints are added with the column because they reference it.
+4. Stage D adds only nullable columns, so no existing row becomes invalid. The
+   nullability rule and the CHECK wait for stage F, after the backfill in E.
+5. `RolePermission.clean()` (the reach rule) needs only in-row data, so it can
+   ship in stage A and does not participate in the cycle.
+6. No application code is aware of the staging; the final models are ordinary
+   FKs and the deployments of stage A–F ship with `ACCESS_CONTROL_MODE=legacy`.
+7. Reversal is stage-local: `migrate organizations 0001` drops
+   `organization_role`/`membership_type`/`MembershipTransition`; `migrate access
+   0001` drops the role tables. No reversal requires dropping the other app's
+   tables.
+
+**Alternative evaluated and rejected — put `Role` inside `apps/organizations`.**
+It removes the cycle structurally, because `Membership.organization_role` would
+be an intra-app FK. It was rejected because it merges the policy substrate into
+the app that also owns membership services, middleware and tenant views. The
+design deliberately keeps `apps/access` free of Organization business logic so
+`policies.py` can be imported by `tasks`, `activity`, `api` and `dashboard`
+without pulling tenant views into the import graph. The cycle is an artifact of
+**creation order**, not of the final schema, so staging removes it without
+paying that coupling cost.
+
+**Alternative rejected — a bare UUID column on `Role` instead of a real FK.** It
+would break the one guarantee the model needs: that a role's organization is a
+real row, protected from deletion by `PROTECT`.
+
+### 1.4 Migration files (proposed names)
 
 | App | Migration | Contents |
 |---|---|---|
-| `access` | `0001_initial` | `Role`, `Permission`, `RolePermission` |
-| `access` | `0002_seed_permissions` | `RunPython` loading `catalog.py` |
-| `access` | `0003_seed_system_roles` | `RunPython` creating system roles + role permissions |
+| `access` | `0001_initial` | `Role` (no `organization`), `Permission`, `RolePermission` |
+| `access` | `0002_role_organization` | `Role.organization` FK (null), partial unique constraints, system/custom CHECK |
+| `access` | `0003_seed_permissions` | `RunPython` loading `catalog.py` |
+| `access` | `0004_seed_system_roles` | `RunPython` creating system roles + role permissions |
+| `access` | `0005_drop_legacy_role_columns` *(Phase 8)* | remove `legacy_role` from the three membership tables |
 | `projects` | `0002_projectteam` | `ProjectTeam` + unique constraint |
 | `projects` | `0003_backfill_projectteam` | `RunPython`, forward + reverse |
-| `organizations` | `0002_role_fk_expand` | drop role CHECK, rename `role`→`legacy_role` (nullable), add `role` FK null, add `membership_type` |
-| `organizations` | `0003_backfill_membership_role` | `RunPython` mapping + type default |
-| `organizations` | `0004_role_fk_enforce` | `AlterField(role, null=False)` |
-| `projects` | `0004_membership_role_fk` | same expand/backfill/enforce for `ProjectMembership`, plus `is_active` |
-| `teams` | `0002_membership_role_fk` | same for `TeamMembership`, plus `is_active` |
+| `projects` | `0004_membership_role_fk` | expand → backfill → enforce for `ProjectMembership.role`, plus `is_active` |
+| `organizations` | `0002_membership_organization_role_expand` | drop `membership_role_valid`, rename `role`→`legacy_role` (nullable), add nullable `organization_role` FK, add `membership_type`, `authorization_version`, `MembershipTransition` |
+| `organizations` | `0003_backfill_membership_role` | `RunPython` mapping to system roles + `membership_type` default |
+| `organizations` | `0004_organization_role_enforce` | final nullability + `membership_role_matches_type` CHECK |
+| `teams` | `0002_membership_role_fk` | same expand/backfill/enforce for `TeamMembership`, plus `is_active` |
 | `tasks` | `0002_team` | `team` FK null, `PROTECT`, index |
-| `tasks` | `0003_backfill_task_team` | `RunPython` from single `ProjectTeam` |
+| `tasks` | `0003_backfill_task_team` | `RunPython` from a single `ProjectTeam` |
 | `tasks` | `0004_visibility` | `visibility`, `published_at`, `published_by`, `client_title`, `client_summary`, CHECK constraints |
-| `activity` | `0002_visibility` | `Comment.visibility/published_at/published_by`, `Activity.is_client_visible/client_summary` |
 | `tasks` | `0005_visibility_backfill` | `RunPython` setting `internal` / `NULL` |
-| `activity` | `0003_visibility_backfill` | `RunPython` setting `internal` / `False` |
 | `tasks` | `0006_team_not_null` | `AlterField(team, null=False)` — **only after reconciliation is empty** |
-| `access` | `0004_drop_legacy_roles` *(Phase 8)* | remove `legacy_role` columns and old CHECKs |
+| `tasks` | `0007_drop_backfill_log` *(Phase 8)* | drop `TaskTeamBackfillLog` |
+| `activity` | `0002_visibility` | `Comment.visibility/published_at/published_by`, `Activity.is_client_visible/client_summary` |
+| `activity` | `0003_visibility_backfill` | `RunPython` setting `internal` / `False` |
+| `notifications` | `0003_audience_and_reference` | `audience`, `object_type`, `object_id`, `payload_safe` |
+| `notifications` | `0004_legacy_payload_flags` | `RunPython` setting `audience` from the recipient's membership type, `payload_safe=False` for every existing row |
 | `projects` | `0005_drop_project_team` *(Phase 8)* | remove `Project.team` |
 
-`access` must not depend on `organizations`; `organizations`, `projects`, and
-`teams` depend on `access`. `tasks` depends on `projects` (which depends on
-`teams` and `organizations`). The existing graph is
-`accounts → organizations → teams → projects → tasks → activity`, so
-`access` slots in as a leaf that `organizations` depends on.
+The pre-existing graph is `accounts → organizations → teams → projects → tasks →
+activity`; `notifications` depends on `accounts`, `organizations`, `tasks`.
 
 ---
 
@@ -134,26 +247,35 @@ configuration without a code revert.
 **Addresses:** the model substrate for AC-07/AC-08. Adds no enforcement, so it
 cannot change runtime behaviour.
 
-### 3.1 Schema (`access/0001_initial`)
+### 3.1 Schema (`access/0001_initial` + `access/0002_role_organization`)
 
-- `Role`: `id`, `organization` (FK, null), `key`, `name`, `description`,
-  `scope_type`, `is_system`, `is_active`, `created_at`, `updated_at`.
+Two migrations, for the reason in §1.3 (stage A and stage C).
+
+`access/0001_initial` — no `organization` column at all:
+
+- `Role`: `id`, `key`, `name`, `description`, `scope_type`, `is_system`,
+  `is_active`, `created_at`, `updated_at`.
 - `Permission`: `code` (pk), `description`, `category`, `scope_type`.
 - `RolePermission`: `id`, `role` FK, `permission` FK, unique `(role, permission)`.
+- Constraints: `role_scope_type_valid`, `rolepermission_unique`.
 
-Constraints exactly as design §5.2 and §5.4:
+`access/0002_role_organization` — adds the FK and the constraints that need it:
 
+- `AddField(Role.organization, FK → organizations.Organization, null=True)`;
+  `null=True` is the final state, because a system role has no organization.
 - `unique_role_key_per_organization` (partial, `organization IS NOT NULL`)
 - `unique_system_role_key` (partial, `organization IS NULL`)
 - `role_system_matches_organization`
-- `role_scope_type_valid`
-- `rolepermission_unique`
+
+Stage A deliberately carries no `is_system`/`organization` CHECK: the pair
+cannot be validated before the column exists, and a constraint added in the same
+migration that adds its column is harder to reverse cleanly.
 
 `RolePermission.clean()` enforces the reach rule; it is not a DB constraint
 (cross-table). Add a `RoleQuerySet.usable_in(organization)` helper used by the
 resolver.
 
-### 3.2 Catalog seed (`access/0002_seed_permissions`)
+### 3.2 Catalog seed (`access/0003_seed_permissions`)
 
 `apps/access/catalog.py` holds a tuple of `(code, description, category,
 scope_type)`. The migration iterates it and `update_or_create`s by `code`, so a
@@ -163,28 +285,37 @@ tenant action. Reverse: delete only the codes the migration introduced.
 Contents: the catalog in design §6.1–6.3. `report.export` is seeded but wired to
 nothing (audit AC-19).
 
-### 3.3 System roles (`access/0003_seed_system_roles`)
+### 3.3 System roles (`access/0004_seed_system_roles`)
 
-Create with `organization=NULL, is_system=True`:
+Runs after the backfill target exists, so it is the migration the Phase 3 data
+step depends on (`organizations/0003`). Create with
+`organization=NULL, is_system=True`:
 
 | key | scope | Permission set |
 |---|---|---|
-| `owner` | organization | design §7.1 owner column |
-| `admin` | organization | design §7.1 admin column |
+| `owner` | organization | design §7.1 owner column, **including** `organization.access_all_projects`, `organization.access_all_teams`, `visibility.publish`, `visibility.unpublish` |
+| `admin` | organization | design §7.1 admin column, same administrative additions |
 | `member` | organization | `organization.view`, `organization.view_members` **only** |
-| `project_lead` | project | design §7.2 lead column |
-| `project_contributor` | project | design §7.2 contributor column |
-| `observer` | project | design §7.2 observer column |
+| `project_lead` | project | design §7.2 lead column — **no** `visibility.publish`, **no** `visibility.unpublish` |
+| `project_contributor` | project | design §7.2 contributor column — no `visibility.*` |
+| `observer` | project | design §7.2 observer column — four `*.view` permissions, **no** `project.view_members` |
 | `team_manager` | team | design §7.3 manager column |
 | `team_member` | team | design §7.3 member column |
 
 Idempotent by `key` with `organization__isnull=True`. Reverse: delete these keys
-and their `RolePermission` rows. **OPEN-2 must be answered before this migration
-is finalized**, because it decides whether `project_lead` includes
-`visibility.publish`/`visibility.unpublish`.
+and their `RolePermission` rows.
 
-`member` intentionally receives no project/team permission. That is the seed
-half of the Phase 6 behaviour change.
+Two seed properties matter more than the rest and are asserted by tests:
+
+- **`member` receives no project or team permission** and no `access_all_*`
+  grant. That is the seed half of the Phase 6 behaviour change: an ordinary
+  member's access comes from `ProjectMembership`/`TeamMembership` rows created
+  by humans, never from the Organization role.
+- **`project_lead` receives no `visibility.publish`/`visibility.unpublish`.**
+  This is the closed OPEN-2 decision (design §7.2), not a pending question, so
+  the seed can be written and reviewed now. Organizations that want publishing
+  leads clone the role and add the permission; the seed never changes for that.
+  `owner`/`admin` keep both so every organization has a publishing path.
 
 ### 3.4 Tests
 
@@ -291,15 +422,21 @@ migration so a failure can be inspected between them.
 
 ### 5.1 Legacy role mapping
 
-| Source | Column | Legacy value | System role key | Scope |
-|---|---|---|---|---|
-| `organizations.Membership.role` | `role` | `owner` | `owner` | organization |
-| | | `admin` | `admin` | organization |
-| | | `member` | `member` | organization |
-| `projects.ProjectMembership.role` | `role` | `lead` | `project_lead` | project |
-| | | `member` | `project_contributor` | project |
-| `teams.TeamMembership.role` | `role` | `manager` | `team_manager` | team |
-| | | `member` | `team_member` | team |
+| Source | Legacy column | Legacy value | Target | System role key | Scope |
+|---|---|---|---|---|---|
+| `organizations.Membership.role` | `legacy_role` | `owner` | `organization_role` | `owner` | organization |
+| | | `admin` | `organization_role` | `admin` | organization |
+| | | `member` | `organization_role` | `member` | organization |
+| `projects.ProjectMembership.role` | `legacy_role` | `lead` | `role` | `project_lead` | project |
+| | | `member` | `role` | `project_contributor` | project |
+| `teams.TeamMembership.role` | `legacy_role` | `manager` | `role` | `team_manager` | team |
+| | | `member` | `role` | `team_member` | team |
+
+`membership_type` is set to `internal` for **every** existing row in the same
+backfill. No external member exists at this revision, so no row may be created
+with `organization_role = NULL`, and the CHECK in stage F would reject one.
+External memberships are created afterwards, deliberately, through
+§5.6.
 
 Unmapped values are a hard failure of the data migration: it raises with the
 table, row id, and value. A silent default would grant an unknown permission
@@ -314,28 +451,51 @@ role is `owner` after recording the affected ids in the release notes.
 
 ### 5.2 `organizations.Membership`
 
-`organizations/0002_role_fk_expand`:
+`organizations/0002_membership_organization_role_expand` (stage D of §1.3):
 
 ```python
 migrations.RemoveConstraint("membership", "membership_role_valid")
 migrations.RenameField("membership", "role", "legacy_role")
 migrations.AlterField("membership", "legacy_role",
                       models.CharField(max_length=16, null=True, blank=True))
-migrations.AddField("membership", "role",
-                    models.ForeignKey("access.Role", null=True,
-                                      on_delete=models.PROTECT))
+# nullable on purpose: no existing row has one yet, and external members never will
+migrations.AddField("membership", "organization_role",
+                    models.ForeignKey("access.Role", null=True, blank=True,
+                                      on_delete=models.PROTECT,
+                                      related_name="organization_memberships"))
 migrations.AddField("membership", "membership_type",
                     models.CharField(max_length=16, default="internal",
                                      choices=[("internal", "Internal"),
                                               ("external", "External")]))
+migrations.AddField("membership", "authorization_version",
+                    models.PositiveIntegerField(default=0))
 migrations.AddConstraint(... membership_type_valid ...)
+migrations.CreateModel("MembershipTransition", ...)
 ```
 
-`organizations/0003_backfill_membership_role`: map `legacy_role` using the table
-above, per row, chunked; assert zero unresolved.
+`organizations/0003_backfill_membership_role` maps `legacy_role` through the
+table above, per row and chunked, and sets `membership_type="internal"`. It
+asserts zero unresolved rows and zero rows with a `NULL` `organization_role`.
 
-`organizations/0004_role_fk_enforce`: `AlterField(role, null=False)` after a
-guard that raises if any row is unmapped.
+`organizations/0004_organization_role_enforce` (stage F):
+
+```python
+migrations.AddConstraint("membership", models.CheckConstraint(
+    condition=(Q(membership_type="external", organization_role__isnull=True)
+               | Q(membership_type="internal", organization_role__isnull=False)),
+    name="membership_role_matches_type"))
+```
+
+**Why `organization_role` is not `null=False`.** A single column cannot be both
+required and absent. The rule is "required for internal, forbidden for
+external", which is a row-local condition across two columns and therefore a
+`CHECK`, not a `NOT NULL`. Making the column non-nullable was rejected: it would
+force external members to hold some role, which is exactly the overloading this
+correction removes.
+
+The cross-table half — `organization_role.scope_type == "organization"`, the
+role belonging to the same organization, and `is_active` — cannot be a CHECK and
+is enforced by `clean()`, the services and the resolver (design §5.5).
 
 ### 5.3 `ProjectMembership` and `TeamMembership`
 
@@ -346,20 +506,30 @@ Same three-step shape.
   `legacy_role` (nullable), backfills, then enforces `null=False`.
 - `teams/0002_membership_role_fk` does the same for `TeamMembership`.
 
-`TeamMembership.clean()` gains: the user must have an **internal** active
-organization membership (rejects external, per requirement 2.2). Existing
-external rows cannot exist yet because `membership_type` is new and defaults to
-internal.
+These two keep a non-nullable `role`, unlike `organization_role`: a project or
+team assignment exists only to carry a role, so a row without one is meaningless.
+`Membership` is different because an external membership legitimately has no
+Organization role at all.
+
+`TeamMembership.clean()` and the service gain: the user must have an **active
+internal** organization membership in the team's organization (rejects external,
+per requirement 2.2). Existing external rows cannot exist yet, because
+`membership_type` is new and every backfilled row is internal.
+
+`add_project_member` gains the allowlist check: for an external member the role
+must be within `EXTERNAL_PERMISSION_ALLOWLIST`, so `project_lead`/
+`project_contributor` are refused (design §5.6).
 
 ### 5.4 Dual-write during the transition window
 
 Only needed if deployments cannot take a short write pause. When
-`ACCESS_ROLE_DUAL_WRITE=True`, `Membership.save()` and the two assignment models
-write `legacy_role = role.key` alongside the FK. This keeps any older process
-that is still running during a rolling restart correct. Default `False`.
+`ACCESS_ROLE_DUAL_WRITE=True`, `Membership.save()` writes
+`legacy_role = organization_role.key` and the two assignment models write
+`legacy_role = role.key` alongside the FK. This keeps any older process that is
+still running during a rolling restart correct. Default `False`.
 
-`RunPython` reverse of the backfill restores `legacy_role` from `role.key`, so
-Phase 3 is reversible even after Phase 6.
+`RunPython` reverse of the backfill restores `legacy_role` from the FK's `key`,
+so Phase 3 is reversible even after Phase 6.
 
 ### 5.5 Revocation propagation (AC-15)
 
@@ -394,7 +564,67 @@ re-adds deliberately. This satisfies the roadmap item
 membership — otherwise a stale project/team row can be created for someone who
 cannot use it.
 
-### 5.6 Tests
+### 5.6 Membership-type transitions (design §9.5)
+
+`membership_type` is written by exactly one function,
+`apps/organizations/services.py:convert_membership_type(*, membership, new_type,
+actor, reason)`. It is not a form field, not a serializer field, and not an admin
+field (`MembershipAdmin` renders it read-only).
+
+```python
+@transaction.atomic
+def convert_membership_type(*, membership, new_type, actor, reason):
+    m = Membership.objects.select_for_update() \
+        .select_related("organization", "user").get(pk=membership.pk)
+    previous = m.membership_type
+    if previous == new_type:
+        raise ValidationError("The membership already has that type.")
+    require_permission(actor, "organization.manage_members", organization=m.organization)
+    if actor.pk == m.user_id: raise ValidationError("A membership cannot convert itself.")
+
+    revoked = {"project_memberships": [], "team_memberships": []}
+    if new_type == "external":
+        revoked["project_memberships"] = list(
+            ProjectMembership.objects.filter(user=m.user, is_active=True,
+                project__organization=m.organization).values_list("pk", flat=True))
+        ProjectMembership.objects.filter(pk__in=revoked["project_memberships"]).update(is_active=False)
+        revoked["team_memberships"] = list(
+            TeamMembership.objects.filter(user=m.user, is_active=True,
+                team__organization=m.organization).values_list("pk", flat=True))
+        TeamMembership.objects.filter(pk__in=revoked["team_memberships"]).update(is_active=False)
+        m.organization_role = None
+    else:
+        # a role must be supplied explicitly; never restored from history
+        ...
+    m.membership_type = new_type
+    m.authorization_version += 1
+    m.save(update_fields=["membership_type", "organization_role",
+                          "authorization_version", "updated_at"])
+    MembershipTransition.objects.create(
+        membership=m, organization=m.organization, user=m.user, actor=actor,
+        previous_type=previous, new_type=new_type,
+        revoked_assignments=revoked, reason=reason)
+    drop_internal_notification_subscriptions(m.user, m.organization)   # §7.4
+    return revoked
+```
+
+Rules encoded above, each with a test:
+
+- project and team assignments are **deactivated, never kept**;
+- `organization_role` is cleared in the same transaction as `membership_type`,
+  so the CHECK can never see an inconsistent pair;
+- no project membership is created by the conversion — the operator re-grants
+  `observer` rows deliberately;
+- the transition row is written in the same transaction, so an audit row cannot
+  be missing for a successful change;
+- `authorization_version` invalidates sessions; the middleware compares the
+  session copy with the row on every request (design §9.5 step 8).
+
+Existing owner invitations (`Invitation.role="owner"`) are revoked by the Phase 3
+data step described in §5.1, so no conversion can be triggered from an
+invitation acceptance.
+
+### 5.7 Tests
 
 - Every legacy value maps to the expected system role key; counts match per
   table.
@@ -408,17 +638,27 @@ cannot use it.
   invitations are revoked by the migration's data step.
 - Custom role from another organization is rejected on assignment
   (`clean()` + service).
+- Internal → external conversion deactivates every project and team assignment,
+  clears `organization_role`, bumps `authorization_version`, and writes exactly
+  one `MembershipTransition` with the revoked ids and the reason.
+- The `membership_role_matches_type` CHECK rejects `internal` with a `NULL` role
+  and `external` with a non-`NULL` role.
+- External → internal conversion without an explicit role is rejected; existing
+  `observer` project memberships are deactivated, not promoted.
+- An external member's `project_lead` assignment is rejected by the allowlist.
 
-### 5.7 Acceptance criteria
+### 5.8 Acceptance criteria
 
-- Zero rows with `role IS NULL` or `legacy_role NOT IN` the mapped set.
+- Zero rows with `organization_role IS NULL` **while `membership_type =
+  "internal"`**, zero rows with an organization role of the wrong scope, and
+  zero rows with `legacy_role NOT IN` the mapped set.
 - Row counts per role key equal the pre-migration counts per string value.
 - `ACCESS_CONTROL_MODE=legacy` still passes the full suite, because nothing reads
   the FK yet.
 - No template, serializer, or view changed in this phase except the removal of
   `owner` from `InvitationForm`/`Invitation.role`.
 
-### 5.8 Rollback
+### 5.9 Rollback
 
 `migrate organizations 0001` / `projects 0001` / `teams 0001` is available
 **only** while `legacy_role` exists. Do not run Phase 8 before this window is
@@ -600,6 +840,24 @@ Index(fields=["visibility", "published_at"], name="task_visibility_idx")
 `Comment` gets the same paired CHECK
 (`comment_publication_consistent`).
 
+`notifications/0003_audience_and_reference` — the schema half of design §10.2:
+
+```python
+membership_type_at_delivery -> renamed audience = CharField("internal"|"client", default="internal")
+object_type = CharField(max_length=32, blank=True)   # "task" | "ticket" | ""
+object_id   = UUIDField(null=True, blank=True)
+payload_safe = BooleanField(default=True)            # new rows are safe by construction
+```
+
+`payload_safe=True` is the default **for new rows only**; the Phase 7 data
+migration in §9.3 sets it to `False` for every row that already exists, because
+those rows contain internal text in `title`/`body`. No existing column is
+dropped in this phase.
+
+`notifications/0004_legacy_payload_flags` runs in Phase 7 (§9.3), not here: it
+needs the resolver to decide `audience`, and the resolver does not exist until
+Phase 6.
+
 ### 7.2 Backfill (`tasks/0005`, `activity/0003`)
 
 A single `UPDATE`-equivalent `RunPython`, chunked:
@@ -678,6 +936,32 @@ invalidation.
   is put in the context by the existing
   `apps/organizations/context_processors.py:organization_context`, replacing
   ad-hoc booleans such as `can_manage` (`apps/projects/views.py:87`).
+- The resolver implements the two gates of design §8.1: `ADMITTED(scope)`
+  (a membership row, or `organization.access_all_projects` /
+  `access_all_teams`) **before** the action-permission lookup. A permission
+  without admission denies; admission without a permission denies.
+
+### 8.2a Access provisioning — no implicit membership creation
+
+Phase 6 narrows access for every ordinary member (`member` holds no project or
+team permission, and admission needs a row). That narrowing is a data problem as
+much as a code problem, and **the migration does not solve it automatically**:
+
+- **No `RunPython` creates `ProjectMembership` or `TeamMembership` rows.** The
+  team backfill in Phase 4 is the only data step that assigns a team, and it
+  works from the project's own declared team, not from a guess. Nothing derives
+  a project membership from an organization membership, because doing so would
+  re-create exactly the implicit inheritance the design removes.
+- Provisioning is an operational step before enforcement: shadow mode (§8.1 of
+  this plan) reports which real users would lose which project, and an
+  administrator grants the intended `ProjectMembership` rows through the
+  existing UI/API, one project at a time.
+- The release notes must name the change: "organization membership no longer
+  grants project access; project access is granted per project".
+- A read-only management command `report_missing_project_access --organization
+  SLUG` lists internal members whose historical activity (assigned tasks,
+  comments) falls in projects they are not a member of, so the operator has a
+  worklist instead of a surprise. It writes nothing.
 
 ### 8.3 Call-site conversion (complete list)
 
@@ -794,16 +1078,44 @@ record the project status in the activity summary.
 
 - `apps/notifications/services.py:notify()` rejects a recipient whose
   organization membership is external unless
-  `event_type in CLIENT_SAFE_EVENTS` (initially empty).
+  `event_type in CLIENT_SAFE_EVENTS` (initially empty), and builds every payload
+  through `apps/notifications/payloads.py` — reference plus generic text only
+  (design §10.2a). The event modules stop interpolating `task.title`,
+  `project.name`, priority and comment excerpts into `title`/`body`.
 - `apps/notifications/views.py:84-125` `open_notification` resolves the parsed
   target through the same policy as the destination view; failure returns the
   inbox with the existing informational message.
-- No notification rows are deleted or rewritten by unpublish.
+- The inbox, the API list and every channel renderer consult `payload_safe` and
+  the recipient's current access (design §10.2b): a row whose payload is unsafe
+  shows no title, body, project name or actor unless the recipient can still
+  read the referenced object.
+- `notifications/0004_legacy_payload_flags` (the data half of design §10.2):
+  sets `audience` from the recipient's `membership_type` and `payload_safe=False`
+  for every pre-existing row. It rewrites **no** text — a guessed sanitizer would
+  either destroy the audit trail or leave the leak, and the render-time rule
+  handles both without inventing content.
+- `convert_membership_type` (§5.6) drops the user's Web Push, Telegram and
+  WhatsApp subscriptions for internal event types in the same transaction.
+- No notification rows are deleted or rewritten by unpublish, by a role change,
+  or by a membership-type change. The recall limitation for already-delivered
+  external messages is documented, not worked around (design §10.2c).
 
 ### 9.4 Tests
 
-- Publish denied to `project_contributor`, allowed to `project_lead` and
-  `organization admin`; denied entirely to an external member.
+- Publish denied to `project_contributor` **and to the seeded
+  `project_lead`**, allowed to `owner`/`admin`, allowed to a custom clone of
+  `project_lead` that adds `visibility.publish`, and denied entirely to an
+  external member.
+- `visibility.unpublish` is tested independently of `visibility.publish`: a role
+  holding only one of them can perform only that action.
+- A new notification's stored row and its Web Push payload contain no task
+  title, project name, priority, comment text or actor email (assert the exact
+  field set).
+- A legacy notification (`payload_safe=False`) for an object the recipient can no
+  longer read renders without its stored title/body, and its link lands in the
+  inbox.
+- A notification pointing at an unpublished task renders through the fallback and
+  never shows the `client_title` from the payload.
 - `PATCH` with `visibility`/`published_at`/`client_title` is rejected.
 - Published task is absent from every client surface after unpublish (list,
   detail, dashboard, search, comments, API).
@@ -845,7 +1157,7 @@ rollback.
 
 | Removal | Migration | Precondition |
 |---|---|---|
-| `Membership.legacy_role`, `ProjectMembership.legacy_role`, `TeamMembership.legacy_role` | `access/0004_drop_legacy_roles` (in the owning apps) | `ACCESS_ROLE_DUAL_WRITE=False` for one full cycle; no code reads `legacy_role` |
+| `Membership.legacy_role`, `ProjectMembership.legacy_role`, `TeamMembership.legacy_role` | `access/0005_drop_legacy_role_columns` (operations applied to the three owning apps) | `ACCESS_ROLE_DUAL_WRITE=False` for one full cycle; no code reads `legacy_role` |
 | Old CHECK constraints `membership_role_valid`, `team_membership_role_valid` | same | already dropped for membership in Phase 3; teams in Phase 3 |
 | `ROLE_RANK`, `role_at_least`, `roles_at_least`, `role_required` | code only | no call sites remain |
 | `Project.team` | `projects/0005_drop_project_team` | `ProjectTeam` backfill verified; no code reads `Project.team`; template updated |
@@ -886,7 +1198,8 @@ recorded explicitly so the release is not mistaken for a reversible one.
 
 | Surface | Before | After Phase 4 | After Phase 6/7 | Compatibility |
 |---|---|---|---|---|
-| `Membership.role` in JSON | `"admin"` | unchanged (string key) | `"admin"` + `role_detail` | Backwards compatible |
+| `Membership.role` in JSON | `"admin"` | `organization_role` (nested brief) + `role` as a deprecated string alias | `organization_role`; `role` removed in Phase 8 | Additive, then a documented deprecation |
+| External membership in JSON | absent | `membership_type` (read-only) | same | Additive |
 | `Project.team` in JSON | uuid or null | unchanged | still returned (deprecated) until Phase 8 | Backwards compatible until Phase 8 |
 | `Project.teams` | absent | absent | added (list) | Additive |
 | `Task.team` | absent | added, may be null for legacy | same | Additive |
@@ -930,11 +1243,11 @@ endpoint keeps its server-side check.
 | 0 | none | full suite (baseline) |
 | 1 | catalog seed idempotency, reach rule, cross-org role rejection, reverse migration | full suite |
 | 2 | backfill cardinality, cross-org skip/report, idempotency, reverse | suite + `test_teams_projects` |
-| 3 | role mapping per value, FK PROTECT, revocation propagation, external team membership rejection, owner-invitation revocation | suite + `test_organizations` (role tests updated from rank to permissions in Phase 6, not here), `test_security_regressions.MembershipRevocationTests` |
+| 3 | role mapping per value, FK PROTECT, revocation propagation, external team membership rejection, owner-invitation revocation, both transition directions with `MembershipTransition` and `authorization_version` | suite + `test_organizations` (role tests updated from rank to permissions in Phase 6, not here), `test_security_regressions.MembershipRevocationTests` |
 | 4 | backfill 0/1/2 teams, cross-org rejection, `set_task_team`, team-required create, `PROTECT`, reverse via log | suite + `test_tasks`, `test_api.ApiTaskTests` |
 | 5 | publication CHECKs, backfill all-internal, defaults | suite |
-| 6 | audit AC-21 items 1–4, 8, 9–11, 14–15; HTML/API parity; query counts; external denial sweep | full suite, `test_query_counts`, `test_dashboard`, `test_team_permissions`, `test_api` |
-| 7 | publish/unpublish permissions and audit rows, client serializer key set, comment publication, notification refusal, `open_notification` re-check, admin read-only | full suite + `test_notifications` |
+| 6 | audit AC-21 items 1–4, 8, 9–11, 14–15, 19–20; HTML/API parity; permission-without-admission and admission-without-permission denials; query counts; external denial sweep; `report_missing_project_access` | full suite, `test_query_counts`, `test_dashboard`, `test_team_permissions`, `test_api` |
+| 7 | publish/unpublish permissions and audit rows (including denial for the seeded `project_lead`), client serializer key set, comment publication, notification refusal, payload field-set assertions, `payload_safe` legacy rendering, `open_notification` re-check, admin read-only | full suite + `test_notifications` |
 | 8 | removals leave no dangling references; admin forms validate; docs commands verified | full suite + `test_admin_ops` |
 
 Test-execution rules for the implementation phases: run the focused module
@@ -979,6 +1292,20 @@ the change is called out in the release notes.
     `docs/PROJECT_STATUS.md` describe the shipped model, not the plan.
 15. No legacy role string remains in application code, and the only remaining
     occurrence is a historical migration.
+16. No authorization decision anywhere reads a role key or a role rank; a custom
+    role with the same `RolePermission` rows as a system role behaves identically
+    (tested).
+17. Organization-wide administrative reach is the pair
+    `organization.access_all_projects`/`access_all_teams` plus the action
+    permissions, removable by editing a role, and bounded by the tenant check.
+18. A membership converted internal → external has no remaining internal
+    permission, no team assignment, no internal project role, no internal
+    notification subscription, and one `MembershipTransition` row naming the
+    actor, the reason and every revoked assignment.
+19. Outbound notification payloads (in-app, Web Push, Telegram, WhatsApp) carry
+    no task title, project name, priority, comment excerpt or `Activity.metadata`,
+    and a notification whose target is no longer readable renders through the
+    fallback. The recall limitation is stated in the release notes.
 
 ---
 
@@ -991,6 +1318,7 @@ the change is called out in the release notes.
 | Legacy tasks cannot be mapped to one team | Explicit reconciliation workflow, no auto-assignment, `NOT NULL` deferred |
 | Publishing leaks internal text | Independent `client_title`/`client_summary`; CHECK constraints; allowlist client serializer; key-set assertions in tests |
 | Custom roles become a privilege-escalation vector | Reach rule, catalog-only permissions, anti-amplification rule, cross-organization re-check |
-| Notification inbox retains internal detail after downgrade | External recipients refused from the start; no retroactive rewriting of delivered rows; documented as a retention decision |
+| Notification inbox retains internal detail after downgrade | Three independent controls: external recipients are refused internal event types from the start; new payloads contain a reference and generic text only; legacy rows carry `payload_safe=False` and render through a current-access check. Already-delivered Web Push/Telegram/WhatsApp messages cannot be recalled — stated as a limitation, which is why payload content is the preventive control |
+| Membership type flipped without cleanup leaves internal roles behind | `convert_membership_type` is the only writer: it revokes project and team assignments, clears `organization_role`, bumps `authorization_version`, and writes `MembershipTransition` in one transaction; the `membership_role_matches_type` CHECK blocks inconsistent rows |
 | Admin bypasses new invariants | `full_clean()` in admin forms; publication fields read-only; documented staff-only boundary |
 | Query-count regressions from the resolver | Request-scoped context, `select_related` on role/permission joins, exact query-count guards retained and updated only for a constant increase |

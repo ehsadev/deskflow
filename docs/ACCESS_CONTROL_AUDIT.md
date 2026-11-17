@@ -1,5 +1,8 @@
 # Access control audit
 
+**Document revision:** 2 — Phase 23.1 corrections. Findings AC-05, AC-07, AC-11,
+AC-15, AC-20 and AC-21 were extended, AC-22 was added, and the index in §7 was
+re-cut against the revised design. The code evidence is unchanged.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`
 **Audit date:** 2026-11-17
 **Method:** static inspection of the working tree at the revision above.
@@ -310,11 +313,13 @@ organization's projects, tasks, comments, activity, tickets and member
 directory (AC-01). There is no field, no queryset and no serializer where the
 distinction could be introduced without a schema change.
 
-**Required future change.** `membership_type` (`internal`/`external`),
+**Required future change.** `membership_type` (`internal`/`external`) with a
+**nullable** `organization_role` FK that is `NULL` for external members,
 `EXTERNAL_PERMISSION_ALLOWLIST`, empty `ORG_PERMS` for external members,
 refusal of `TeamMembership` for external members, a client-safe middleware
-branch in `organization_required`, and a client project picker. See design
-§5.5, §9.3–9.4.
+branch in `organization_required`, and a client project picker. There is also no
+path that converts an internal membership to external without leaving internal
+permissions behind — see AC-22. See design §5.5, §5.6, §9.3–9.5.
 
 **Dependencies.** AC-01, AC-06.
 
@@ -393,10 +398,13 @@ delegated authority: an operator who sets a project lead expects that person to
 manage the project, and today they cannot (while every other member can edit its
 tasks). This is both a usability and an auditability defect.
 
-**Required future change.** Replace both `role` columns with FKs to
-scope-appropriate Roles; seed `project_lead`, `project_contributor`,
-`project_observer`, `team_manager`, `team_member`; move the hard-coded `"lead"`
-literals into constants/services.
+**Required future change.** Replace all three `role` columns with FKs to
+scope-appropriate Roles — `Membership.organization_role` (nullable, organization
+scope), `ProjectMembership.role` (project scope), `TeamMembership.role` (team
+scope) — and do not reuse one generic field across scopes. Seed `owner`,
+`admin`, `member`, `project_lead`, `project_contributor`, `observer`,
+`team_manager`, `team_member`; move the hard-coded `"lead"` literals into
+constants/services.
 
 **Dependencies.** AC-08, migration plan Phase 3.
 
@@ -542,8 +550,26 @@ list are recipient-scoped only, so no later check removes the content.
 
 **Required future change.** `notify()` refuses external recipients for internal
 event types; `CLIENT_SAFE_EVENTS` starts empty; a client-facing event type is
-added only with a client-safe payload; `open_notification` re-checks object
-access. See design §10.1.
+added only with a client-safe payload; new notifications store a reference and
+generic text instead of object content; legacy rows carry `payload_safe=False`
+and render through a current-access check; `open_notification` re-checks object
+access. See design §10.1, §10.2.
+
+**Why an audience guard alone is not enough.** The durable objects are the
+**stored rows and the already-delivered messages**, and neither is fixed by a
+send-time check:
+
+- a recipient can be converted from internal to external after delivery
+  (AC-22), so a correct-at-send-time notification becomes an internal leak in an
+  inbox that no longer has access to the task;
+- the inbox and the API list are recipient-scoped only; no later filter removes
+  the title, project name, priority or comment excerpt once written;
+- Web Push, Telegram and WhatsApp copies are outside the application entirely.
+
+So the control has to be preventive at authoring time (payload contains no
+object text) plus re-evaluated at render time (current access decides whether
+stored text may be shown), and the recall limitation must be stated rather than
+assumed away.
 
 **Dependencies.** AC-05, AC-12.
 
@@ -672,10 +698,12 @@ rows carry real permissions, a reactivation path that does not re-review them
 becomes a privilege-restoration bug.
 
 **Required future change.** Add `is_active` to both membership models; on
-organization membership deactivation, either deactivate dependants in the same
-transaction or make the resolver ignore them (it does, but the rows stay
-visible). On reactivation, require explicit re-assignment rather than silently
-restoring. Report affected rows before saving.
+organization membership deactivation, deactivate dependants in the same
+transaction so the rows stop looking active, and ignore any that remain. On
+reactivation, require explicit re-assignment rather than silently restoring.
+Report affected rows before saving. The same propagation is required for a
+membership **type** change (internal → external), which is a separate gap —
+AC-22.
 
 **Dependencies.** AC-07.
 
@@ -805,8 +833,12 @@ cannot be `NOT NULL` until legacy tasks are reconciled, and `Project.team` being
 `SET_NULL` means the backfill must run before any team deletion.
 
 **Required future change.** Additive columns, `RunPython` backfill, application
-cutover, then a separate release that removes the legacy columns. Detailed in
-`ACCESS_CONTROL_MIGRATION_PLAN.md`.
+cutover, then a separate release that removes the legacy columns. The new
+`Role.organization` FK and `Membership.organization_role` FK point into each
+other's apps, so the migration **history** must be authored in a fixed order
+rather than as one change per model: `ACCESS_CONTROL_MIGRATION_PLAN.md` §1.3
+states the dependency graph and §5 the per-model steps. Detailed in the same
+document.
 
 **Dependencies.** All model findings.
 
@@ -844,8 +876,9 @@ plan:**
 3. `visibility='client'` with `published_at IS NULL` is invisible to clients.
 4. A `project.view` check for a project in another organization returns 404, for
    a project in the same organization without membership returns 404.
-5. `visibility.publish` denied to a contributor, allowed to a lead/admin, and
-   `PATCH` cannot set `visibility`/`published_at`.
+5. `visibility.publish` denied to a contributor **and to the default
+   `project_lead`**, allowed to `owner`/`admin` and to a custom role holding it,
+   and `PATCH` cannot set `visibility`/`published_at`.
 6. `visibility.unpublish` removes the task from every client list, detail,
    dashboard aggregate, search result and comment listing.
 7. Assignment to a user outside the responsible team is rejected by the service,
@@ -858,7 +891,77 @@ plan:**
 12. `open_notification` for a task the user can no longer see lands in the inbox.
 13. Comment-level publish state is respected by both HTML and API.
 14. Custom role from organization A cannot be assigned in organization B.
-15. Role authoring cannot grant a permission the author does not hold.
+15. Role authoring cannot grant a permission the author does not hold, including
+    `organization.access_all_projects` and `visibility.publish`.
+16. A membership converted internal → external loses every internal permission on
+    the next request, including with the pre-conversion session still open, and
+    its project/team assignments are deactivated rather than preserved.
+17. A notification pointing at an object the recipient can no longer read renders
+    without its stored title and body, and its link lands in the inbox.
+18. A new notification payload contains no task title, project name, priority,
+    comment text or actor email — asserted for the stored row and for the Web
+    Push payload.
+19. Admission without a permission and a permission without admission both deny;
+    a user holding `task.view` in a project role but no `ProjectMembership` sees
+    nothing.
+20. A custom role with the same `RolePermission` rows as `admin` behaves exactly
+    like `admin`, and no code path compares `Role.key`.
+
+---
+
+### AC-22 — No membership-type transition path, so revocation cannot revoke
+
+**Severity:** High (architectural; blocks the safe remediation of AC-05 and
+AC-11)
+
+**Files / symbols**
+- `apps/organizations/models.py:87-143` `Membership` — no type, no transition
+- `apps/organizations/services.py:150-166` `remove_member`
+- `apps/organizations/models.py:245-262` `Invitation.accept`
+- `apps/notifications/views.py:54-68` `notification_list`, `:84-125`
+  `open_notification`
+- `apps/notifications/events.py:24-57,108-148` payload text
+
+**Current behaviour.** There is exactly one way to change a person's standing in
+an organization: deactivate the membership (`remove_member`) or change its role
+through `MembershipRoleForm`. Neither touches project or team rows, and neither
+has any notion of an audience change. `Invitation.accept` then silently
+reactivates the old membership, restores the old project/team rows and resets
+the role to the invitation's value.
+
+**Evidence.** `remove_member` writes only `is_active` and `updated_at`
+(`apps/organizations/services.py:158-162`). No model field distinguishes an
+internal colleague from an external client (AC-05), so no code path can express
+"this person is now a client".
+
+**Risk.** The design's client model requires a conversion path, and the obvious
+naive implementation — flip a `membership_type` column — leaves three problems
+that outlive the request:
+
+1. Existing `ProjectMembership` rows keep internal roles (`lead`,
+   `contributor`), which carry write permissions; a converted client would
+   retain them unless the rows are revoked in the same transaction.
+2. Existing `TeamMembership` rows keep team scope, which externally is
+   forbidden and internally is the very inheritance Observer must not get.
+3. Notifications already delivered keep internal titles, project names,
+   priorities and comment excerpts (AC-11), and their links point at tasks the
+   converted user can no longer open — so the inbox becomes both a leak and a
+   dead end.
+
+An open session makes all three worse: nothing in the current stack invalidates
+a session when a membership's character changes, because there is no such
+character today.
+
+**Required future change.** `convert_membership_type` as the sole writer of the
+field, in one transaction: authorize, deactivate every project and team
+assignment (recording the ids), clear `organization_role`, require explicit
+re-granting of `observer` project memberships, increment an
+`authorization_version` checked by the middleware, drop internal notification
+subscriptions, and write a `MembershipTransition` row with actor, reason,
+previous/new type and revoked ids. Notifications must be render-time checked and
+outbound payloads must carry no object content. See design §5.12, §9.5, §10.2.
+
+**Dependencies.** AC-05, AC-11, AC-15.
 
 ---
 
@@ -989,23 +1092,24 @@ client visibility.
 | AC-02 | §12, §13.1 | 6 |
 | AC-03 | §5.9, §9.3, §13.2 | 4 |
 | AC-04 | §5.8 | 2 |
-| AC-05 | §5.5, §9.3, §9.4 | 3 |
+| AC-05 | §5.5, §5.6, §9.3–9.5 | 3 |
 | AC-06 | §5.10, §10, §11 | 5, 7 |
 | AC-07 | §5.6, §5.7, §7 | 3 |
 | AC-08 | §4, §5.4, §8 | 3 |
 | AC-09 | §13 | 6 |
 | AC-10 | §10, §13.2 | 6 |
-| AC-11 | §10.1 | 7 |
-| AC-12 | §10.1, §11.3 | 7 |
+| AC-11 | §10.1, §10.2 | 3, 7 |
+| AC-12 | §10.1, §10.2, §11.3 | 7 |
 | AC-13 | §14 | 8 |
 | AC-14 | §13.2 | 6 |
-| AC-15 | §8.4 | 3 |
+| AC-15 | §8.4, §9.5 | 3 |
 | AC-16 | §7.4, §8.4 | 3 |
 | AC-17 | §11.3 | 7 |
 | AC-18 | §10 | — (no action) |
 | AC-19 | §6.4 | — (no action) |
 | AC-20 | — | all phases |
 | AC-21 | — | 1–8 (test plan per phase) |
+| AC-22 | §5.12, §9.5, §10.2 | 3, 7 |
 
 `ACCESS_CONTROL_MIGRATION_PLAN.md` carries one phase per group above and a test
 plan that closes AC-21.
