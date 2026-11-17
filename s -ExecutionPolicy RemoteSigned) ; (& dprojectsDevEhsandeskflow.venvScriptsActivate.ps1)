@@ -1,0 +1,279 @@
+[1mdiff --git a/docs/ACCESS_CONTROL_AUDIT.md b/docs/ACCESS_CONTROL_AUDIT.md[m
+[1mindex 924005c..4519515 100644[m
+[1m--- a/docs/ACCESS_CONTROL_AUDIT.md[m
+[1m+++ b/docs/ACCESS_CONTROL_AUDIT.md[m
+[36m@@ -1,8 +1,10 @@[m
+ # Access control audit[m
+ [m
+[31m-**Document revision:** 2 — Phase 23.1 corrections. Findings AC-05, AC-07, AC-11,[m
+[31m-AC-15, AC-20 and AC-21 were extended, AC-22 was added, and the index in §7 was[m
+[31m-re-cut against the revised design. The code evidence is unchanged.[m
+[32m+[m[32m**Document revision:** 3 — Phase 23.2 corrections. AC-22 now states the complete[m
+[32m+[m[32mmembership-conversion contract (role required for external → internal, forbidden[m
+[32m+[m[32mfor internal → external, same-type no-op, direction-specific notification[m
+[32m+[m[32mpreferences); AC-11 and the index were aligned with the notification[m
+[32m+[m[32mscope boundary. The code evidence is unchanged.[m
+ **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`[m
+ **Audit date:** 2026-11-17[m
+ **Method:** static inspection of the working tree at the revision above.[m
+[36m@@ -553,7 +555,10 @@[m [mevent types; `CLIENT_SAFE_EVENTS` starts empty; a client-facing event type is[m
+ added only with a client-safe payload; new notifications store a reference and[m
+ generic text instead of object content; legacy rows carry `payload_safe=False`[m
+ and render through a current-access check; `open_notification` re-checks object[m
+[31m-access. See design §10.1, §10.2.[m
+[32m+[m[32maccess. The outbox, dispatcher, retry policy, provider adapters and channel set[m
+[32m+[m[32mare deliberately unchanged: these are content and authorization controls on the[m
+[32m+[m[32mexisting delivery path, not a delivery redesign (design §10.2f). See design[m
+[32m+[m[32m§10.1, §10.2.[m
+ [m
+ **Why an audience guard alone is not enough.** The durable objects are the[m
+ **stored rows and the already-delivered messages**, and neither is fixed by a[m
+[36m@@ -953,13 +958,20 @@[m [ma session when a membership's character changes, because there is no such[m
+ character today.[m
+ [m
+ **Required future change.** `convert_membership_type` as the sole writer of the[m
+[31m-field, in one transaction: authorize, deactivate every project and team[m
+[31m-assignment (recording the ids), clear `organization_role`, require explicit[m
+[31m-re-granting of `observer` project memberships, increment an[m
+[31m-`authorization_version` checked by the middleware, drop internal notification[m
+[31m-subscriptions, and write a `MembershipTransition` row with actor, reason,[m
+[31m-previous/new type and revoked ids. Notifications must be render-time checked and[m
+[31m-outbound payloads must carry no object content. See design §5.12, §9.5, §10.2.[m
+[32m+[m[32mfield, in one transaction, with the role as an explicit part of its signature:[m
+[32m+[m[32m`convert_membership_type(*, membership, new_type, actor, reason,[m
+[32m+[m[32morganization_role=None)`. Internal → external rejects a supplied role, clears[m
+[32m+[m[32m`organization_role`, deactivates every project and team assignment (recording the[m
+[32m+[m[32mids), increments `authorization_version`, and writes disabled internal-event[m
+[32m+[m[32mnotification preferences. External → internal requires a role that belongs to[m
+[32m+[m[32mthe same organization, is active and organization-scoped, and that the actor may[m
+[32m+[m[32mgrant; it never restores a historical role, a project membership or a team[m
+[32m+[m[32mmembership. An authorized same-type call is a no-op with no transition row.[m
+[32m+[m[32mEvery check runs before the first write, so a rejected call changes nothing.[m
+[32m+[m[32mExactly one `MembershipTransition` row per real transition carries the actor,[m
+[32m+[m[32mreason, previous/new type, revoked ids and `granted_role`. Notifications must be[m
+[32m+[m[32mrender-time checked and outbound payloads must carry no object content. See[m
+[32m+[m[32mdesign §5.12, §9.5, §10.2.[m
+ [m
+ **Dependencies.** AC-05, AC-11, AC-15.[m
+ [m
+[36m@@ -1109,7 +1121,7 @@[m [mclient visibility.[m
+ | AC-19 | §6.4 | — (no action) |[m
+ | AC-20 | — | all phases |[m
+ | AC-21 | — | 1–8 (test plan per phase) |[m
+[31m-| AC-22 | §5.12, §9.5, §10.2 | 3, 7 |[m
+[32m+[m[32m| AC-22 | §5.12, §9.5, §10.2e–f | 3, 7 |[m
+ [m
+ `ACCESS_CONTROL_MIGRATION_PLAN.md` carries one phase per group above and a test[m
+ plan that closes AC-21.[m
+[1mdiff --git a/docs/ACCESS_CONTROL_DESIGN.md b/docs/ACCESS_CONTROL_DESIGN.md[m
+[1mindex 25c74d4..8cc1e1c 100644[m
+[1m--- a/docs/ACCESS_CONTROL_DESIGN.md[m
+[1m+++ b/docs/ACCESS_CONTROL_DESIGN.md[m
+[36m@@ -1,12 +1,12 @@[m
+ # Access control design[m
+ [m
+ **Status:** design only — nothing in this document is implemented.[m
+[31m-**Document revision:** 2 — Phase 23.1 corrections (scope admission and the role[m
+[31m-matrix, membership-type nullability, migration dependency order,[m
+[31m-permission-only resolution, the publishing policy, and membership-type[m
+[31m-transitions).[m
+[32m+[m[32m**Document revision:** 3 — Phase 23.2 corrections (the complete[m
+[32m+[m[32m`convert_membership_type` contract in both directions, direction-specific[m
+[32m+[m[32mnotification-preference handling, and an explicit notification transport/content[m
+[32m+[m[32mscope boundary).[m
+ **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2` (2026-11-17);[m
+[31m-documents reviewed at `013a7c40cead19f151fce79b7e561ed2dc3c0a1d`.[m
+[32m+[m[32mdocuments reviewed at `8bc37002ca12575a98df49b2f9bc2945255fb5ba`.[m
+ **Companion documents:** `ACCESS_CONTROL_AUDIT.md` (evidence for the current[m
+ state) and `ACCESS_CONTROL_MIGRATION_PLAN.md` (how to get from here to there).[m
+ [m
+[36m@@ -52,8 +52,16 @@[m [mThis document uses four labels throughout, and they are not interchangeable:[m
+ - No client-specific User model. **REQUIREMENT.** `apps.accounts.models.User`[m
+   is reused; a client is a `Membership` with `membership_type=external`.[m
+ - No multi-tenant authorization caching in Redis or the session. See §14.[m
+[31m-- No changes to authentication, session lifetime, throttling, email[m
+[31m-  verification, or notification delivery in this phase.[m
+[32m+[m[32m- No changes to authentication, session lifetime, throttling, or email[m
+[32m+[m[32m  verification.[m
+[32m+[m[32m- No changes to notification **transport**: the outbox, dispatcher, retry and[m
+[32m+[m[32m  backoff policy, provider adapters, credentials, delivery schedule and channel[m
+[32m+[m[32m  set stay exactly as they are. Notification **content, audience and[m
+[32m+[m[32m  render-time authorization** are in scope (Phases 5 and 7, §10.2): generic[m
+[32m+[m[32m  payloads, reference-only storage, legacy-row safety, and the subscription[m
+[32m+[m[32m  handling of a membership-type transition. §10.2(f) draws the boundary; this is[m
+[32m+[m[32m  a content and authorization change on top of the existing delivery[m
+[32m+[m[32m  architecture, not a delivery redesign.[m
+ [m
+ ---[m
+ [m
+[36m@@ -223,6 +231,7 @@[m [merDiagram[m
+         uuid organization FK[m
+         uuid user FK[m
+         uuid actor FK[m
+[32m+[m[32m        uuid granted_role FK "external → internal only"[m
+         string previous_type[m
+         string new_type[m
+         json revoked_assignments[m
+[36m@@ -580,6 +589,7 @@[m [mauthorized transition, written in the same transaction.[m
+ | `membership` | FK → `Membership`, `PROTECT`, `related_name="transitions"`. |[m
+ | `organization`, `user` | Denormalized from the membership so the history is queryable without a join and survives a membership edit. |[m
+ | `actor` | FK user, `SET_NULL`; the operator who performed the transition. |[m
+[32m+[m[32m| `granted_role` | FK → `Role`, `PROTECT`; the organization role supplied by an external → internal transition. `NULL` for internal → external, where no role is granted. A `CHECK` ties nullability to `new_type`. |[m
+ | `previous_type`, `new_type` | `internal` \| `external`; a `CHECK` forbids equality, so a "transition" always changes something. |[m
+ | `revoked_assignments` | JSON: `{"project_memberships": [uuid, …], "team_memberships": [uuid, …]}` — exactly what the transition switched off. |[m
+ | `reason` | Text; required by the service for any transition that revokes access. |[m
+[36m@@ -1107,10 +1117,45 @@[m [mand only one middleware gate.[m
+ ### 9.5 Membership-type transitions (internal ⇄ external)[m
+ [m
+ **REQUIREMENT — a membership type is not a form field.** It changes only through[m
+[31m-`convert_membership_type(*, membership, new_type, actor, reason)` in[m
+[31m-`apps/organizations/services.py`, in one transaction, and the operation is[m
+[31m-recorded in `MembershipTransition` (§5.12). Arbitrary direct edits between the[m
+[31m-two states are forbidden.[m
+[32m+[m
+[32m+[m[32m```[m
+[32m+[m[32mconvert_membership_type(*, membership, new_type, actor, reason, organization_role=None)[m
+[32m+[m[32m```[m
+[32m+[m
+[32m+[m[32min `apps/organizations/services.py`, in one transaction, recorded in[m
+[32m+[m[32m`MembershipTransition` (§5.12). A typed command object carrying the same five[m
+[32m+[m[32minputs is equally acceptable; the non-negotiable part is that the organization[m
+[32m+[m[32mrole is **required** for `external → internal` and **forbidden** for `internal →[m
+[32m+[m[32mexternal`. Arbitrary direct edits between the two states are forbidden.[m
+[32m+[m
+[32m+[m[32m**Contract.** `new_type` is `internal` or `external`; `organization_role` accepts[m
+[32m+[m[32ma `Role` or a role id.[m
+[32m+[m
+[32m+[m[32m| Rule | `internal → external` | `external → internal` |[m
+[32m+[m[32m|---|---|---|[m
+[32m+[m[32m| `organization_role` argument | must be omitted or `None`; a supplied role is rejected | required; missing or `None` is rejected |[m
+[32m+[m[32m| role validation | — | active, organization-scoped, belongs to the membership's organization, and grantable by the actor (§7.4) |[m
+[32m+[m[32m| `Membership.organization_role` | cleared to `NULL` | set to the supplied role |[m
+[32m+[m[32m| project assignments | every active row deactivated, ids recorded | every active row deactivated, never promoted |[m
+[32m+[m[32m| team assignments | every active row deactivated, ids recorded | none created or restored |[m
+[32m+[m[32m| `MembershipTransition` | one row, `granted_role = NULL` | one row, `granted_role` = the supplied role |[m
+[32m+[m[32m| `authorization_version` | incremented | incremented |[m
+[32m+[m
+[32m+[m[32m**Same type is a no-op.** Once the actor is authorized,[m
+[32m+[m[32m`new_type == membership.membership_type` returns without writing anything: no[m
+[32m+[m[32m`MembershipTransition`, no `authorization_version` bump, no assignment change and[m
+[32m+[m[32mno notification-preference change. It is not an error (the call is idempotent[m
+[32m+[m[32mfrom an authorized caller's point of view), but it is not a transition and is[m
+[32m+[m[32mnot audited as one. Authorization comes first, so an unauthorized caller cannot[m
+[32m+[m[32muse the no-op as a probe. A `new_type` outside the two values raises[m
+[32m+[m[32m`ValidationError`.[m
+[32m+[m
+[32m+[m[32m**Validate before mutating.** The service locks the `Membership` row with[m
+[32m+[m[32m`select_for_update`, then runs every check — recognized type, actor permission,[m
+[32m+[m[32msame-type, self-conversion refusal, reason, role ownership/scope/activity, and[m
+[32m+[m[32mthe actor's authority to grant that role — before writing anything. The first[m
+[32m+[m[32mfailure raises `ValidationError` and the transaction rolls back, so a rejected[m
+[32m+[m[32mcall deactivates no assignment, clears no role and writes no transition row.[m
+ [m
+ **Internal → external.** In one transaction, in this order:[m
+ [m
+[36m@@ -1132,11 +1177,15 @@[m [mtwo states are forbidden.[m
+    if the operator explicitly adds them, one project at a time, with an[m
+    `observer` (or other client-safe) role. There is no "convert my project[m
+    memberships" shortcut and no default project.[m
+[31m-6. **Invalidate authorization state.** Increment `authorization_version` and drop[m
+[31m-   the user's notification subscriptions for internal event types (Web Push,[m
+[31m-   Telegram, WhatsApp — §10.2). The inbox survives.[m
+[32m+[m[32m6. **Disable internal notifications.** Increment `authorization_version` and[m
+[32m+[m[32m   write disabled `NotificationPreference` rows for every internal event type on[m
+[32m+[m[32m   every channel (§10.2e). `PushSubscription`, `TelegramLink` and `WhatsAppLink`[m
+[32m+[m[32m   records are **kept**: they are transport identities, not authorization, and[m
+[32m+[m[32m   `notify()` already refuses internal event types to external recipients. The[m
+[32m+[m[32m   inbox survives.[m
+ 7. **Record.** Write the `MembershipTransition` row: actor, target user,[m
+[31m-   organization, previous and new type, both revoked id lists, reason, timestamp.[m
+[32m+[m[32m   organization, previous and new type, both revoked id lists, reason,[m
+[32m+[m[32m   timestamp, and `granted_role = NULL` (no role was granted).[m
+ 8. **Take effect.** The next request by the target fails the middleware's[m
+    `authorization_version` comparison and is treated as signed out for that[m
+    tenant; a fresh sign-in lands on the client project picker. No stale internal[m
+[36m@@ -1144,15 +1193,33 @@[m [mtwo states are forbidden.[m
+ [m
+ **External → internal.** The reverse direction is not a restore:[m
+ [m
+[31m-1. Same authorization rule.[m
+[31m-2. `membership_type = internal` and a **new** organization role must be supplied[m
+[31m-   explicitly — never inferred from history. Granting a role that contains[m
+[32m+[m[32m1. **Authorize.** The same rule as above: the actor holds[m
+[32m+[m[32m   `organization.manage_members`, is an internal member of the same[m
+[32m+[m[32m   organization, and is not the target.[m
+[32m+[m[32m2. **Require an explicit role.** `organization_role` must be supplied; it is[m
+[32m+[m[32m   never inferred from history. The role must belong to the same organization,[m
+[32m+[m[32m   be active, and be organization-scoped. Granting a role that contains[m
+    `organization.manage_members` or `organization.transfer_ownership` requires[m
+[31m-   the actor to hold it (§7.4).[m
+[31m-3. Existing `observer` project memberships are **deactivated**, not promoted. A[m
+[31m-   new internal member starts with no project assignments, like any other.[m
+[31m-4. No `TeamMembership` is restored.[m
+[31m-5. Same `MembershipTransition` row and same `authorization_version` increment.[m
+[32m+[m[32m   the actor to hold it (§7.4). A role from another organization, an inactive[m
+[32m+[m[32m   role, a project- or team-scoped role, or a role the actor may not grant is[m
+[32m+[m[32m   rejected before any write.[m
+[32m+[m[32m3. **Revoke the client assignments.** Every active `ProjectMembership` is[m
+[32m+[m[32m   **deactivated**, not promoted: an external `observer` row is not an internal[m
+[32m+[m[32m   role, and promoting it would carry a client-safe role into an internal[m
+[32m+[m[32m   account. A new internal member starts with no project assignments, like any[m
+[32m+[m[32m   other.[m
+[32m+[m[32m4. **Restore no team assignment.** A `TeamMembership` is added later only[m
+[32m+[m[32m   through `add_team_member`; a historical row is not reactivated.[m
+[32m+[m[32m5. **Do not restore notification preferences.** The explicit opt-outs written by[m
+[32m+[m[32m   the earlier internal → external conversion remain in force. The user turns[m
+[32m+[m[32m   channels back on in notification preferences; nothing is re-enabled[m
+[32m+[m[32m   silently (§10.2e).[m
+[32m+[m[32m6. **Set type and role together.** `membership_type = internal` and[m
+[32m+[m[32m   `organization_role = <supplied role>` in one `save()`, so the CHECK never sees[m
+[32m+[m[32m   an inconsistent pair.[m
+[32m+[m[32m7. **Record and invalidate.** Increment `authorization_version` and write the[m
+[32m+[m[32m   `MembershipTransition` row with `granted_role` set, the revoked project ids,[m
+[32m+[m[32m   an empty team list, the reason and the timestamp.[m
+ [m
+ **No stale permissions, anywhere.** The middleware re-validates the membership on[m
+  every request (audit §4.1) and additionally compares `authorization_version`;[m
+[36m@@ -1284,6 +1351,47 @@[m [mbut is rendered through (b). A client-visible notification must never display a[m
+ is resolved from the task at render time, under current authorization, and is[m
+ absent entirely once the task is unpublished.[m
+ [m
+[32m+[m[32m**(e) Subscriptions during a membership-type transition.**[m
+[32m+[m[32m`NotificationPreference` is the only consent record the application has: an[m
+[32m+[m[32mexplicit row disables a channel for an event type, and absence of a row means[m
+[32m+[m[32menabled (`apps/notifications/models.py`). The transition therefore changes[m
+[32m+[m[32mpreferences, not transport records:[m
+[32m+[m
+[32m+[m[32m- **Internal → external:** the service writes `enabled=False` preference rows for[m
+[32m+[m[32m  every internal event type on every channel, in the same transaction as the[m
+[32m+[m[32m  type change. It deletes nothing. `PushSubscription`, `TelegramLink` and[m
+[32m+[m[32m  `WhatsAppLink` rows stay as they are — a browser endpoint or a verified chat[m
+[32m+[m[32m  id is a transport identity, the same for client-safe events, and carries no[m
+[32m+[m[32m  authorization. `notify()` already refuses internal event types to an external[m
+[32m+[m[32m  recipient (§10.1), so the preference rows are a second, consent-shaped layer,[m
+[32m+[m[32m  not the only one.[m
+[32m+[m[32m- **External → internal:** the service **does not** re-enable anything, does not[m
+[32m+[m[32m  recreate a deleted subscription, and does not read historical preference[m
+[32m+[m[32m  state. The opt-outs written by the conversion remain until the user changes[m
+[32m+[m[32m  them in notification preferences. Silent restoration is rejected: a channel the[m
+[32m+[m[32m  user deliberately turned off (or that was turned off on their behalf when they[m
+[32m+[m[32m  became a client) must not start delivering again because their membership[m
+[32m+[m[32m  type changed.[m
+[32m+[m[32m- **Already-delivered messages are unaffected.** Revoking a subscription stops[m
+[32m+[m[32m  future delivery only; it cannot recall a Web Push, Telegram or WhatsApp[m
+[32m+[m[32m  message that already left the application (c).[m
+[32m+[m
+[32m+[m[32m**(f) In scope and out of scope for notification delivery.**[m
+[32m+[m
+[32m+[m[32m| In scope (Phases 5 and 7) | Out of scope (unchanged) |[m
+[32m+[m[32m|---|---|[m
+[32m+[m[32m| `audience`, `object_type`, `object_id`, `payload_safe` fields and their migration | The transactional outbox and `NotificationDelivery` rows |[m
+[32m+[m[32m| Generic titles/bodies built by `payloads.py`; no object text in any channel | `dispatch_notifications`, batching, retry/backoff, `NOTIFICATION_MAX_ATTEMPTS` |[m
+[32m+[m[32m| `notify()` audience guard and `CLIENT_SAFE_EVENTS` | Provider adapters, credentials, webhook protocols, delivery receipts |[m
+[32m+[m[32m| Render-time access check for inbox, API list and `open_notification` | Channel set and availability rules; no new channel |[m
+[32m+[m[32m| Legacy-row `payload_safe=False` handling | A queue, broker, Celery or any new delivery infrastructure |[m
+[32m+[m[32m| Disabled preference rows written by a membership-type transition | Notification deletion or rewriting as a revocation mechanism |[m
+[32m+[m
+[32m+[m[32m**DECISION.** The access-control work changes *what* may be delivered and *what[m
+[32m+[m[32mmay be rendered*, never *how* it travels. This is why §1.2 rules out transport[m
+[32m+[m[32mchanges while §10.1–10.2 impose content and authoriz

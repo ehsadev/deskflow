@@ -1,8 +1,10 @@
 # Access control audit
 
-**Document revision:** 2 — Phase 23.1 corrections. Findings AC-05, AC-07, AC-11,
-AC-15, AC-20 and AC-21 were extended, AC-22 was added, and the index in §7 was
-re-cut against the revised design. The code evidence is unchanged.
+**Document revision:** 3 — Phase 23.2 corrections. AC-22 now states the complete
+membership-conversion contract (role required for external → internal, forbidden
+for internal → external, same-type no-op, direction-specific notification
+preferences); AC-11 and the index were aligned with the notification
+scope boundary. The code evidence is unchanged.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`
 **Audit date:** 2026-11-17
 **Method:** static inspection of the working tree at the revision above.
@@ -553,7 +555,10 @@ event types; `CLIENT_SAFE_EVENTS` starts empty; a client-facing event type is
 added only with a client-safe payload; new notifications store a reference and
 generic text instead of object content; legacy rows carry `payload_safe=False`
 and render through a current-access check; `open_notification` re-checks object
-access. See design §10.1, §10.2.
+access. The outbox, dispatcher, retry policy, provider adapters and channel set
+are deliberately unchanged: these are content and authorization controls on the
+existing delivery path, not a delivery redesign (design §10.2f). See design
+§10.1, §10.2.
 
 **Why an audience guard alone is not enough.** The durable objects are the
 **stored rows and the already-delivered messages**, and neither is fixed by a
@@ -953,13 +958,20 @@ a session when a membership's character changes, because there is no such
 character today.
 
 **Required future change.** `convert_membership_type` as the sole writer of the
-field, in one transaction: authorize, deactivate every project and team
-assignment (recording the ids), clear `organization_role`, require explicit
-re-granting of `observer` project memberships, increment an
-`authorization_version` checked by the middleware, drop internal notification
-subscriptions, and write a `MembershipTransition` row with actor, reason,
-previous/new type and revoked ids. Notifications must be render-time checked and
-outbound payloads must carry no object content. See design §5.12, §9.5, §10.2.
+field, in one transaction, with the role as an explicit part of its signature:
+`convert_membership_type(*, membership, new_type, actor, reason,
+organization_role=None)`. Internal → external rejects a supplied role, clears
+`organization_role`, deactivates every project and team assignment (recording the
+ids), increments `authorization_version`, and writes disabled internal-event
+notification preferences. External → internal requires a role that belongs to
+the same organization, is active and organization-scoped, and that the actor may
+grant; it never restores a historical role, a project membership or a team
+membership. An authorized same-type call is a no-op with no transition row.
+Every check runs before the first write, so a rejected call changes nothing.
+Exactly one `MembershipTransition` row per real transition carries the actor,
+reason, previous/new type, revoked ids and `granted_role`. Notifications must be
+render-time checked and outbound payloads must carry no object content. See
+design §5.12, §9.5, §10.2.
 
 **Dependencies.** AC-05, AC-11, AC-15.
 
@@ -1109,7 +1121,7 @@ client visibility.
 | AC-19 | §6.4 | — (no action) |
 | AC-20 | — | all phases |
 | AC-21 | — | 1–8 (test plan per phase) |
-| AC-22 | §5.12, §9.5, §10.2 | 3, 7 |
+| AC-22 | §5.12, §9.5, §10.2e–f | 3, 7 |
 
 `ACCESS_CONTROL_MIGRATION_PLAN.md` carries one phase per group above and a test
 plan that closes AC-21.

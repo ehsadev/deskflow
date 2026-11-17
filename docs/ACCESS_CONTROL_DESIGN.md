@@ -1,12 +1,12 @@
 # Access control design
 
 **Status:** design only — nothing in this document is implemented.
-**Document revision:** 2 — Phase 23.1 corrections (scope admission and the role
-matrix, membership-type nullability, migration dependency order,
-permission-only resolution, the publishing policy, and membership-type
-transitions).
+**Document revision:** 3 — Phase 23.2 corrections (the complete
+`convert_membership_type` contract in both directions, direction-specific
+notification-preference handling, and an explicit notification transport/content
+scope boundary).
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2` (2026-11-17);
-documents reviewed at `013a7c40cead19f151fce79b7e561ed2dc3c0a1d`.
+documents reviewed at `8bc37002ca12575a98df49b2f9bc2945255fb5ba`.
 **Companion documents:** `ACCESS_CONTROL_AUDIT.md` (evidence for the current
 state) and `ACCESS_CONTROL_MIGRATION_PLAN.md` (how to get from here to there).
 
@@ -52,8 +52,16 @@ This document uses four labels throughout, and they are not interchangeable:
 - No client-specific User model. **REQUIREMENT.** `apps.accounts.models.User`
   is reused; a client is a `Membership` with `membership_type=external`.
 - No multi-tenant authorization caching in Redis or the session. See §14.
-- No changes to authentication, session lifetime, throttling, email
-  verification, or notification delivery in this phase.
+- No changes to authentication, session lifetime, throttling, or email
+  verification.
+- No changes to notification **transport**: the outbox, dispatcher, retry and
+  backoff policy, provider adapters, credentials, delivery schedule and channel
+  set stay exactly as they are. Notification **content, audience and
+  render-time authorization** are in scope (Phases 5 and 7, §10.2): generic
+  payloads, reference-only storage, legacy-row safety, and the subscription
+  handling of a membership-type transition. §10.2(f) draws the boundary; this is
+  a content and authorization change on top of the existing delivery
+  architecture, not a delivery redesign.
 
 ---
 
@@ -223,6 +231,7 @@ erDiagram
         uuid organization FK
         uuid user FK
         uuid actor FK
+        uuid granted_role FK "external → internal only"
         string previous_type
         string new_type
         json revoked_assignments
@@ -580,6 +589,7 @@ authorized transition, written in the same transaction.
 | `membership` | FK → `Membership`, `PROTECT`, `related_name="transitions"`. |
 | `organization`, `user` | Denormalized from the membership so the history is queryable without a join and survives a membership edit. |
 | `actor` | FK user, `SET_NULL`; the operator who performed the transition. |
+| `granted_role` | FK → `Role`, `PROTECT`; the organization role supplied by an external → internal transition. `NULL` for internal → external, where no role is granted. A `CHECK` ties nullability to `new_type`. |
 | `previous_type`, `new_type` | `internal` \| `external`; a `CHECK` forbids equality, so a "transition" always changes something. |
 | `revoked_assignments` | JSON: `{"project_memberships": [uuid, …], "team_memberships": [uuid, …]}` — exactly what the transition switched off. |
 | `reason` | Text; required by the service for any transition that revokes access. |
@@ -1107,10 +1117,45 @@ and only one middleware gate.
 ### 9.5 Membership-type transitions (internal ⇄ external)
 
 **REQUIREMENT — a membership type is not a form field.** It changes only through
-`convert_membership_type(*, membership, new_type, actor, reason)` in
-`apps/organizations/services.py`, in one transaction, and the operation is
-recorded in `MembershipTransition` (§5.12). Arbitrary direct edits between the
-two states are forbidden.
+
+```
+convert_membership_type(*, membership, new_type, actor, reason, organization_role=None)
+```
+
+in `apps/organizations/services.py`, in one transaction, recorded in
+`MembershipTransition` (§5.12). A typed command object carrying the same five
+inputs is equally acceptable; the non-negotiable part is that the organization
+role is **required** for `external → internal` and **forbidden** for `internal →
+external`. Arbitrary direct edits between the two states are forbidden.
+
+**Contract.** `new_type` is `internal` or `external`; `organization_role` accepts
+a `Role` or a role id.
+
+| Rule | `internal → external` | `external → internal` |
+|---|---|---|
+| `organization_role` argument | must be omitted or `None`; a supplied role is rejected | required; missing or `None` is rejected |
+| role validation | — | active, organization-scoped, belongs to the membership's organization, and grantable by the actor (§7.4) |
+| `Membership.organization_role` | cleared to `NULL` | set to the supplied role |
+| project assignments | every active row deactivated, ids recorded | every active row deactivated, never promoted |
+| team assignments | every active row deactivated, ids recorded | none created or restored |
+| `MembershipTransition` | one row, `granted_role = NULL` | one row, `granted_role` = the supplied role |
+| `authorization_version` | incremented | incremented |
+
+**Same type is a no-op.** Once the actor is authorized,
+`new_type == membership.membership_type` returns without writing anything: no
+`MembershipTransition`, no `authorization_version` bump, no assignment change and
+no notification-preference change. It is not an error (the call is idempotent
+from an authorized caller's point of view), but it is not a transition and is
+not audited as one. Authorization comes first, so an unauthorized caller cannot
+use the no-op as a probe. A `new_type` outside the two values raises
+`ValidationError`.
+
+**Validate before mutating.** The service locks the `Membership` row with
+`select_for_update`, then runs every check — recognized type, actor permission,
+same-type, self-conversion refusal, reason, role ownership/scope/activity, and
+the actor's authority to grant that role — before writing anything. The first
+failure raises `ValidationError` and the transaction rolls back, so a rejected
+call deactivates no assignment, clears no role and writes no transition row.
 
 **Internal → external.** In one transaction, in this order:
 
@@ -1132,11 +1177,15 @@ two states are forbidden.
    if the operator explicitly adds them, one project at a time, with an
    `observer` (or other client-safe) role. There is no "convert my project
    memberships" shortcut and no default project.
-6. **Invalidate authorization state.** Increment `authorization_version` and drop
-   the user's notification subscriptions for internal event types (Web Push,
-   Telegram, WhatsApp — §10.2). The inbox survives.
+6. **Disable internal notifications.** Increment `authorization_version` and
+   write disabled `NotificationPreference` rows for every internal event type on
+   every channel (§10.2e). `PushSubscription`, `TelegramLink` and `WhatsAppLink`
+   records are **kept**: they are transport identities, not authorization, and
+   `notify()` already refuses internal event types to external recipients. The
+   inbox survives.
 7. **Record.** Write the `MembershipTransition` row: actor, target user,
-   organization, previous and new type, both revoked id lists, reason, timestamp.
+   organization, previous and new type, both revoked id lists, reason,
+   timestamp, and `granted_role = NULL` (no role was granted).
 8. **Take effect.** The next request by the target fails the middleware's
    `authorization_version` comparison and is treated as signed out for that
    tenant; a fresh sign-in lands on the client project picker. No stale internal
@@ -1144,15 +1193,33 @@ two states are forbidden.
 
 **External → internal.** The reverse direction is not a restore:
 
-1. Same authorization rule.
-2. `membership_type = internal` and a **new** organization role must be supplied
-   explicitly — never inferred from history. Granting a role that contains
+1. **Authorize.** The same rule as above: the actor holds
+   `organization.manage_members`, is an internal member of the same
+   organization, and is not the target.
+2. **Require an explicit role.** `organization_role` must be supplied; it is
+   never inferred from history. The role must belong to the same organization,
+   be active, and be organization-scoped. Granting a role that contains
    `organization.manage_members` or `organization.transfer_ownership` requires
-   the actor to hold it (§7.4).
-3. Existing `observer` project memberships are **deactivated**, not promoted. A
-   new internal member starts with no project assignments, like any other.
-4. No `TeamMembership` is restored.
-5. Same `MembershipTransition` row and same `authorization_version` increment.
+   the actor to hold it (§7.4). A role from another organization, an inactive
+   role, a project- or team-scoped role, or a role the actor may not grant is
+   rejected before any write.
+3. **Revoke the client assignments.** Every active `ProjectMembership` is
+   **deactivated**, not promoted: an external `observer` row is not an internal
+   role, and promoting it would carry a client-safe role into an internal
+   account. A new internal member starts with no project assignments, like any
+   other.
+4. **Restore no team assignment.** A `TeamMembership` is added later only
+   through `add_team_member`; a historical row is not reactivated.
+5. **Do not restore notification preferences.** The explicit opt-outs written by
+   the earlier internal → external conversion remain in force. The user turns
+   channels back on in notification preferences; nothing is re-enabled
+   silently (§10.2e).
+6. **Set type and role together.** `membership_type = internal` and
+   `organization_role = <supplied role>` in one `save()`, so the CHECK never sees
+   an inconsistent pair.
+7. **Record and invalidate.** Increment `authorization_version` and write the
+   `MembershipTransition` row with `granted_role` set, the revoked project ids,
+   an empty team list, the reason and the timestamp.
 
 **No stale permissions, anywhere.** The middleware re-validates the membership on
  every request (audit §4.1) and additionally compares `authorization_version`;
@@ -1283,6 +1350,47 @@ but is rendered through (b). A client-visible notification must never display a
 `client_title` taken from its payload, because (a) is what removed it: the title
 is resolved from the task at render time, under current authorization, and is
 absent entirely once the task is unpublished.
+
+**(e) Subscriptions during a membership-type transition.**
+`NotificationPreference` is the only consent record the application has: an
+explicit row disables a channel for an event type, and absence of a row means
+enabled (`apps/notifications/models.py`). The transition therefore changes
+preferences, not transport records:
+
+- **Internal → external:** the service writes `enabled=False` preference rows for
+  every internal event type on every channel, in the same transaction as the
+  type change. It deletes nothing. `PushSubscription`, `TelegramLink` and
+  `WhatsAppLink` rows stay as they are — a browser endpoint or a verified chat
+  id is a transport identity, the same for client-safe events, and carries no
+  authorization. `notify()` already refuses internal event types to an external
+  recipient (§10.1), so the preference rows are a second, consent-shaped layer,
+  not the only one.
+- **External → internal:** the service **does not** re-enable anything, does not
+  recreate a deleted subscription, and does not read historical preference
+  state. The opt-outs written by the conversion remain until the user changes
+  them in notification preferences. Silent restoration is rejected: a channel the
+  user deliberately turned off (or that was turned off on their behalf when they
+  became a client) must not start delivering again because their membership
+  type changed.
+- **Already-delivered messages are unaffected.** Revoking a subscription stops
+  future delivery only; it cannot recall a Web Push, Telegram or WhatsApp
+  message that already left the application (c).
+
+**(f) In scope and out of scope for notification delivery.**
+
+| In scope (Phases 5 and 7) | Out of scope (unchanged) |
+|---|---|
+| `audience`, `object_type`, `object_id`, `payload_safe` fields and their migration | The transactional outbox and `NotificationDelivery` rows |
+| Generic titles/bodies built by `payloads.py`; no object text in any channel | `dispatch_notifications`, batching, retry/backoff, `NOTIFICATION_MAX_ATTEMPTS` |
+| `notify()` audience guard and `CLIENT_SAFE_EVENTS` | Provider adapters, credentials, webhook protocols, delivery receipts |
+| Render-time access check for inbox, API list and `open_notification` | Channel set and availability rules; no new channel |
+| Legacy-row `payload_safe=False` handling | A queue, broker, Celery or any new delivery infrastructure |
+| Disabled preference rows written by a membership-type transition | Notification deletion or rewriting as a revocation mechanism |
+
+**DECISION.** The access-control work changes *what* may be delivered and *what
+may be rendered*, never *how* it travels. This is why §1.2 rules out transport
+changes while §10.1–10.2 impose content and authorization requirements; the two
+statements describe different layers, not contradictory scopes.
 
 ---
 
@@ -1489,7 +1597,7 @@ code is aware of the staging.
 | Module | Change |
 |---|---|
 | `apps.organizations.permissions` | Becomes the resolver and `@permission_required` decorator; `role_required`/`ROLE_RANK` deprecated then removed. |
-| `apps.organizations.services` | Membership writes validate role scope/type and organization ownership; `remove_member` deactivates project/team assignments; `convert_membership_type` is the only writer of `membership_type` and writes the `MembershipTransition` row (§9.5). |
+| `apps.organizations.services` | Membership writes validate role scope/type and organization ownership; `remove_member` deactivates project/team assignments; `convert_membership_type` is the only writer of `membership_type`; it requires an explicitly supplied organization role for external → internal, forbids one for internal → external, and writes the `MembershipTransition` row (§9.5). |
 | `apps.projects.services` (new) | `create_project`, `update_project`, `add_project_member`, `connect_team`, `disconnect_team` — currently project writes live in views (`apps/projects/views.py:48-125`), which violates the "business rules in services" constraint. |
 | `apps.tasks.services` | `create_task`/`update_task`/`assign_task` gain team + visibility validation and `publish_task`/`unpublish_task`. |
 | `apps.teams.services` (new) | membership add/remove with task-assignment checks. |
@@ -1545,17 +1653,19 @@ in HTML and API.
    `apps/tasks/services.py:90-100`.
 10. **No new infrastructure.** Roles and permissions are two tables in the
     existing PostgreSQL database.
-11. **Notifications and admin are in scope.** The inbox and Django admin are
-    the two surfaces most likely to leak after the model changes; both have
-    explicit requirements (§10.1, audit AC-13).
+11. **Notification content, not transport, is in scope.** The inbox and Django
+    admin are the two surfaces most likely to leak after the model changes; both
+    have explicit requirements (§10.1, audit AC-13). The outbox, dispatcher,
+    providers and channel set are untouched (§10.2f).
 12. **Notification content is never authorization.** A new notification stores
     references and generic text only; a legacy row is rendered through the
     current access decision (§10.2). Outbound push and messaging payloads never
     contain object text, because they cannot be recalled.
 13. **Type transitions are authorized, atomic and audited.** `membership_type`
-    has one writer, which revokes project and team assignments, clears the
-    organization role, re-checks nothing implicitly, bumps
-    `authorization_version`, and records a `MembershipTransition` (§9.5).
+    has one writer. Converting to external revokes project and team assignments
+    and clears the organization role; converting to internal requires an
+    explicitly supplied, validated organization role and restores nothing. Both
+    bump `authorization_version` and record a `MembershipTransition` (§9.5).
 
 ### 14.1 Threat model additions
 
@@ -1634,7 +1744,8 @@ recorded as activity. No automatic assignment happens.
 to an external membership. The service deactivates her two project memberships
 and her team membership, clears `organization_role`, bumps
 `authorization_version`, writes the `MembershipTransition` row with the affected
-ids and a reason, and drops her internal notification subscriptions. Dana's next
+ids and a reason, and disables her internal-event notification preferences (her
+push endpoint and messaging links are kept, §10.2e). Dana's next
 click is signed out for Acme; after signing in she gets the client project
 picker for the projects the owner explicitly re-granted, and sees only published
 tasks. Her inbox renders earlier internal notifications through the access

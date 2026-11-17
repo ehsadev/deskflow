@@ -3,11 +3,10 @@
 **Target design:** `docs/ACCESS_CONTROL_DESIGN.md`
 **Evidence:** `docs/ACCESS_CONTROL_AUDIT.md` (finding IDs `AC-nn` are used here)
 **Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`;
-plan reviewed at `013a7c40cead19f151fce79b7e561ed2dc3c0a1d`.
-**Document revision:** 2 — Phase 23.1 corrections (staged migration order for
-the `access` ⇄ `organizations` FK cycle, nullable `organization_role`,
-role-independent enforcement, the project-lead publishing decision, and the
-membership-type transition / notification-payload work).
+plan reviewed at `8bc37002ca12575a98df49b2f9bc2945255fb5ba`.
+**Document revision:** 3 — Phase 23.2 corrections (the complete
+`convert_membership_type` contract including `granted_role`, and
+internal → external-only notification preference changes).
 **Status:** plan only. No migration, model, service, template, or test below has
 been written.
 
@@ -185,7 +184,7 @@ real row, protected from deletion by `PROTECT`.
 | `projects` | `0002_projectteam` | `ProjectTeam` + unique constraint |
 | `projects` | `0003_backfill_projectteam` | `RunPython`, forward + reverse |
 | `projects` | `0004_membership_role_fk` | expand → backfill → enforce for `ProjectMembership.role`, plus `is_active` |
-| `organizations` | `0002_membership_organization_role_expand` | drop `membership_role_valid`, rename `role`→`legacy_role` (nullable), add nullable `organization_role` FK, add `membership_type`, `authorization_version`, `MembershipTransition` |
+| `organizations` | `0002_membership_organization_role_expand` | drop `membership_role_valid`, rename `role`→`legacy_role` (nullable), add nullable `organization_role` FK, add `membership_type`, `authorization_version`, `MembershipTransition` (incl. `granted_role`) |
 | `organizations` | `0003_backfill_membership_role` | `RunPython` mapping to system roles + `membership_type` default |
 | `organizations` | `0004_organization_role_enforce` | final nullability + `membership_role_matches_type` CHECK |
 | `teams` | `0002_membership_role_fk` | same expand/backfill/enforce for `TeamMembership`, plus `is_active` |
@@ -473,6 +472,12 @@ migrations.AddConstraint(... membership_type_valid ...)
 migrations.CreateModel("MembershipTransition", ...)
 ```
 
+`MembershipTransition` carries `granted_role` (FK → `access.Role`,
+`on_delete=PROTECT`) plus a row-local CHECK that it is `NULL` exactly when
+`new_type="external"` — the same shape as
+`membership_role_matches_type`, and satisfiable because an audited role cannot
+be deleted while the row references it (roles are deactivated instead).
+
 `organizations/0003_backfill_membership_role` maps `legacy_role` through the
 table above, per row and chunked, and sets `membership_type="internal"`. It
 asserts zero unresolved rows and zero rows with a `NULL` `organization_role`.
@@ -567,56 +572,97 @@ cannot use it.
 ### 5.6 Membership-type transitions (design §9.5)
 
 `membership_type` is written by exactly one function,
-`apps/organizations/services.py:convert_membership_type(*, membership, new_type,
-actor, reason)`. It is not a form field, not a serializer field, and not an admin
-field (`MembershipAdmin` renders it read-only).
+
+```
+convert_membership_type(*, membership, new_type, actor, reason, organization_role=None)
+```
+
+in `apps/organizations/services.py`. A typed command object with the same five
+inputs is equivalent. The role argument is **required** for `external →
+internal` and **forbidden** for `internal → external`; that asymmetry is part of
+the contract, not a caller convention. It is not a form field, not a serializer
+field, and not an admin field (`MembershipAdmin` renders it read-only).
 
 ```python
 @transaction.atomic
-def convert_membership_type(*, membership, new_type, actor, reason):
+def convert_membership_type(*, membership, new_type, actor, reason,
+                            organization_role=None):
+    if new_type not in {"internal", "external"}:
+        raise ValidationError("Unknown membership type.")
     m = Membership.objects.select_for_update() \
         .select_related("organization", "user").get(pk=membership.pk)
     previous = m.membership_type
-    if previous == new_type:
-        raise ValidationError("The membership already has that type.")
     require_permission(actor, "organization.manage_members", organization=m.organization)
-    if actor.pk == m.user_id: raise ValidationError("A membership cannot convert itself.")
+    if previous == new_type:
+        return None                     # no-op: no transition row, no version bump
+    if actor.pk == m.user_id:
+        raise ValidationError("A membership cannot convert itself.")
+    if not (reason or "").strip():
+        raise ValidationError("A transition requires a reason.")
 
-    revoked = {"project_memberships": [], "team_memberships": []}
+    granted_role = None
     if new_type == "external":
-        revoked["project_memberships"] = list(
-            ProjectMembership.objects.filter(user=m.user, is_active=True,
-                project__organization=m.organization).values_list("pk", flat=True))
-        ProjectMembership.objects.filter(pk__in=revoked["project_memberships"]).update(is_active=False)
-        revoked["team_memberships"] = list(
-            TeamMembership.objects.filter(user=m.user, is_active=True,
-                team__organization=m.organization).values_list("pk", flat=True))
-        TeamMembership.objects.filter(pk__in=revoked["team_memberships"]).update(is_active=False)
-        m.organization_role = None
+        if organization_role is not None:
+            raise ValidationError("An internal → external conversion takes no role.")
     else:
-        # a role must be supplied explicitly; never restored from history
-        ...
+        granted_role = resolve_organization_role(organization_role,
+                                                 organization=m.organization)
+        # resolve_organization_role rejects None, a role from another organization,
+        # an inactive role and a project/team-scoped role.
+        require_grantable(actor, granted_role, organization=m.organization)  # §7.4
+
+    # Everything above validates; every write is below. A rejected call rolls back
+    # without deactivating an assignment or clearing a role.
+    revoked = {"project_memberships": [], "team_memberships": []}
+    revoked["project_memberships"] = list(
+        ProjectMembership.objects.filter(user=m.user, is_active=True,
+            project__organization=m.organization).values_list("pk", flat=True))
+    ProjectMembership.objects.filter(pk__in=revoked["project_memberships"]).update(is_active=False)
+    revoked["team_memberships"] = list(
+        TeamMembership.objects.filter(user=m.user, is_active=True,
+            team__organization=m.organization).values_list("pk", flat=True))
+    TeamMembership.objects.filter(pk__in=revoked["team_memberships"]).update(is_active=False)
+
     m.membership_type = new_type
+    m.organization_role = granted_role      # NULL when converting to external
     m.authorization_version += 1
     m.save(update_fields=["membership_type", "organization_role",
                           "authorization_version", "updated_at"])
+    if new_type == "external":
+        disable_internal_notification_preferences(m.user, m.organization)  # §9.3
     MembershipTransition.objects.create(
         membership=m, organization=m.organization, user=m.user, actor=actor,
-        previous_type=previous, new_type=new_type,
+        previous_type=previous, new_type=new_type, granted_role=granted_role,
         revoked_assignments=revoked, reason=reason)
-    drop_internal_notification_subscriptions(m.user, m.organization)   # §7.4
     return revoked
 ```
 
 Rules encoded above, each with a test:
 
-- project and team assignments are **deactivated, never kept**;
-- `organization_role` is cleared in the same transaction as `membership_type`,
-  so the CHECK can never see an inconsistent pair;
+- every assignment is **deactivated, never kept**, in both directions; a
+  converted client keeps no internal project role and an internalized client
+  keeps no promoted `observer` row;
+- `organization_role` and `membership_type` are written in one `save()`, so the
+  CHECK can never see an inconsistent pair;
+- converting to external **rejects** a supplied role and clears the column;
+  converting to internal **requires** a role from the same organization, active
+  and organization-scoped, and validates the actor's authority to grant it;
+- no role is ever restored from `MembershipTransition` history, and no
+  `TeamMembership` or `ProjectMembership` is reactivated, so conversion back to
+  internal is not a restore;
+- a same-type call is a documented no-op: it returns without writes, without a
+  `MembershipTransition` row and without an `authorization_version` bump, and
+  only after the actor has been authorized, so an unauthorized caller cannot use
+  it as a probe;
+- all validation happens before the first mutation, so a rejected call leaves
+  the membership, its role and every assignment untouched;
 - no project membership is created by the conversion — the operator re-grants
   `observer` rows deliberately;
-- the transition row is written in the same transaction, so an audit row cannot
-  be missing for a successful change;
+- the transition row is written in the same transaction, with `granted_role`
+  populated only for external → internal, so an audit row cannot be missing for
+  a successful change;
+- internal notification preferences are disabled **only** when converting to
+  external, and are not re-enabled on the way back (§9.3);
 - `authorization_version` invalidates sessions; the middleware compares the
   session copy with the row on every request (design §9.5 step 8).
 
@@ -640,11 +686,28 @@ invitation acceptance.
   (`clean()` + service).
 - Internal → external conversion deactivates every project and team assignment,
   clears `organization_role`, bumps `authorization_version`, and writes exactly
-  one `MembershipTransition` with the revoked ids and the reason.
+  one `MembershipTransition` with the revoked ids, the reason and
+  `granted_role=NULL`.
+- Internal → external conversion that is passed an organization role is rejected
+  before any write.
 - The `membership_role_matches_type` CHECK rejects `internal` with a `NULL` role
   and `external` with a non-`NULL` role.
-- External → internal conversion without an explicit role is rejected; existing
-  `observer` project memberships are deactivated, not promoted.
+- External → internal conversion without an explicit role is rejected, and the
+  membership row, its type and all assignments are unchanged afterwards.
+- External → internal rejects a role from another organization, an inactive
+  role, a project- or team-scoped role, and a role containing
+  `organization.manage_members` when the actor does not hold it; nothing is
+  written in each case.
+- External → internal deactivates existing `observer` project memberships, never
+  promotes them, restores no `TeamMembership`, and stores the supplied role in
+  both `Membership.organization_role` and `MembershipTransition.granted_role`.
+- A same-type call by an authorized actor writes nothing: no transition row, no
+  `authorization_version` change, no assignment change. The same call by an
+  actor without `organization.manage_members` is rejected, not silently ignored.
+- Internal → external writes disabled notification preferences for internal
+  event types but deletes or deactivates no `PushSubscription`, `TelegramLink`
+  or `WhatsAppLink` row; external → internal neither re-enables preferences nor
+  recreates a subscription.
 - An external member's `project_lead` assignment is rejected by the allowlist.
 
 ### 5.8 Acceptance criteria
@@ -1094,8 +1157,14 @@ record the project status in the activity summary.
   for every pre-existing row. It rewrites **no** text — a guessed sanitizer would
   either destroy the audit trail or leave the leak, and the render-time rule
   handles both without inventing content.
-- `convert_membership_type` (§5.6) drops the user's Web Push, Telegram and
-  WhatsApp subscriptions for internal event types in the same transaction.
+- `convert_membership_type` (§5.6) writes disabled `NotificationPreference`
+  rows for internal event types on every channel during internal → external, in
+  the same transaction. It deletes no `PushSubscription`, `TelegramLink` or
+  `WhatsAppLink` row: those are transport identities, not authorization, and
+  `notify()` already refuses internal event types to external recipients
+  (design §10.2e). External → internal does **not** re-enable them.
+- The outbox, dispatcher, retry policy, provider adapters, credentials and
+  channel set are unchanged by these phases (design §10.2f).
 - No notification rows are deleted or rewritten by unpublish, by a role change,
   or by a membership-type change. The recall limitation for already-delivered
   external messages is documented, not worked around (design §10.2c).
@@ -1299,9 +1368,11 @@ the change is called out in the release notes.
     `organization.access_all_projects`/`access_all_teams` plus the action
     permissions, removable by editing a role, and bounded by the tenant check.
 18. A membership converted internal → external has no remaining internal
-    permission, no team assignment, no internal project role, no internal
-    notification subscription, and one `MembershipTransition` row naming the
-    actor, the reason and every revoked assignment.
+    permission, no team assignment, no internal project role, disabled internal
+    notification preferences, and one `MembershipTransition` row naming the
+    actor, the reason, `granted_role=NULL` and every revoked assignment. The
+    reverse conversion requires an explicit, validated role and restores no
+    assignment or notification preference.
 19. Outbound notification payloads (in-app, Web Push, Telegram, WhatsApp) carry
     no task title, project name, priority, comment excerpt or `Activity.metadata`,
     and a notification whose target is no longer readable renders through the
@@ -1319,6 +1390,6 @@ the change is called out in the release notes.
 | Publishing leaks internal text | Independent `client_title`/`client_summary`; CHECK constraints; allowlist client serializer; key-set assertions in tests |
 | Custom roles become a privilege-escalation vector | Reach rule, catalog-only permissions, anti-amplification rule, cross-organization re-check |
 | Notification inbox retains internal detail after downgrade | Three independent controls: external recipients are refused internal event types from the start; new payloads contain a reference and generic text only; legacy rows carry `payload_safe=False` and render through a current-access check. Already-delivered Web Push/Telegram/WhatsApp messages cannot be recalled — stated as a limitation, which is why payload content is the preventive control |
-| Membership type flipped without cleanup leaves internal roles behind | `convert_membership_type` is the only writer: it revokes project and team assignments, clears `organization_role`, bumps `authorization_version`, and writes `MembershipTransition` in one transaction; the `membership_role_matches_type` CHECK blocks inconsistent rows |
+| Membership type flipped without cleanup leaves internal roles behind | `convert_membership_type` is the only writer: it revokes project and team assignments, clears `organization_role` on the way out, requires an explicitly supplied and validated role on the way back, bumps `authorization_version`, and writes `MembershipTransition` in one transaction; the `membership_role_matches_type` CHECK blocks inconsistent rows |
 | Admin bypasses new invariants | `full_clean()` in admin forms; publication fields read-only; documented staff-only boundary |
 | Query-count regressions from the resolver | Request-scoped context, `select_related` on role/permission joins, exact query-count guards retained and updated only for a constant increase |
