@@ -3,14 +3,17 @@
 **Target design:** `docs/ACCESS_CONTROL_DESIGN.md`
 **Evidence:** `docs/ACCESS_CONTROL_AUDIT.md` (finding IDs `AC-nn` are used here)
 **Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`;
-plan reviewed at `d838309c622526c0a9de58c1d1da67b2d1d81d57`.
-**Document revision:** 6 — Phase 23.4.1 corrections (System Role templates are not
-assignable and every organization holds its own instances; the external
-membership rollout gate is enforced by the authoritative membership service rather
-than by `Model.clean()`, which Django does not call from `save()`, `create()`,
-`bulk_create()` or `QuerySet.update()`; and activation requires the External
-Membership Readiness Gate in §9.8, for which the notification contract version is
-only a compatibility prerequisite).
+plan reviewed at `25ea9ce6c461c0c31701e005ffb036c98cd062af`.
+**Document revision:** 7 — Phase 23.4.2 correction (the external-membership writer
+policy is reconciled with the approved creation paths: §5.6 and §9.7 distinguish
+the one authoritative transition writer from the three creation paths and the
+migration backfill, each creation path may produce `internal` only, and §9.7 now
+carries the normative writer manifest and the repository-wide inventory that
+replaces the "service file only" allowlist. Revision 6 remains in force: System
+Role templates are not assignable, the rollout gate is enforced by the service
+rather than `Model.clean()`, and activation requires the External Membership
+Readiness Gate in §9.8, for which the notification contract version is only a
+compatibility prerequisite).
 **Status:** plan only. No migration, model, service, template, or test below has
 been written.
 
@@ -666,14 +669,24 @@ cannot use it.
 
 ### 5.6 Membership-type transitions (design §9.5)
 
-`membership_type` is written by exactly one function, and that function is the
-**authoritative membership service**. No other module, command, import, script,
-job or serializer may create a membership with a type or change the type of an
-existing one; `bulk_create()`, `bulk_update()`, `QuerySet.update()` and raw SQL on
-this field are prohibited (design §9.6). The `.update(is_active=False)` calls in
-the body below touch assignment flags, never `membership_type`. The rollout guard
-is called on this path only, which is what makes it a boundary rather than a
-convention.
+`membership_type` has one supported **transition** writer, and that function is
+the **authoritative membership service**. No other module, command, import,
+script, job or serializer may change the type of an existing membership;
+`bulk_create()`, `bulk_update()`, `QuerySet.update()` and raw SQL on this field
+are prohibited (design §9.6). Creation is a different obligation: the three
+approved creation paths write `internal` only, as a literal rather than a caller
+argument, and Phase 3's backfill is the only other writer. The normative writer
+manifest and the inventory that proves it are in §9.7. The `.update(is_active=False)`
+calls in the body below touch assignment flags, never `membership_type`. The
+rollout guard is called on the transition path, which is what makes it a
+boundary rather than a convention.
+
+`Invitation.accept` uses `get_or_create`, so it doubles as a reactivation path.
+It may reactivate an existing **internal** membership; if the existing row is
+external, acceptance must not flip it. That case goes through
+`convert_membership_type`, because otherwise an unauthenticated invitation token
+would be a second path that changes an existing type without the guard, the
+assignment rules or a `MembershipTransition` row.
 
 ```
 convert_membership_type(*, membership, new_type, actor, reason, organization_role=None)
@@ -1499,10 +1512,11 @@ satisfied by the preference write):
 - **External rollout gate.** No external membership is created or converted while
   `EXTERNAL_MEMBERSHIP_ROLLOUT` is not `"enabled"` or the notification contract
   version does not match (§9.7). The check is code inside the authoritative
-  service, so the first external membership is impossible in an unverified
-  environment rather than merely discouraged; direct, bulk and raw writes of the
-  field are prohibited and inventoried rather than assumed to be caught by
-  `clean()`.
+  service, and every other writer is an approved `internal`-only creation path or
+  the migration backfill, so an unverified environment cannot produce an external
+  membership through any supported path; direct, bulk and raw writes of the field
+  are outside the manifest and prohibited, but are not claimed to be technically
+  impossible.
 - **Readiness gate.** Enabling the rollout requires the External Membership
   Readiness Gate (§9.8) to be satisfied and approved for that environment. A
   matching contract version, a passing subset of tests or a changed setting is not
@@ -1554,12 +1568,67 @@ next call and a test can exercise both states without a restart.
 **Enforcement.** `require_external_rollout(*, new_type)` is called inside
 `convert_membership_type`'s validation block (§5.6), after authorization and the
 same-type no-op and before the first write. That function is the authoritative
-writer: the Phase 3 backfill writes `"internal"` for every row, organization
-creation and direct add write `"internal"` as a literal rather than a caller
-argument, invitation creation and acceptance have no field that can express a
-type, `MembershipViewSet` renders `membership_type` and `organization_role`
-read-only, `MembershipRoleForm` has no such field, and `MembershipAdmin` lists
-both in `readonly_fields`.
+transition writer. Creation is separate: organization creation and direct add
+write `"internal"` as a literal rather than a caller argument, invitation
+creation has no field that can express a type, and acceptance writes `"internal"`
+and must not flip an existing external row (§5.6). `MembershipViewSet` renders
+`membership_type` and `organization_role` read-only, `MembershipRoleForm` has no
+such field, and `MembershipAdmin` lists both in `readonly_fields`.
+
+**Writer manifest (normative).** Every writer of `membership_type` — and every
+path that constructs a `Membership` — appears in this table. A writer that is not
+here is a violation, not an undocumented exception. Locations are those confirmed
+in the tree at the baseline revision; the planned transition service is marked as
+planned rather than assigned a line number.
+
+| # | Category | Approved operation | Creates / transitions | Permitted type | Guard or service requirement | Source location | Migration-only |
+|---|---|---|---|---|---|---|---|
+| 1 | Authoritative transition | `convert_membership_type` | transitions an existing membership | `internal → external`, `external → internal` | authorization, same-type no-op, `require_external_rollout()` before the first write, assignment revocation/restoration, `authorization_version` bump, one `MembershipTransition` row, one transaction | `apps/organizations/services.py` (planned; design §9.5) | no |
+| 2 | Approved creation | `create_organization` initial owner membership | creates | `internal` only | literal value, not a caller argument; organization role is active, organization-scoped and tenant-owned (§5.2) | `apps/organizations/services.py:34` | no |
+| 3 | Approved creation | `add_or_invite_member` direct add | creates | `internal` only | literal value; role resolved by `resolve_assignable_role`; no external keyword, form field or request value | `apps/organizations/services.py:89` | no |
+| 4 | Approved creation | `Invitation.accept` | creates or reactivates | `internal` only | literal value, never read from the invitation, the form or the request; an existing external row must go through writer 1, not be flipped here | `apps/organizations/models.py:271` | no |
+| 5 | Migration | `organizations/0003_backfill_membership_role` | assigns the column to every existing row | `internal` only | one-time backfill; not application code and not callable from a request, command or script | planned file, §5.2 | yes |
+
+Invitation *creation* (`add_or_invite_member`'s invitation branch) writes an
+`Invitation`, which has no field that can express a type, so it is not a
+Membership writer and does not appear above. `remove_member` (deactivation) and
+`MembershipRoleForm` (role change) are approved non-type writers: they update a
+`Membership` but never `membership_type`, and they must not be added to this
+manifest merely because they save the row.
+
+Prohibited outside those five entries: a direct `Membership.objects.create()` or
+`Membership(...).save()`; an `update_or_create`, or a `get_or_create` that is not
+writer 4; `bulk_create()` or `bulk_update()` that creates memberships or writes
+the type; a `QuerySet.update()` that sets `membership_type`; raw SQL that inserts
+a membership or changes its type outside writer 5; and any Admin, API, HTML form,
+import, management command, background job or one-off script that bypasses the
+approved writers. A bulk client import is not an exception: it requires its own
+dedicated service that applies the guard and every invariant per record in one
+transaction (design §9.6).
+
+**Repository-wide inventory.** The audit must establish all six of the following,
+not merely "the service file is the only match":
+
+1. every assignment or write to `membership_type` belongs to writer 1, an approved
+   creation path, or writer 5;
+2. every Membership construction call belongs to an approved creation path or
+   writer 5;
+3. no alternate path can produce `external`;
+4. no unapproved `bulk_create()`, `bulk_update()`, `QuerySet.update()` or raw SQL
+   write exists;
+5. every API, HTML, invitation, Admin, management-command, import, background-job
+   and script entry point routes through an approved writer; and
+6. the inventory is re-run for every release that changes membership creation or
+   transition behaviour, and its revision is recorded in the §9.8 readiness
+   record.
+
+This is a static control. A text search or an allowlist cannot prove the absence
+of a dynamically constructed write, so code review of dynamic or indirect writes
+is part of the control. A CI check that fails when a writer appears outside this
+manifest is a **future implementation requirement**; none exists today, and this
+plan does not claim one does. A PostgreSQL trigger reading a per-transaction
+setting is the only mechanism that could enforce the gate inside the database; it
+is not designed here, not implemented, and nothing relies on it.
 
 `Membership.clean()` repeats the rule, and it is **defensive validation only**.
 Django does not call `full_clean()` from `save()`; `objects.create()` is `save()`
@@ -1583,7 +1652,7 @@ state and no document claims it does.
 
 | Step | When | State |
 |---|---|---|
-| 1. Default disabled | Phase 3 ships `membership_type` and `convert_membership_type` | `"disabled"`; `external` is unreachable |
+| 1. Default disabled | Phase 3 ships `membership_type` and `convert_membership_type` | `"disabled"`; no supported path can produce `external`: creation writes `internal`, transition refuses it |
 | 2. Phase 7 deploys | creation refusal, generic payloads, render fallback, dispatch check, pending-delivery suppression, client routes | still `"disabled"` |
 | 3. Verification | the §9.4 groups below pass in that environment, and the client routes answer correctly for a seeded external fixture on a rehearsal database | still `"disabled"` |
 | 4. Activation | the readiness record of §9.8 exists and is approved, then the operator sets `"enabled"` and restarts; the contract version matches | `"enabled"`; the first external membership is possible |
@@ -1604,9 +1673,10 @@ the evidence record of §9.8 is what authorizes activation:
   and 404 for an internal-only object;
 - every notification entry point and every caller of `provider.send()` appears in
   the inventory, each with the policy call that covers it;
-- the repository-wide writer inventory shows no assignment to `membership_type`
-  and no `bulk_create`/`bulk_update`/`update()`/raw SQL on the membership models
-  outside the allowlisted service file;
+- the repository-wide inventory of §9.7 finds every writer in the manifest: the
+  transition service, the three approved `internal`-only creation paths and the
+  backfill, with no assignment to `membership_type` and no
+  `bulk_create`/`bulk_update`/`update()`/raw SQL outside it;
 - `EXTERNAL_MEMBERSHIP_ROLLOUT` is absent from the staging and production
   settings modules, so the default-disabled path is exercised by the deployed
   configuration rather than by a unit test alone.
@@ -1637,7 +1707,7 @@ preference write:
 | 2 | Setting is `True`, `1`, `"true"`, `"yes"`, `""`, `None` or a list | disabled, one error log, no exception |
 | 3 | Setting `"enabled"` with a `NOTIFICATION_CONTRACT_VERSION` mismatch | disabled; conversion raises |
 | 4 | `convert_membership_type(new_type="external")` with the gate closed | `ExternalMembershipDisabled`; type, role, assignments and `MembershipTransition` count unchanged |
-| 5 | `Invitation.accept` and invitation creation | always `membership_type="internal"`; no invitation field can express external |
+| 5 | `Invitation.accept` and invitation creation | always `membership_type="internal"`; no invitation field can express external; an existing external row is not flipped by acceptance but sent through the transition service |
 | 6 | Admin change form with `external` while closed | the field is read-only, so no type can be submitted; an explicit `Membership.full_clean()` raises `ValidationError` and saves nothing |
 | 7 | API write carrying `membership_type` | rejected or ignored as read-only; no type change |
 | 8 | Management command attempting a conversion | same service path, same refusal; no alternate writer exists |
@@ -1646,15 +1716,21 @@ preference write:
 | 11 | Existing external memberships while the gate is closed | access unchanged; disabling revokes nothing by itself |
 | 12 | Gate read per call | a settings override changes the next answer without a restart |
 | 13 | `deactivate_external_memberships` | only external rows deactivated; internal rows and their assignments untouched; `authorization_version` incremented per row |
-| 14 | Writer inventory against a fixture that assigns `membership_type` outside the allowlist | the check exits non-zero and names the file; a fixture that only calls the service passes |
-| 15 | Writer inventory against a fixture using `bulk_create`, `QuerySet.update` or raw SQL on `Membership` | reported as a violation; this is the negative test for the direct/bulk policy, and it does not rely on `clean()` |
-| 16 | Repository-wide scan of the real tree | no forbidden writer; the allowlist contains only the service file and the Phase 3 backfill |
+| 14 | Writer inventory against a fixture that adds an unapproved writer outside the manifest | the check exits non-zero and names the file; a fixture containing only approved writers passes |
+| 15 | Writer inventory against a fixture using `bulk_create`, `bulk_update`, `QuerySet.update` or raw SQL on `Membership` | reported as a violation; this is the negative test for the direct/bulk policy, and it does not rely on `clean()` |
+| 16 | Repository-wide scan of the real tree | every writer is in the §9.7 manifest — the three creation sites and the backfill, with no unapproved writer and no forbidden bulk, update or raw SQL |
+| 17 | `create_organization` | initial owner membership is `membership_type="internal"`; no keyword, form field or request value can change it |
+| 18 | `add_or_invite_member` direct add | membership is `membership_type="internal"`; the role is validated; no caller-controlled type is accepted |
+| 19 | Any creation path offered a caller-controlled external type | rejected or not expressible; no `external` membership is produced |
+| 20 | A path other than `convert_membership_type` attempting to change an existing type | not supported; the inventory flags it, and no approved writer performs it |
+| 21 | Approved paths after the allowlist correction | owner creation, direct add, invitation acceptance and conversion all still function, and each appears in the manifest with its source location |
 
-Rows 14–16 test the control that will exist — a static inventory with a review rule
-— rather than a trap that does not: no test asserts that `save()` or
-`objects.create()` raises for an unapproved `external`, because Django does not
-call `clean()` and such an assertion would be false. The limitation is stated,
-not tested away.
+Rows 14–16 and 19–21 test the control that will exist — a static manifest with a
+review rule and a writer inventory — rather than a trap that does not: no test
+asserts that `save()` or `objects.create()` raises for an unapproved `external`,
+because Django does not call `clean()` and such an assertion would be false. Rows
+17–18 prove the creation paths are not collateral damage of the allowlist
+correction. The limitation is stated, not tested away.
 
 ### 9.8 External Membership Readiness Gate (normative)
 
@@ -1673,10 +1749,11 @@ those is sufficient, and the presence of all three without the evidence below is
 still not sufficient.
 
 **Prerequisites.** The deployment under consideration must run the notification
-contract version the design describes, and the membership service must be the only
-writer of `membership_type` (§9.7). A mismatch, an unexpected version or an
-unknown writer stops the gate here: the answer is "not ready", and the flag stays
-`"disabled"`.
+contract version the design describes, and every writer of `membership_type` must
+appear in the §9.7 manifest as the transition service, an approved
+`internal`-only creation path, or the backfill. A mismatch, an unexpected version
+or an unknown writer stops the gate here: the answer is "not ready", and the flag
+stays `"disabled"`.
 
 **Evidence required — all twelve, for the environment being enabled.**
 
@@ -1712,7 +1789,7 @@ approved activation, whatever the tests said.
 evidence means not ready, and not ready means `"disabled"`. A missing, incompatible
 or unexpected notification contract version means not ready. An inventory that
 cannot be completed — an unknown producer, a channel without a policy call, a
-writer outside the allowlist — means not ready. Nothing in this gate can be
+writer outside the manifest — means not ready. Nothing in this gate can be
 satisfied by a default, an omission or an operator's statement.
 
 **Re-evaluation.** Readiness is per deployment, not per project. It is established
@@ -1903,8 +1980,11 @@ the change is called out in the release notes.
 21. No external membership is created or converted while
     `EXTERNAL_MEMBERSHIP_ROLLOUT` is not `"enabled"` or the deployed notification
     contract version does not match (§9.7). The check is code inside the
-    authoritative write path, so the guarantee does not depend on a release
-    checklist, and no alternative writer of `membership_type` exists in the tree.
+    authoritative transition path, and every other writer is an approved
+    `internal`-only creation path or the backfill, so the supported-path
+    guarantee does not depend on a release checklist — though it is a
+    supported-path guarantee, not a claim that an arbitrary database write is
+    impossible.
 22. No `Role` row with `organization_id IS NULL` is referenced by
     `Membership.organization_role`, `ProjectMembership.role`,
     `TeamMembership.role` or `MembershipTransition.granted_role`, and no resolver
@@ -1939,8 +2019,8 @@ the change is called out in the release notes.
 | A membership references a template because a backfill resolved the wrong row | The Phase 3 backfill resolves `(organization=<row's organization>, key=…)`, asserts the resolved role's `organization_id` and `scope_type`, and asserts zero template references before and after the write |
 | An external membership is created before the notification controls are deployed | `EXTERNAL_MEMBERSHIP_ROLLOUT` defaults to `"disabled"`; a missing, malformed or non-canonical value and a notification-contract mismatch all read as disabled; `require_external_rollout()` runs inside the authoritative service before the first write, and direct, bulk and raw writes of the field are prohibited and inventoried rather than assumed to be caught by `clean()` (§9.7) |
 | A deployment is declared ready because the contract constant matches | `NOTIFICATION_CONTRACT_VERSION` is a compatibility prerequisite only; activation requires the §9.8 readiness record with per-control evidence and an explicit approval, and any missing, stale or contradictory evidence leaves the gate disabled |
-| A direct ORM write or a bulk operation bypasses the guard | Single-writer structure, a prohibition on `bulk_create`/`bulk_update`/`update()`/raw SQL for this field, a repository-wide writer inventory with a review rule and a CI check, and a pre-activation audit of every writer; `clean()` is documented as defensive only and never counted as coverage |
+| A direct ORM write or a bulk operation bypasses the guard | One transition writer plus three enumerated `internal`-only creation paths and the backfill (the §9.7 manifest); a prohibition on `bulk_create`/`bulk_update`/`update()`/raw SQL for this field; a repository-wide inventory with a review rule and a pre-activation check of every writer. A CI check is a future requirement, not an existing control, and this is a static control — it cannot prove the absence of a dynamic write. `clean()` is documented as defensive only and never counted as coverage |
 | A rollback removes the dispatch check while clients remain | Fixed order: disable the gate, withdraw the client routes, `deactivate_external_memberships`, then revert the code. Disabling the gate alone is documented as insufficient and is never described as revoking an existing client (§9.7) |
-| Membership type flipped without cleanup leaves internal roles behind | `convert_membership_type` is the only writer: it revokes project and team assignments, clears `organization_role` on the way out, requires an explicitly supplied and validated role on the way back, bumps `authorization_version`, and writes `MembershipTransition` in one transaction; the `membership_role_matches_type` CHECK blocks inconsistent rows |
+| Membership type flipped without cleanup leaves internal roles behind | `convert_membership_type` is the only transition writer, and the approved creation paths write `internal` only: it revokes project and team assignments, clears `organization_role` on the way out, requires an explicitly supplied and validated role on the way back, bumps `authorization_version`, and writes `MembershipTransition` in one transaction; the `membership_role_matches_type` CHECK blocks inconsistent rows |
 | Admin bypasses new invariants | `full_clean()` in admin forms; publication fields read-only; documented staff-only boundary |
 | Query-count regressions from the resolver | Request-scoped context, `select_related` on role/permission joins, exact query-count guards retained and updated only for a constant increase |

@@ -1,14 +1,19 @@
 # Access control audit
 
-**Document revision:** 6 — Phase 23.4.1 corrections. AC-24 records that a nullable
-`Role.organization` cannot by itself distinguish a template from a grant, so
-`organization_id IS NULL` must never be admitted by a resolver; AC-25 records that
-the external-membership prohibition has no enforcement point, and now states the
-enforcement layers accurately: an authoritative service, a prohibition on direct
-and bulk writes, defensive-only model validation, and a readiness gate rather than
-a constant comparison. AC-22 states the single assignability predicate. The code
-evidence is unchanged — this revision corrects what the remediation may claim, not
-what the code does.
+**Document revision:** 7 — Phase 23.4.2 correction. AC-25 no longer says
+`convert_membership_type` is the only Membership writer; it separates the one
+authoritative transition writer from the approved creation paths
+(`create_organization`, `add_or_invite_member`, `Invitation.accept`), which may
+produce `internal` only, and it defers the manifest and repository-wide inventory
+to migration plan §9.7. The guarantee is stated as a supported-path guarantee,
+not as technical impossibility. Revision 6 corrections remain: AC-24 records that
+a nullable `Role.organization` cannot by itself distinguish a template from a
+grant, so `organization_id IS NULL` must never be admitted by a resolver; AC-25
+rests enforcement on an authoritative service, a prohibition on direct and bulk
+writes, defensive-only model validation and a readiness gate rather than a
+constant comparison; AC-22 states the single assignability predicate. The code
+evidence is unchanged — this revision corrects what the remediation may claim,
+not what the code does.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`
 **Audit date:** 2026-11-17
 **Method:** static inspection of the working tree at the revision above.
@@ -1009,8 +1014,10 @@ An open session makes all three worse: nothing in the current stack invalidates
 a session when a membership's character changes, because there is no such
 character today.
 
-**Required future change.** `convert_membership_type` as the sole writer of the
-field, in one transaction, with the role as an explicit part of its signature:
+**Required future change.** `convert_membership_type` as the only writer of a
+membership's *type*, in one transaction, with the role as an explicit part of its
+signature — membership creation is separate and may produce `internal` only
+(AC-25):
 `convert_membership_type(*, membership, new_type, actor, reason,
 organization_role=None)`. Internal → external rejects a supplied role, clears
 `organization_role`, deactivates every project and team assignment (recording the
@@ -1209,18 +1216,38 @@ the deployed notification contract version so a missing, malformed or stale
 configuration is disabled rather than trusted. `require_external_rollout(*,`
 `new_type)` is called by `convert_membership_type` before its first write.
 
-Enforcement rests on the writer, not on `Model.clean()`. `convert_membership_type`
-is the authoritative service and the only writer of `membership_type`;
-organization creation, direct add and invitation acceptance write `"internal"` as
-a literal and cannot express a type; the API viewset renders the field read-only;
-the HTML forms do not have it; and `MembershipAdmin` lists it in
-`readonly_fields`. Creating a membership or changing the field through
-`bulk_create()`, `bulk_update()`, `QuerySet.update()` or raw SQL is prohibited,
+Enforcement rests on the service and on an enumerated writer policy, not on
+`Model.clean()`. `convert_membership_type` is the authoritative **transition**
+writer: no other path may change an existing membership's type. Membership
+**creation** is a separate obligation with three approved writers, each of which
+may produce `internal` only and takes the value as a literal rather than a
+caller-supplied argument or request field: `create_organization` (initial owner,
+`apps/organizations/services.py:34`), `add_or_invite_member` (direct add,
+`apps/organizations/services.py:89`) and `Invitation.accept` (create or
+reactivate, `apps/organizations/models.py:271`, where an existing external row
+must be converted through the service, not flipped by acceptance). Phase 3's
+backfill is the only other writer and is migration-only. `remove_member` and
+`MembershipRoleForm` write other fields and are not type writers.
+
+The API viewset renders `membership_type` read-only; the HTML forms do not have
+the field; and `MembershipAdmin` lists it in `readonly_fields`. Outside those
+writers, a direct `Membership.objects.create()`, an `update_or_create`, an
+unexpected `get_or_create`, `bulk_create()`, `bulk_update()`, a
+`QuerySet.update()` that sets the field, and raw SQL are all prohibited —
 because `save()`, `objects.create()`, bulk operations and `update()` never call
-`full_clean()` — `Membership.clean()` is defensive validation for callers that ask
+`full_clean()`. `Membership.clean()` is defensive validation for callers that ask
 for it (admin forms, `ModelForm`s, an explicit `full_clean()`) and is not a
 universal boundary. A genuine bulk workflow requires its own service that applies
 the guard and every transition invariant per record in one transaction.
+
+The manifest that fixes these categories to confirmed locations, and the
+repository-wide inventory that proves nothing else writes the field, are
+normative in migration plan §9.7. The guarantee they support is scoped: while the
+rollout is disabled, external creation is prohibited through every supported
+application path, and the service is the only supported way to change an existing
+type — it is not a claim that an arbitrary ORM or database write is technically
+impossible, and the audit does not describe `external` as unreachable in any
+sense beyond that.
 
 The database is not the boundary either: `CHECK` constraints hold structural
 rules such as valid types and the type/role pairing, but they cannot read a Django
@@ -1247,13 +1274,19 @@ malformed and contract-mismatched configuration; direct service conversion, admi
 form, API write, invitation acceptance and a management-command path each refused
 while the gate is closed; internal → internal unaffected; external → internal
 allowed; existing external memberships unchanged by disabling the gate; the
-deactivation command's scope; and, for the write policy, the writer-inventory
-check against fixtures that assign `membership_type` outside the allowlist or use
-`bulk_create`/`QuerySet.update`/raw SQL. Those tests exercise the control that
-exists — a static inventory with a review rule — and deliberately do **not** assert
-that `save()` or `objects.create()` raises, because Django does not call `clean()`
-and such an assertion would be false. They are planned in migration plan §9.7 and
-§9.8, and none of them exists today.
+deactivation command's scope. For the writer policy: initial owner creation,
+direct add and invitation acceptance each produce `membership_type="internal"`;
+no creation path accepts a caller-controlled external type; no path other than
+`convert_membership_type` changes an existing type; and the writer inventory
+includes every approved creation path and the transition writer. The inventory
+check itself is tested against fixtures that assign `membership_type` outside the
+manifest, that use `bulk_create`/`QuerySet.update`/raw SQL, and that add a new
+unapproved writer — each must fail and name the file — while a fixture exercising
+only approved paths must pass and leave those paths functional. Those tests
+exercise the control that will exist — a static manifest with a review rule — and
+deliberately do **not** assert that `save()` or `objects.create()` raises,
+because Django does not call `clean()` and such an assertion would be false. They
+are planned in migration plan §9.7 and §9.8, and none of them exists today.
 
 **Dependencies.** AC-11, AC-22, AC-23.
 
