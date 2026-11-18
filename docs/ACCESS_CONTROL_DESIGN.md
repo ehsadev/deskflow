@@ -1,12 +1,12 @@
 # Access control design
 
 **Status:** design only — nothing in this document is implemented.
-**Document revision:** 3 — Phase 23.2 corrections (the complete
-`convert_membership_type` contract in both directions, direction-specific
-notification-preference handling, and an explicit notification transport/content
-scope boundary).
+**Document revision:** 4 — Phase 23.3 corrections (notification authorization at
+creation, render and dispatch time; the complete organization-role ownership
+contract for membership conversion; explicit legacy and pending-delivery
+handling).
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2` (2026-11-17);
-documents reviewed at `8bc37002ca12575a98df49b2f9bc2945255fb5ba`.
+documents reviewed at `23e3a6f5fb086b5ac44750a0daa8b97745b2b23e`.
 **Companion documents:** `ACCESS_CONTROL_AUDIT.md` (evidence for the current
 state) and `ACCESS_CONTROL_MIGRATION_PLAN.md` (how to get from here to there).
 
@@ -54,14 +54,17 @@ This document uses four labels throughout, and they are not interchangeable:
 - No multi-tenant authorization caching in Redis or the session. See §14.
 - No changes to authentication, session lifetime, throttling, or email
   verification.
-- No changes to notification **transport**: the outbox, dispatcher, retry and
-  backoff policy, provider adapters, credentials, delivery schedule and channel
-  set stay exactly as they are. Notification **content, audience and
-  render-time authorization** are in scope (Phases 5 and 7, §10.2): generic
-  payloads, reference-only storage, legacy-row safety, and the subscription
-  handling of a membership-type transition. §10.2(f) draws the boundary; this is
-  a content and authorization change on top of the existing delivery
-  architecture, not a delivery redesign.
+- No changes to notification **transport**: the outbox, retry and backoff
+  policy, provider adapters, credentials, delivery schedule and channel set stay
+  exactly as they are. The dispatcher is modified only by adding one
+  authorization check before a provider send (§10.2f); it is not replaced.
+- Notification **security is not a non-goal.** Audience classification,
+  authorization at creation, safe payloads, authorization at render/open time,
+  authorization immediately before dispatch, pending-delivery suppression and
+  legacy-row safety are all in scope (§10.2). §10.2(h) draws the boundary; this
+  is a set of decisions on top of the existing delivery architecture, not a
+  delivery redesign. Creating an external membership before all of these layers
+  exist is prohibited (§14 item 14).
 
 ---
 
@@ -340,6 +343,23 @@ never trusts.
 `ProjectMembership.role` must be `project`; `TeamMembership.role` must be `team`. This single rule is
 what prevents "use the org Owner role as a project role" confusion.
 
+**DECISION — a system role is a shared template, not an unowned set of
+permissions.** `organization_id IS NULL` means "not owned by a tenant", not "may
+be attached anywhere". The assignment rules (repeated in §5.5 and §9.5):
+
+- `Membership.organization_role` accepts a tenant-owned `Role` of the same
+  organization, **or** a seeded system role only when it is `is_system=True`,
+  `organization_id IS NULL`, `scope_type="organization"`, `is_active=True`, and
+  its `key` is in the seeded organization set
+  `SYSTEM_ORGANIZATION_ROLES = {"owner", "admin", "member"}` (migration plan
+  §3.3). Nothing else is accepted — not an arbitrary global role, not a later
+  addition that happens to have `organization_id=NULL`.
+- `ProjectMembership.role` and `TeamMembership.role` accept a tenant-owned role
+  of that project/team's organization, or a seeded system role of their own
+  `scope_type`. A system role of the wrong scope is rejected.
+- System roles cannot be edited or deactivated (§7.4), so the seeded permission
+  set is stable; the resolver still re-reads the rows on every request.
+
 ### 5.3 `Permission`
 
 Application-owned catalog, seeded by data migration from a Python constant, not
@@ -396,7 +416,7 @@ carries one:
 | Field | Type | Notes |
 |---|---|---|
 | `membership_type` | `internal` \| `external` | Default `internal`. Not a generic form field: changed only by `convert_membership_type` (§9.5). |
-| `organization_role` | FK → Role, **nullable** | `NULL` iff `membership_type = "external"`. Must be organization-scoped and belong to this organization (or be a system role). |
+| `organization_role` | FK → Role, **nullable** | `NULL` iff `membership_type = "external"`. Must be active, organization-scoped, and either owned by this organization or one of the seeded organization-level system roles (§5.2). |
 | `authorization_version` | int, default 0 | Incremented by a type transition; the session stores the value it was issued with, so a transition invalidates existing sessions for that user in that organization (§9.5). |
 | `is_active` | bool | Unchanged. |
 
@@ -415,8 +435,8 @@ Invariants:
 | `membership_type` ∈ {`internal`, `external`} | local fields | `CHECK membership_type_valid` |
 | `internal` ⇒ `organization_role IS NOT NULL`; `external` ⇒ `organization_role IS NULL` | local fields | `CHECK membership_role_matches_type` — **database-enforced**, because both columns are on this row |
 | `organization_role.scope_type == "organization"` | cross-table | `clean()` + `apps/organizations/services.py` |
-| `organization_role.organization_id ∈ {None, membership.organization_id}` | cross-table | `clean()` + service + resolver re-check |
-| `organization_role.is_active` | cross-table | resolver denies a deactivated role (§8.4) |
+| `organization_role` is owned by this organization, **or** is a seeded organization-level system role: `organization_id IS NULL` **and** `is_system` **and** `scope_type="organization"` **and** `key ∈ SYSTEM_ORGANIZATION_ROLES` | cross-table | `clean()` + `resolve_organization_role` (§9.5) + resolver re-check |
+| `organization_role.is_active` | cross-table | `resolve_organization_role` at write; resolver denies a deactivated role at read (§8.4) |
 | An external membership holds no `TeamMembership` | cross-table | `add_team_member` service + resolver (§8.1) |
 | An external membership holds only client-safe project roles | cross-table | `add_project_member` service + resolver (§9.3) |
 | `UniqueConstraint(organization, user)` | local fields | unchanged (`apps/organizations/models.py:118-127`) |
@@ -589,7 +609,7 @@ authorized transition, written in the same transaction.
 | `membership` | FK → `Membership`, `PROTECT`, `related_name="transitions"`. |
 | `organization`, `user` | Denormalized from the membership so the history is queryable without a join and survives a membership edit. |
 | `actor` | FK user, `SET_NULL`; the operator who performed the transition. |
-| `granted_role` | FK → `Role`, `PROTECT`; the organization role supplied by an external → internal transition. `NULL` for internal → external, where no role is granted. A `CHECK` ties nullability to `new_type`. |
+| `granted_role` | FK → `Role`, `PROTECT`; the organization role supplied by an external → internal transition, resolved by the rule in §5.2/§9.5 (tenant-owned, or a seeded organization-level system role). `NULL` for internal → external, where no role is granted. A `CHECK` ties nullability to `new_type`. |
 | `previous_type`, `new_type` | `internal` \| `external`; a `CHECK` forbids equality, so a "transition" always changes something. |
 | `revoked_assignments` | JSON: `{"project_memberships": [uuid, …], "team_memberships": [uuid, …]}` — exactly what the transition switched off. |
 | `reason` | Text; required by the service for any transition that revokes access. |
@@ -1134,12 +1154,35 @@ a `Role` or a role id.
 | Rule | `internal → external` | `external → internal` |
 |---|---|---|
 | `organization_role` argument | must be omitted or `None`; a supplied role is rejected | required; missing or `None` is rejected |
-| role validation | — | active, organization-scoped, belongs to the membership's organization, and grantable by the actor (§7.4) |
+| role validation | — | active; `scope_type="organization"`; owned by the membership's organization **or** a seeded organization-level system role (§5.2, `resolve_organization_role`); grantable by the actor (§7.4) |
 | `Membership.organization_role` | cleared to `NULL` | set to the supplied role |
 | project assignments | every active row deactivated, ids recorded | every active row deactivated, never promoted |
 | team assignments | every active row deactivated, ids recorded | none created or restored |
 | `MembershipTransition` | one row, `granted_role = NULL` | one row, `granted_role` = the supplied role |
 | `authorization_version` | incremented | incremented |
+
+**`resolve_organization_role(role, *, organization)` — one function, four
+outcomes.** It accepts a `Role` or a role id and returns the locked role, or
+raises `ValidationError`. Checks, in order:
+
+1. the value resolves to an existing `Role`; `None`, a blank id or an unknown id
+   is rejected;
+2. `role.is_active` is `True` — a deactivated role is never granted;
+3. `role.scope_type == "organization"` — a project- or team-scoped role is
+   rejected even if its permission set would be harmless;
+4. ownership is exactly one of two shapes:
+   - `role.organization_id == organization.pk` (a custom role of this tenant), or
+   - `role.organization_id IS NULL` **and** `role.is_system` **and**
+     `role.key in SYSTEM_ORGANIZATION_ROLES` — the seeded `owner`, `admin` and
+     `member` templates only.
+
+Everything else fails closed: a role of another organization, a global role whose
+key is not in the seeded set, a global role of another scope, and a deactivated
+system role. The rule is a classification, not a "non-null organization wins"
+shortcut, because `organization_id IS NULL` is not by itself permission to
+assign. A role from another tenant is denied at write time here and denied at
+read time by the resolver's own `organization_id ∈ {NULL, this organization}`
+re-check (§14 item 3).
 
 **Same type is a no-op.** Once the actor is authorized,
 `new_type == membership.membership_type` returns without writing anything: no
@@ -1177,12 +1220,16 @@ call deactivates no assignment, clears no role and writes no transition row.
    if the operator explicitly adds them, one project at a time, with an
    `observer` (or other client-safe) role. There is no "convert my project
    memberships" shortcut and no default project.
-6. **Disable internal notifications.** Increment `authorization_version` and
-   write disabled `NotificationPreference` rows for every internal event type on
-   every channel (§10.2e). `PushSubscription`, `TelegramLink` and `WhatsAppLink`
-   records are **kept**: they are transport identities, not authorization, and
-   `notify()` already refuses internal event types to external recipients. The
-   inbox survives.
+6. **Disable internal notifications and pending deliveries.** Increment
+   `authorization_version`, write disabled `NotificationPreference` rows for
+   every internal event type on every channel, and mark every `PENDING` external
+   `NotificationDelivery` for that user in that organization `SKIPPED` with the
+   reason code `membership_external` (§10.2g). `PushSubscription`, `TelegramLink`
+   and `WhatsAppLink` records are **kept**: they are transport identities, not
+   authorization. `Notification` rows are kept too and become unreadable through
+   the render-time policy (§10.2e). Proactive suppression is an optimisation, not
+   the guarantee: the dispatcher's own check (§10.2f) still runs for every
+   delivery, including one created after this transaction.
 7. **Record.** Write the `MembershipTransition` row: actor, target user,
    organization, previous and new type, both revoked id lists, reason,
    timestamp, and `granted_role = NULL` (no role was granted).
@@ -1197,8 +1244,9 @@ call deactivates no assignment, clears no role and writes no transition row.
    `organization.manage_members`, is an internal member of the same
    organization, and is not the target.
 2. **Require an explicit role.** `organization_role` must be supplied; it is
-   never inferred from history. The role must belong to the same organization,
-   be active, and be organization-scoped. Granting a role that contains
+   never inferred from history. `resolve_organization_role` (above) requires it
+   to be active, organization-scoped, and either owned by the same organization
+   or a seeded organization-level system role. Granting a role that contains
    `organization.manage_members` or `organization.transfer_ownership` requires
    the actor to hold it (§7.4). A role from another organization, an inactive
    role, a project- or team-scoped role, or a role the actor may not grant is
@@ -1213,7 +1261,7 @@ call deactivates no assignment, clears no role and writes no transition row.
 5. **Do not restore notification preferences.** The explicit opt-outs written by
    the earlier internal → external conversion remain in force. The user turns
    channels back on in notification preferences; nothing is re-enabled
-   silently (§10.2e).
+   silently (§10.2g).
 6. **Set type and role together.** `membership_type = internal` and
    `organization_role = <supplied role>` in one `save()`, so the CHECK never sees
    an inconsistent pair.
@@ -1227,7 +1275,7 @@ call deactivates no assignment, clears no role and writes no transition row.
  every request, with no cross-request cache (§14.5). A converted membership
  cannot use a permission it held a moment earlier.
 
-**What is not attempted.** Delivered outbound messages are not recalled (§10.2);
+**What is not attempted.** Delivered outbound messages are not recalled (§10.2f);
  `Activity` rows keep naming the user as a historical actor; no audit row is
  rewritten or deleted.
 
@@ -1267,132 +1315,344 @@ starts from an allowlist cannot accidentally include a new internal field.
 
 ### 10.1 Notifications
 
-- Existing event types are internal: `task.assigned`, `task.status_changed`,
-  `task.commented`, ticket events, `membership.changed`
-  (`apps/notifications/models.py:39-50`). Their titles and bodies embed task
-  titles, project names, priorities and comment excerpts
-  (`apps/notifications/events.py:24-45,85-120`).
-- **REQUIREMENT — a recipient relationship is not authorization.** Delivery is a
-  historical fact; reading is a current decision. Every surface that renders a
-  notification re-evaluates the recipient's current access to the referenced
-  object (§10.2).
-- **DECISION:** external members are never recipients of internal event types.
-  `notify()` refuses a recipient whose organization membership is external
-  unless the event type is in `CLIENT_SAFE_EVENTS` (initially: none, and §10.2
-  defines what such an event may contain). Publishing does not fan out
-  notifications in the first implementation; a client-visible event type is
-  added only when a client-facing notification design exists.
-- `open_notification` must re-check object access after the redirect target is
-  parsed, because a notification can outlive access. Today it checks only that
-  the *organization* still has an active membership
-  (`apps/notifications/views.py:100-118`). Required change: resolve the target
-  object through the same policy the destination view uses; on failure, show the
-  existing informational message and stay in the inbox.
-- Notifications are **never deleted** when content is unpublished or when a
-  membership changes type: deletion destroys the audit trail and cannot undo what
-  was already delivered. They become unreadable instead (§10.2).
+**FACT — what the repository does today.** Verified at `d87b4f2`:
 
-### 10.2 Notification payloads, revocation, and delivery channels
+- `notify()` (`apps/notifications/services.py`) takes `recipient`,
+  `organization`, `event_type`, `title`, `body`, `url`, `task`, `ticket` and
+  `actor`. It checks only that the recipient is active and is not the actor. It
+  never reads a membership, a membership type, a project assignment or a
+  publication state — `membership_type` does not exist yet.
+- `target_channels()` (`apps/notifications/preferences.py`) always returns
+  `Channel.IN_APP` and appends an external channel when the channel is available,
+  a verified destination exists, and no `NotificationPreference` row disables it.
+  A preference is the only recipient-side filter, and channel availability is
+  operator configuration, not authorization.
+- `notify()` then unconditionally creates the `Notification` row, one `SENT`
+  in-app delivery row, and one `PENDING` delivery row per external channel.
+  Nothing can refuse the notification itself.
+- Event helpers (`apps/notifications/events.py`) interpolate `task.title`,
+  `project.name`, priority labels and up to 200 characters of comment text into
+  `title`/`body`.
+- Providers send `notification.title`, `notification.body` and `notification.url`
+  verbatim (`providers/webpush.py:106-117`, `providers/telegram.py:52-60`,
+  `providers/whatsapp/provider.py:78-82`).
+- `notification_list` filters `recipient=request.user` only, and the template
+  renders `{{ notification.title }}` and `{{ notification.body }}` directly.
+  `NotificationViewSet` is `IsRecipient`-scoped and serializes the same fields
+  (`apps/api/views.py:330-347`).
+- `dispatch_due()` (`apps/notifications/dispatcher.py`) selects due `PENDING`
+  rows, locks each row, checks that the provider is configured, and sends. It
+  re-reads no membership, scope or publication state, and a retry goes through
+  the same path.
+- `open_notification` validates the URL with `safe_redirect_target` and that the
+  notification's organization still has an active membership. It does not resolve
+  the referenced object through the object policy
+  (`apps/notifications/views.py:84-125`).
 
-Three separate problems with three separate controls.
+**No document may describe any of these guards as existing.** The three
+authorization layers in §10.2 are requirements for Phase 7, not a description of
+the current code.
 
-**(a) New notifications store a reference, not content.**
+**REQUIREMENT — a recipient relationship is not authorization.** Delivery is a
+historical fact; reading is a current decision. Ownership of a `Notification` row
+grants access to that row, never to the content it describes, never to the
+destination it names, and never to a future external send.
 
-| Field | Example |
-|---|---|
-| `event_type` | `task.assigned` |
-| `audience` | `internal` \| `client` — the recipient's membership type at delivery |
-| `object_type`, `object_id` | `task`, uuid |
-| `title` | generic: "New activity on a task" |
-| `body` | generic: "Open DeskFlow to see the current details." |
-| `payload_safe` | `True` |
+**REQUIREMENT — three authorization layers, all mandatory.**
 
-`object_id` is not a capability: opening the notification authorizes the target
-exactly as the destination view does. No task title, project name, priority,
-comment excerpt, assignee name or `Activity.metadata` is stored in a new
-notification, in any channel.
-
-**(b) Legacy rows.** Rows written before this design contain internal text in
-`title`/`body`. They are neither deleted nor rewritten with guessed content: the
-migration adds `audience` (from the recipient's membership type at migration
-time) and `payload_safe = False`, and the renderer applies one rule:
-
-- if the recipient currently resolves `can(...)` for the referenced object, the
-  stored text may be shown — they can already read that text at the source;
-- otherwise the notification renders as "You have an earlier notification that
-  is no longer available", with no title, body, project name or actor, and the
-  link is not followed.
-
-`payload_safe` is stored rather than computed in the template because the answer
-depends on the row, not on the view, and a template condition is one `{% if %}`
-away from showing the text.
-
-**(c) Delivery channels.**
-
-| Channel | Content | Recall |
+| Layer | Question | Section |
 |---|---|---|
-| In-app inbox | Rendered per request through (a)/(b) | Full: the next render reflects the current decision |
-| Web Push | Built at send time from the generic template only | None; the payload lives on the device |
-| Telegram | Generic template only | Partial: a bot may `editMessageText`/`deleteMessage` inside the provider's window, but the message also exists on the user's device and in the provider's history |
-| WhatsApp | Generic template only | None; template messages cannot be recalled |
+| Creation | May this recipient receive this event at all, and is the payload safe for them? | §10.2b–d |
+| Render / open | May this recipient see this content and follow this link *now*? | §10.2e |
+| Dispatch | Is this pending external delivery still authorized immediately before the provider send? | §10.2f |
 
-**Limitation, stated plainly: content already delivered to a device or to an
-external messaging provider cannot be revoked, edited, or guaranteed deleted.**
-The control is therefore preventive — outbound payloads never carry internal
-content — not corrective. This is also why §10.1 refuses internal event types for
-external recipients: a downgraded membership must not receive future internal
-payloads at all.
+**DECISION — external members are never recipients of internal event types.**
+`CLIENT_SAFE_EVENTS` starts empty. Publishing does not fan out notifications in
+the first implementation; a client-visible event type is added only together with
+an explicit audience classification and a client-safe payload (§10.2a–d).
 
-**(d) After an unpublish.** Unpublishing changes the object, not the
-notification. Opening a notification for an unpublished task re-checks
-visibility (§10.1) and lands on the inbox message; the stored row keeps its text
-but is rendered through (b). A client-visible notification must never display a
-`client_title` taken from its payload, because (a) is what removed it: the title
-is resolved from the task at render time, under current authorization, and is
-absent entirely once the task is unpublished.
+Notifications are **never deleted** when content is unpublished or when a
+membership changes type: deletion destroys the audit trail and cannot undo what
+was already delivered. They become unreadable instead (§10.2e).
 
-**(e) Subscriptions during a membership-type transition.**
+### 10.2 Notification audience, payloads, and delivery authorization
+
+Five controls on one existing delivery path. (a) is the audience model, (b)–(d)
+are creation time, (e) is render time, (f) is dispatch time, (g) is the membership
+transition, (h) is the scope boundary.
+
+**(a) The audience model.**
+
+Every event type is classified once, in code, in
+`apps/notifications/audience.py`:
+
+| Audience | Meaning | Recipients |
+|---|---|---|
+| `internal` | The event describes internal work: assignment, internal comment, status or priority change, ticket activity | Internal members with current access to the referenced object |
+| `client` | The event describes content published to the client | Members with an active project assignment **and** current access to the published projection |
+| `none` | Not eligible for notification | Nobody; the event is recorded but not notified |
+
+`CLIENT_SAFE_EVENTS` is the set of `client` events and is initially empty. The
+classification is a property of the event type and the referenced object, never of
+the caller's arguments: a `notify()` call cannot promote an event by passing a
+flag, a URL, an event name or an organization id.
+
+**A visible parent object does not make its parts client-safe.** A published Task
+does not publish its comments, its activity rows, its assignee, its priority or
+its due date (§10). Each is separately classified, and an `internal` event stays
+`internal` even when it points at a published Task.
+
+**(b) Creation-time authorization — the one place that decides.**
+
+`notify()` stops being a generic writer. The smallest fitting shape for this
+modular monolith is one policy function plus the existing service:
+
+```
+evaluate_notification(*, recipient, organization, event_type, object_ref, actor)
+    -> Decision(allow: bool, reason: str, audience: str)
+```
+
+`Decision.reason` is a short code (`membership_missing`, `membership_external`,
+`object_not_visible`, `not_published`, `event_internal_only`, `ambiguous`), safe
+to log and to store, and never containing object text.
+
+Inputs, all resolved server-side from the database inside the caller's
+transaction:
+
+1. the recipient's **active** `Membership` in `organization` — no row, or an
+   inactive row, denies;
+2. `membership.membership_type` and, for a client event, the recipient's active
+   `ProjectMembership`;
+3. the event type's audience from (a);
+4. the referenced object, loaded **tenant-scoped** through
+   `apps/access/policies.py` (`Task` / `Ticket` / `Comment` / `Activity`), never
+   by trusting an object the caller passed;
+5. for a `client` event, publication state (`published_at`, `visibility`) and
+   whether the field in question is part of the client projection;
+6. the actor, for display-name resolution only.
+
+Rules:
+
+- an `internal` event is allowed only for an `internal` recipient that currently
+  passes the object's own visibility policy;
+- a `client` event is allowed only when the recipient holds an active assignment
+  that admits the object, the object is published, and the field being
+  communicated belongs to the client projection;
+- a `none` event is refused for every recipient;
+- anything that cannot be established — missing membership, missing object,
+  object in another organization, unknown event type, unknown organization —
+  **denies**. The default is deny.
+
+`notify()` then:
+
+1. calls `evaluate_notification(...)`;
+2. on `allow=False` returns `None` and writes nothing: no `Notification`, no
+   delivery row, no provider call. The reason code is logged at debug level with
+   the recipient id and never with object text;
+3. on `allow=True` builds the payload through `payloads.py` (§10.2d), writes the
+   `Notification` and its `NotificationDelivery` rows through `target_channels()`
+   unchanged, and commits in the caller's transaction.
+
+At creation time a `client` event is not sent to an external recipient over a
+channel the recipient has not opted into, and `target_channels()` remains the
+consent and destination gate. An `internal` event is refused for an external
+recipient before channel resolution runs, so an available channel can never
+rescue a denied event.
+
+The existing early returns (actor is the recipient, inactive user) remain
+*additional* to the policy, not a substitute for it.
+
+**Transaction boundary.** The policy reads and the writes happen in the caller's
+`@transaction.atomic` block, exactly as today: a business change and its
+notification commit or roll back together. Authorization is a read and adds no
+lock beyond the object read the caller already performs; the transition path
+(§10.2g) takes its own row lock.
+
+**Why one function and not a policy hierarchy.** The caller set is small
+(`events.py`, the transition service, `channels.py` for test messages), the inputs
+are six, and a class per event type buys nothing here. What matters is that
+`events.py` cannot bypass the decision: `payloads.py` takes a `Decision`, and
+`notify()` is the only writer of `Notification`.
+
+**(c) The creation-time invariant.**
+
+> No `Notification` row exists for a recipient who was not authorized for its
+> event at creation time, and no `NotificationDelivery` row exists for a
+> recipient/channel pair that was not eligible at creation time.
+
+It is enforced by `notify()` being the only writer. Migrations and admin are not
+content writers (audit AC-13 covers admin).
+
+**(d) Payloads.**
+
+| Field | Stored value |
+|---|---|
+| `event_type` | unchanged, from the `EventType` catalog |
+| `audience` | `internal` or `client`, copied from the `Decision` |
+| `object_type`, `object_id` | `task` / `ticket` / `comment`, uuid — a reference, not a capability |
+| `title` | generic, from `payloads.py`: "New activity on a task" |
+| `body` | generic: "Open DeskFlow to see the current details." |
+| `url` | left empty at rest; the route is derived from the resolved object at render time |
+| `payload_safe` | `True` for rows written by this path |
+
+No task title, project name, priority, comment excerpt, assignee name, actor email
+or `Activity.metadata` is stored in a new notification, in any channel.
+`payloads.py` is the only place an outbound body may be composed and it has no
+access to the object's text fields; a provider can therefore only send what the
+policy allowed.
+
+**A reference is not automatically safe.** `object_id` is resolved through a
+tenant-scoped query at every read; the id alone proves nothing, and a reference to
+an object the recipient cannot read produces the fallback in (e), not a link.
+
+**(e) Render-time authorization.**
+
+Three distinct permissions, three distinct outcomes:
+
+| Question | Answer |
+|---|---|
+| May the user read their own `Notification` row? | Yes — `recipient=request.user`. Ownership is all it grants. |
+| May the user see title, body, actor and object details? | Only through a current authorization decision on the referenced object. |
+| May the user follow the link? | Only after the destination's own view or policy admits them. A same-origin URL is not permission. |
+
+The rule, applied by the inbox, the API list/retrieve, `open_notification`, and
+every renderer that builds from a stored row:
+
+1. resolve the row scoped to `request.user`;
+2. for `audience == "client"`, resolve the object's published client projection;
+   for `audience == "internal"`, resolve the object through the internal policy;
+3. if the recipient no longer passes that policy — membership revoked, membership
+   converted, project assignment revoked, role revoked, task unpublished, task
+   moved — render the fallback:
+   **"You have an earlier notification that is no longer available"**, with no
+   title, body, project name, actor, object type or count, and do not follow the
+   link;
+4. if the policy passes, render the stored generic text and let the destination
+   view perform its own authorization on navigation.
+
+`open_notification` becomes: mark read → resolve the referenced object through the
+policy → on success redirect to the object's canonical route, re-derived rather
+than read from the stored string → on failure, the existing informational message
+and the inbox. This keeps the two verified controls already in place
+(`safe_redirect_target` and the organization membership check) and adds the
+missing object decision (audit AC-12).
+
+**Legacy rows.** Rows written before this design contain internal text in
+`title`/`body`. The migration sets `audience` from the recipient's membership type
+at migration time and `payload_safe=False` for every pre-existing row, and
+rewrites no text. Rendering applies one rule:
+
+- if the recipient currently passes the policy for the referenced object, the
+  stored text may be shown — they can already read that text at the source;
+- otherwise the row renders as the fallback above.
+
+`payload_safe` is a stored column rather than a template condition because the
+answer depends on the row, and a template condition is one `{% if %}` away from
+showing the text anyway.
+
+**Default is fail-closed for anything unclassified.** A row with
+`payload_safe=False`, a null `object_id`, an unknown `object_type`, or an
+`audience` the renderer does not recognize renders the fallback. Rows written
+before `membership_type` existed are not assumed safe because no external member
+existed then; §10.2g explains why that assumption is wrong.
+
+**(f) Dispatch-time authorization.**
+
+The dispatcher is the last point before a provider accepts a message, so it
+re-checks. For every delivery it is about to send:
+
+1. load the authoritative `Notification` and `notification.recipient`;
+2. re-run `evaluate_notification(...)` with the notification's stored
+   `organization`, `event_type`, `audience` and object reference;
+3. re-check destination validity and consent: `user_has_channel()` (verified push
+   subscription, verified Telegram chat, verified and currently opted-in WhatsApp
+   number) and `preference_enabled()` for that event type and channel;
+4. if any step denies, or cannot be established, mark the delivery `SKIPPED`,
+   store a **reason code** (`authorization_revoked`, `membership_external`,
+   `object_not_visible`, `not_published`, `destination_invalid`,
+   `preference_disabled`, `reference_invalid`) in `last_error`, and send nothing.
+   The code is a fixed string and never contains a title, body, URL, object id or
+   provider response;
+5. only then call `provider.send(delivery)`.
+
+`SKIPPED` is terminal for an authorization denial: retrying a denied decision
+cannot become allowed without a later authorization event, and a retry after one
+re-checks from the top anyway. Transport failures keep the existing retry/backoff
+behaviour unchanged. `Channel.CHANNEL_TEST` stays on its explicit test path: a
+user-requested test message is not an audience event and carries no object
+reference, so it is authorized as itself rather than through
+`evaluate_notification`.
+
+**Retries cannot bypass the check.** `schedule_retry()` leaves the row `PENDING`
+with a later `next_attempt_at`; `dispatch_due()` selects it again and step 2 runs
+again. `_attempt()` is the only caller of `provider.send`, and the check lives at
+its top, so no retry, batch, manual re-run or `dispatch_delivery()` call can reach
+a provider without it.
+
+**Concurrency and the provider acceptance boundary.** A membership conversion
+(§10.2g) and a dispatcher run can interleave:
+
+- the dispatcher holds `SELECT … FOR UPDATE` on the delivery row while it checks
+  and sends;
+- the transition writes membership state in its own transaction and does not wait
+  on that row;
+- the check is therefore *as late as possible*, not atomic with the send. The
+  guarantee, stated honestly: **a delivery whose authorization was revoked before
+  the check runs is suppressed; a delivery that has already crossed the provider
+  acceptance boundary cannot be recalled.** A database transaction cannot undo a
+  remote send, and this design does not claim otherwise;
+- the window is bounded by one provider call. The mitigation is preventive:
+  payloads carry no object text (§10.2d), so a message that wins the race carries
+  nothing sensitive.
+
+Idempotency: the `(notification, channel)` unique constraint is unchanged; a
+suppressed delivery stays one row and is not recreated, so repeated dispatcher
+runs converge on the same terminal state.
+
+**(g) Membership transitions.**
+
 `NotificationPreference` is the only consent record the application has: an
 explicit row disables a channel for an event type, and absence of a row means
-enabled (`apps/notifications/models.py`). The transition therefore changes
-preferences, not transport records:
+enabled.
 
-- **Internal → external:** the service writes `enabled=False` preference rows for
-  every internal event type on every channel, in the same transaction as the
-  type change. It deletes nothing. `PushSubscription`, `TelegramLink` and
-  `WhatsAppLink` rows stay as they are — a browser endpoint or a verified chat
-  id is a transport identity, the same for client-safe events, and carries no
-  authorization. `notify()` already refuses internal event types to an external
-  recipient (§10.1), so the preference rows are a second, consent-shaped layer,
-  not the only one.
-- **External → internal:** the service **does not** re-enable anything, does not
-  recreate a deleted subscription, and does not read historical preference
-  state. The opt-outs written by the conversion remain until the user changes
-  them in notification preferences. Silent restoration is rejected: a channel the
-  user deliberately turned off (or that was turned off on their behalf when they
-  became a client) must not start delivering again because their membership
-  type changed.
-- **Already-delivered messages are unaffected.** Revoking a subscription stops
-  future delivery only; it cannot recall a Web Push, Telegram or WhatsApp
-  message that already left the application (c).
+- **Internal → external, in the transition transaction:** write `enabled=False`
+  preference rows for every internal event type on every channel; mark every
+  `PENDING` external `NotificationDelivery` for that user and organization
+  `SKIPPED` with reason `membership_external`; leave `PushSubscription`,
+  `TelegramLink`, `WhatsAppLink` and every `Notification` row in place.
+- **Why proactive suppression exists:** it makes the common case immediate and
+  observable. It is **not** the guarantee — the check in (f) is mandatory and
+  runs even for a row created or retried after the transition. A row created
+  after the transition is refused at creation time by (b).
+- **External → internal:** nothing is re-enabled, no subscription or opt-in is
+  recreated, and no historical preference state is restored. The user turns
+  channels back on deliberately. Old suppressed deliveries stay suppressed; the
+  notifications behind them are re-evaluated at render time like any other row.
+- **Already-delivered messages are unaffected.** Revoking a subscription or
+  suppressing a pending row only stops what has not yet left the application.
+- **A preference is not an authorization.** Disabling preferences is consent
+  bookkeeping: the user can re-enable it, and a preference check cannot decide
+  whether the recipient may see the object. Treating it as the control is exactly
+  the assumption this phase removes.
 
-**(f) In scope and out of scope for notification delivery.**
+**(h) In scope and out of scope.**
 
-| In scope (Phases 5 and 7) | Out of scope (unchanged) |
+| In scope (Phase 7) | Out of scope (unchanged) |
 |---|---|
-| `audience`, `object_type`, `object_id`, `payload_safe` fields and their migration | The transactional outbox and `NotificationDelivery` rows |
-| Generic titles/bodies built by `payloads.py`; no object text in any channel | `dispatch_notifications`, batching, retry/backoff, `NOTIFICATION_MAX_ATTEMPTS` |
-| `notify()` audience guard and `CLIENT_SAFE_EVENTS` | Provider adapters, credentials, webhook protocols, delivery receipts |
-| Render-time access check for inbox, API list and `open_notification` | Channel set and availability rules; no new channel |
-| Legacy-row `payload_safe=False` handling | A queue, broker, Celery or any new delivery infrastructure |
-| Disabled preference rows written by a membership-type transition | Notification deletion or rewriting as a revocation mechanism |
+| `audience`, `object_type`, `object_id`, `payload_safe` fields and their migration | The outbox model, `dispatch_due` batching, retry/backoff, `NOTIFICATION_MAX_ATTEMPTS` |
+| `audience.py` classification, `evaluate_notification`, `payloads.py` | Provider adapters, credentials, webhook protocols, delivery receipts |
+| Creation-time refusal in `notify()` | Channel set and availability rules; no new channel |
+| Render-time authorization in inbox, API and `open_notification` | A queue, broker, Celery, Redis or any new delivery infrastructure |
+| The one check at the top of `_attempt()` | Provider message editing or deletion used as a recall mechanism |
+| `SKIPPED` suppression with a reason code, and pending-delivery suppression in the transition | Notification deletion or rewriting as a revocation mechanism |
+| Legacy `payload_safe=False` handling and the fallback | Email, SMS, or any channel the product does not already have |
 
-**DECISION.** The access-control work changes *what* may be delivered and *what
-may be rendered*, never *how* it travels. This is why §1.2 rules out transport
-changes while §10.1–10.2 impose content and authorization requirements; the two
-statements describe different layers, not contradictory scopes.
-
----
+**DECISION.** The access-control work changes *what* may be delivered, *when* it
+may be rendered, and *whether a pending send is still authorized*; it does not
+change *how* a message travels. §1.2 rules out a transport redesign, and this
+section adds one check inside the existing dispatcher — the distinction is
+between infrastructure and the decision that infrastructure is asked to carry
+out.
 
 ## 11. Publishing workflow
 
@@ -1602,8 +1862,12 @@ code is aware of the staging.
 | `apps.tasks.services` | `create_task`/`update_task`/`assign_task` gain team + visibility validation and `publish_task`/`unpublish_task`. |
 | `apps.teams.services` (new) | membership add/remove with task-assignment checks. |
 | `apps.api.permissions` | `HasPermission(code, scope)` replaces `IsOrganizationAdmin` comparisons. |
-| `apps.notifications.events` | `notify()` refuses external recipients for internal events and builds payloads from the generic templates only. |
-| `apps.notifications.payloads` (new) | One function per event type returning a reference-only payload (§10.2a); the single place where an outbound body may be composed. |
+| `apps.notifications.audience` (new) | `EventType` → audience classification (`internal` / `client` / `none`), `CLIENT_SAFE_EVENTS` (initially empty), and `evaluate_notification(...)` (§10.2b). The only decision point for creation and dispatch authorization. |
+| `apps.notifications.events` | Stops interpolating object text: every helper passes a reference and lets `payloads.py` compose generic text. |
+| `apps.notifications.payloads` (new) | One function per event returning a reference-only payload (§10.2d); the single place where an outbound body may be composed. It receives no object text field. |
+| `apps.notifications.services` | `notify()` consults `evaluate_notification` before writing anything and remains the only writer of `Notification` / `NotificationDelivery`. |
+| `apps.notifications.dispatcher` | One authorization, destination and preference check at the top of `_attempt()`, before `provider.send`; a denial is a terminal `SKIPPED` with a reason code (§10.2f). Retry and backoff semantics unchanged. |
+| `apps.notifications.views` | Inbox, API list/retrieve and `open_notification` render through the current-access policy and the fallback (§10.2e). |
 | `apps.dashboard.views` | Aggregates call the visibility QuerySet, not `organization=` alone. |
 
 **DECISION — views keep no business rules.** The existing task/ticket edit
@@ -1653,19 +1917,29 @@ in HTML and API.
    `apps/tasks/services.py:90-100`.
 10. **No new infrastructure.** Roles and permissions are two tables in the
     existing PostgreSQL database.
-11. **Notification content, not transport, is in scope.** The inbox and Django
-    admin are the two surfaces most likely to leak after the model changes; both
-    have explicit requirements (§10.1, audit AC-13). The outbox, dispatcher,
-    providers and channel set are untouched (§10.2f).
-12. **Notification content is never authorization.** A new notification stores
-    references and generic text only; a legacy row is rendered through the
-    current access decision (§10.2). Outbound push and messaging payloads never
-    contain object text, because they cannot be recalled.
+11. **Notification security is separated from notification transport.**
+    Audience, content, render-time and dispatch-time authorization are in scope;
+    the outbox, providers, credentials and channel set are not (§10.2h). The
+    dispatcher gains one check and keeps its retry semantics. The inbox and
+    Django admin are the two surfaces most likely to leak after the model
+    changes; both have explicit requirements (§10.1, audit AC-13).
+12. **Notification content is never authorization, and ownership is not
+    access.** A new notification stores a reference and generic text; a legacy
+    row is rendered through the current access decision; a pending delivery must
+    be re-authorized immediately before the provider send (§10.2b–f). Reading a
+    notification row grants nothing about the object it names, and a same-origin
+    URL grants nothing about its destination.
 13. **Type transitions are authorized, atomic and audited.** `membership_type`
     has one writer. Converting to external revokes project and team assignments
     and clears the organization role; converting to internal requires an
     explicitly supplied, validated organization role and restores nothing. Both
     bump `authorization_version` and record a `MembershipTransition` (§9.5).
+14. **Observer rollout is gated on all three notification layers.** Creating an
+    external membership, or converting an internal one, is not permitted in an
+    environment where creation-time, render-time and dispatch-time
+    authorization are not all deployed and tested (§10.1, migration plan §9.5).
+    This is a release gate, not a convention: a single missing layer makes every
+    other control cosmetic.
 
 ### 14.1 Threat model additions
 
@@ -1681,8 +1955,12 @@ in HTML and API.
 | Permission held without admission (no membership row) | Admission gate runs before the permission check (§8.1, §12 step 5) |
 | `role.key == "admin"` reintroduced as a shortcut | Forbidden by §5.4/§7.4/§12; a test asserts a custom role with the same rows behaves identically to the system role |
 | Internal membership converted to external with an old session open | `authorization_version` in the session plus per-request re-resolution (§9.5) |
-| Notification payload replayed after access is revoked | Render-time re-check; payloads contain no object content (§10.2a–b) |
-| Internal text already delivered to a device or messaging provider | Cannot be recalled — preventive payload rules only (§10.2c), stated as a limitation |
+| External recipient receives an internal event because a caller passed a title | `evaluate_notification` classifies the event and reads membership state; a caller cannot set the audience (§10.2b) |
+| Pending delivery sent after the recipient became external | Proactive suppression in the transition **and** the mandatory check at the top of `_attempt()` (§10.2f–g) |
+| Notification row read as a way to read an unpublished task | Render-time policy resolves the object and falls back; ownership grants only the row (§10.2e) |
+| A same-origin notification URL bypasses the destination's access check | The target is re-derived from the resolved object after the policy passes; the stored URL is not followed blindly (§10.2e) |
+| Notification payload replayed after access is revoked | Render-time re-check; payloads contain no object content (§10.2d–e) |
+| Internal text already delivered to a device or messaging provider | Cannot be recalled — preventive payload rules only (§10.2d, §10.2f), stated as a limitation |
 
 ---
 
@@ -1744,21 +2022,32 @@ recorded as activity. No automatic assignment happens.
 to an external membership. The service deactivates her two project memberships
 and her team membership, clears `organization_role`, bumps
 `authorization_version`, writes the `MembershipTransition` row with the affected
-ids and a reason, and disables her internal-event notification preferences (her
-push endpoint and messaging links are kept, §10.2e). Dana's next
+ids and a reason, disables her internal-event notification preferences, and
+suppresses her pending external deliveries (her push endpoint and messaging links
+are kept, §10.2g). Dana's next
 click is signed out for Acme; after signing in she gets the client project
 picker for the projects the owner explicitly re-granted, and sees only published
 tasks. Her inbox renders earlier internal notifications through the access
 re-check, so they show no title or body. Nothing was silently preserved: her
 `project_contributor` role is gone, not carried over.
 
-**S10 — Notification outlives publication.** Ben publishes task T. A Web Push
-goes out containing only the generic body. The client opens the app later; T was
-unpublished in the meantime. The inbox row renders through §10.2(b), the detail
-link resolves through the same policy as `tasks:detail` and lands on the inbox
-message, and nothing about T's content — not the client title either — is shown.
-The already-delivered push message on the device said nothing that needed
-recalling.
+**S10 — Notification outlives publication.** Ben publishes task T, and a
+client-safe event later produces a Web Push containing only the generic body.
+The client opens the app later; T was unpublished in the meantime. The inbox row
+renders through §10.2(e), the detail link resolves through the same policy as
+`tasks:detail` and lands on the inbox message, and nothing about T's content —
+not the client title either — is shown. The already-delivered push message on
+the device said nothing that needed recalling.
+
+**S11 — Pending push after a downgrade.** A task is assigned to Ivo, an internal
+member with an active Web Push subscription; the delivery row is created
+`PENDING`. Before the dispatcher runs, the owner converts Ivo to external. The
+transition disables his internal preferences and marks the pending delivery
+`SKIPPED` (`membership_external`). If a dispatcher had already claimed the row,
+the check at the top of `_attempt()` denies it anyway. His inbox still lists the
+old notification, and opening it renders the fallback because he no longer has
+project access. Nothing sensitive left the application, and nothing was silently
+restored when he is later converted back.
 
 ---
 
@@ -1793,6 +2082,14 @@ blocks the role seed migration on it any more.
   Django version before committing; until then the invariant is
   service-enforced. *Blocks:* whether Phase 4 adds a DB constraint or only a
   consistency check.
+
+**Revision 4 resolved the organization-role ownership ambiguity without adding an
+OPEN item.** A supplied organization role is either owned by the membership's
+organization or one of the seeded organization-level system roles (`owner`,
+`admin`, `member`); nothing else is assignable, and §5.2, §5.5, §5.12, §9.5 and
+the migration plan now state the same rule. The notification layers introduce no
+new OPEN item either: `CLIENT_SAFE_EVENTS` starts empty, publishing does not fan
+out notifications, and the rollout gate in §14 item 14 is absolute.
 
 None of these blocks starting the migration plan; OPEN-3 must be answered before
 Phase 7 (the publish service). OPEN-2 no longer needs an answer: the default

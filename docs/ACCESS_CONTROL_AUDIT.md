@@ -1,10 +1,9 @@
 # Access control audit
 
-**Document revision:** 3 — Phase 23.2 corrections. AC-22 now states the complete
-membership-conversion contract (role required for external → internal, forbidden
-for internal → external, same-type no-op, direction-specific notification
-preferences); AC-11 and the index were aligned with the notification
-scope boundary. The code evidence is unchanged.
+**Document revision:** 4 — Phase 23.3 corrections. AC-11 now separates the three
+missing notification authorization layers (creation, render, dispatch); AC-23 is
+new and records the dispatch gap; AC-22 states the organization-role ownership
+rule. The code evidence is unchanged.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`
 **Audit date:** 2026-11-17
 **Method:** static inspection of the working tree at the revision above.
@@ -517,7 +516,9 @@ querysets, and a separate client serializer. See design §10.
 
 ### AC-11 — Notification payloads embed internal detail with no audience guard
 
-**Severity:** Medium
+**Severity:** Medium — Medium only because no external membership can exist yet;
+this becomes High the moment one is created, which is why the design gates
+Observer rollout on the three layers below (design §14 item 14).
 
 **Files / symbols**
 - `apps/notifications/events.py:26-57` `task_assigned`, `task_status_changed`
@@ -542,7 +543,23 @@ body=comment.body[:200],
 ```
 
 `notify()` performs no check on the recipient's membership type or current
-access to the object.
+access to the object. Three further facts decide how large the gap is:
+
+- `target_channels()` always includes `Channel.IN_APP` and adds an external
+  channel only when it is available, a verified destination exists and no
+  `NotificationPreference` row disables it. Preference and destination are the
+  only filters; neither is an authorization decision, and a preference can be
+  switched back on by the recipient.
+- `notify()` creates the `Notification` row regardless of which channels are
+  available, and the in-app delivery row is written as `SENT` immediately. No
+  path exists that refuses the notification itself.
+- The inbox renders the stored strings directly: `notification_list` filters by
+  `recipient` only and `notification_list.html` prints
+  `{{ notification.title }}` / `{{ notification.body }}`. The API viewset is
+  `IsRecipient`-scoped and serializes the same fields.
+- The dispatcher never re-reads authorization. `dispatch_due()` selects due
+  `PENDING` rows and `_attempt()` checks only `provider.is_configured()` before
+  `provider.send()`, which sends the stored title, body and URL verbatim.
 
 **Risk.** Notifications are durable. If an external member ever becomes a
 recipient of an internal event, or if a membership is downgraded to external,
@@ -550,15 +567,26 @@ the inbox keeps an internal title, project name and comment excerpt indefinitely
 — a leak that survives every fix applied to the task views. The inbox and API
 list are recipient-scoped only, so no later check removes the content.
 
-**Required future change.** `notify()` refuses external recipients for internal
-event types; `CLIENT_SAFE_EVENTS` starts empty; a client-facing event type is
-added only with a client-safe payload; new notifications store a reference and
-generic text instead of object content; legacy rows carry `payload_safe=False`
-and render through a current-access check; `open_notification` re-checks object
-access. The outbox, dispatcher, retry policy, provider adapters and channel set
-are deliberately unchanged: these are content and authorization controls on the
-existing delivery path, not a delivery redesign (design §10.2f). See design
-§10.1, §10.2.
+**Required future change — three layers, all mandatory.**
+
+1. **Creation.** `notify()` calls one `evaluate_notification(...)` policy that
+   classifies the event (`internal` / `client` / `none`), reads the recipient's
+   active `Membership` and current object visibility, and refuses before writing
+   anything. `CLIENT_SAFE_EVENTS` starts empty; a client event is added only
+   with a client-safe payload. The policy's inputs are server-resolved; a caller
+   cannot pass an audience.
+2. **Render/open.** New rows store a reference and generic text; legacy rows
+   carry `payload_safe=False`; the inbox, the API and `open_notification`
+   resolve the referenced object under current authorization and render the
+   fallback when it fails.
+3. **Dispatch.** `_attempt()` re-runs the policy plus destination and preference
+   checks immediately before `provider.send()`, and suppresses an unauthorized
+   delivery with a reason code. A retry goes through the same check.
+
+The outbox, retry/backoff policy, provider adapters, credentials and channel set
+stay as they are: one check is added inside the existing dispatcher, and the
+rest are content and authorization controls on the same delivery path (design
+§10.2h). See design §10.1, §10.2.
 
 **Why an audience guard alone is not enough.** The durable objects are the
 **stored rows and the already-delivered messages**, and neither is fixed by a
@@ -569,7 +597,11 @@ send-time check:
   inbox that no longer has access to the task;
 - the inbox and the API list are recipient-scoped only; no later filter removes
   the title, project name, priority or comment excerpt once written;
-- Web Push, Telegram and WhatsApp copies are outside the application entirely.
+- Web Push, Telegram and WhatsApp copies are outside the application entirely;
+- a pending `NotificationDelivery` can be sent long after the access that
+  justified it disappeared. The dispatcher re-reads the stored notification but
+  re-checks no authorization, destination or preference (AC-23). A preference
+  written during a conversion does not invalidate that row.
 
 So the control has to be preventive at authoring time (payload contains no
 object text) plus re-evaluated at render time (current access decides whether
@@ -606,6 +638,14 @@ message.
 **Required future change.** Resolve the target object through the same policy
 used by the destination view; on failure return the inbox with the message that
 already exists. Do **not** delete notifications on unpublish (design §11.3).
+
+Three permissions must stay distinct, and the current code conflates the first
+two. Reading the `Notification` row is granted by ownership; reading the title,
+body, actor and object details requires a current decision on the referenced
+object; following the link requires the destination's own authorization. The
+stored `url` is a hint, not a capability — after this change it is re-derived
+from the resolved object rather than followed, and a same-origin path is never
+accepted as evidence of permission (design §10.2e).
 
 **Dependencies.** AC-01, AC-06.
 
@@ -962,18 +1002,81 @@ field, in one transaction, with the role as an explicit part of its signature:
 `convert_membership_type(*, membership, new_type, actor, reason,
 organization_role=None)`. Internal → external rejects a supplied role, clears
 `organization_role`, deactivates every project and team assignment (recording the
-ids), increments `authorization_version`, and writes disabled internal-event
-notification preferences. External → internal requires a role that belongs to
-the same organization, is active and organization-scoped, and that the actor may
-grant; it never restores a historical role, a project membership or a team
-membership. An authorized same-type call is a no-op with no transition row.
-Every check runs before the first write, so a rejected call changes nothing.
-Exactly one `MembershipTransition` row per real transition carries the actor,
-reason, previous/new type, revoked ids and `granted_role`. Notifications must be
-render-time checked and outbound payloads must carry no object content. See
-design §5.12, §9.5, §10.2.
+ids), increments `authorization_version`, writes disabled internal-event
+notification preferences, and suppresses the user's pending external deliveries.
+External → internal requires a role that is active, organization-scoped, and
+either owned by the same organization or one of the seeded organization-level
+system roles (`owner`, `admin`, `member`); a role from another organization, an
+inactive role, a project- or team-scoped role and an unapproved global role are
+all rejected. It never restores a historical role, a project membership, a team
+membership or a disabled preference. An authorized same-type call is a no-op
+with no transition row. Every check runs before the first write, so a rejected
+call changes nothing. Exactly one `MembershipTransition` row per real transition
+carries the actor, reason, previous/new type, revoked ids and `granted_role`.
+
+Notifications are handled at all three layers, not by the preference write:
+creation-time refusal (AC-11), render-time resolution of the referenced object,
+and a mandatory check immediately before each external send (AC-23). Disabling a
+preference is consent bookkeeping and is never the control that stops internal
+content reaching an external recipient. See design §5.12, §9.5, §10.2.
 
 **Dependencies.** AC-05, AC-11, AC-15.
+
+---
+
+### AC-23 — A pending delivery is sent without re-checking authorization
+
+**Severity:** Medium today, High the moment an external membership exists
+(architectural: the check does not exist, so no downgrade can revoke it)
+
+**Files / symbols**
+- `apps/notifications/dispatcher.py` `dispatch_due`, `dispatch_delivery`,
+  `_attempt`
+- `apps/notifications/models.py` `NotificationDelivery.due`,
+  `schedule_retry`
+- `apps/notifications/preferences.py` `user_has_channel`,
+  `preference_enabled`, `target_channels`
+- `apps/notifications/providers/webpush.py:100-118`,
+  `providers/telegram.py:45-62`, `providers/whatsapp/provider.py:70-85`
+
+**Current behaviour.** A `NotificationDelivery` is created `PENDING` at
+notification time and sent later by a management command. Between those two
+moments the dispatcher re-reads only the row and its notification:
+
+```python
+# apps/notifications/dispatcher.py
+delivery = NotificationDelivery.objects.select_for_update() \
+    .select_related("notification", "notification__recipient").get(pk=delivery_id)
+if delivery.status != DeliveryStatus.PENDING:
+    continue
+_attempt(delivery, report)
+```
+
+`_attempt()` asks the provider whether it is configured and then calls
+`provider.send(delivery)`, which builds the message from
+`notification.title`, `notification.body` and `notification.url`. It never calls
+`user_has_channel()` or `preference_enabled()` again either, so a subscription
+deactivated or a preference disabled after the row was created is not consulted.
+
+**Risk.** Once membership types exist, a delivery created for an internal member
+can be dispatched after that person becomes an external Observer, or after their
+`ProjectMembership` is revoked, or after the referenced task is unpublished. The
+disabling of notification preferences during a conversion does not help: the
+row already exists, and the dispatcher does not read preferences anyway. The
+message that leaves the application contains the stored title, project name and
+comment excerpt, and it cannot be recalled.
+
+**Required future change.** One check at the top of `_attempt()`, before
+`provider.send()`: re-run the audience/visibility policy for the stored
+notification, re-check destination validity and preference, and on any failure
+mark the row `SKIPPED` with a fixed reason code. A retry must go through the same
+check. The transition additionally marks that user's pending external deliveries
+suppressed, but that is an optimisation — the dispatch-time check is the
+guarantee. State plainly that a message already accepted by a provider cannot be
+recalled, and keep payloads free of object text for that reason. Do not add a
+queue, broker or new scheduling component; the existing outbox is sufficient.
+
+**Dependencies.** AC-11, AC-22, AC-05.
 
 ---
 
@@ -999,6 +1102,8 @@ today.
 | Dashboard | `apps/dashboard/views.py:53` | org membership | organization-wide aggregates | AC-01 |
 | Notifications inbox | `apps/notifications/views.py:54` | recipient | none (personal) | AC-11 |
 | Notification open | `:84` | recipient + same-origin + active org membership | organization only | AC-12 |
+| Notification creation | `apps/notifications/services.py:notify` | none beyond active user | none | AC-11 |
+| External delivery (Web Push, Telegram, WhatsApp) | `apps/notifications/dispatcher.py:dispatch_due` → `_attempt` | provider configuration only | none | AC-23 |
 | API organizations | `apps/api/views.py:72-87` | membership filter | own memberships | — |
 | API members | `:89-99` | org membership | organization | AC-10 |
 | API teams | `:101-120` | org membership / `admin` writes | organization | AC-09 |
@@ -1079,7 +1184,7 @@ client visibility.
 | `apps/tasks` models, views, forms, services, transitions, admin, urls | Yes | |
 | `apps/tickets` models, views, forms, services, transitions, admin, urls | Yes | Ticket views read by name/route; service bodies read for assign rule |
 | `apps/activity` models, services, admin | Yes | No `views.py` exists (activity is rendered from task detail) |
-| `apps/notifications` models, events, services, views, linking, admin, context processor | Yes | Provider internals (`providers/`, `webhooks.py`, `dispatcher.py`) read only for surface determination, not audited for delivery logic |
+| `apps/notifications` models, events, services, views, linking, admin, context processor, dispatcher, provider payload builders | Yes | `dispatcher.py` and the three providers read statically to establish what is sent and that no authorization check exists. No dispatch was executed and no provider was contacted |
 | `apps/dashboard` views, admin_views, admin_forms, urls | Yes | |
 | `apps/api` permissions, views, serializers, urls, exceptions | Yes | `pagination.py` inspected for page-size cap only |
 | `apps/core` middleware, http, identifiers, views | Yes | `safe_redirect_target` read |
@@ -1110,7 +1215,7 @@ client visibility.
 | AC-08 | §4, §5.4, §8 | 3 |
 | AC-09 | §13 | 6 |
 | AC-10 | §10, §13.2 | 6 |
-| AC-11 | §10.1, §10.2 | 3, 7 |
+| AC-11 | §10.1, §10.2 | 7 |
 | AC-12 | §10.1, §10.2, §11.3 | 7 |
 | AC-13 | §14 | 8 |
 | AC-14 | §13.2 | 6 |
@@ -1121,7 +1226,8 @@ client visibility.
 | AC-19 | §6.4 | — (no action) |
 | AC-20 | — | all phases |
 | AC-21 | — | 1–8 (test plan per phase) |
-| AC-22 | §5.12, §9.5, §10.2e–f | 3, 7 |
+| AC-22 | §5.12, §9.5, §10.2g | 3, 7 |
+| AC-23 | §10.2f–g | 7 |
 
 `ACCESS_CONTROL_MIGRATION_PLAN.md` carries one phase per group above and a test
 plan that closes AC-21.

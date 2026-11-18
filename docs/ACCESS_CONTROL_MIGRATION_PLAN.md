@@ -3,10 +3,11 @@
 **Target design:** `docs/ACCESS_CONTROL_DESIGN.md`
 **Evidence:** `docs/ACCESS_CONTROL_AUDIT.md` (finding IDs `AC-nn` are used here)
 **Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`;
-plan reviewed at `8bc37002ca12575a98df49b2f9bc2945255fb5ba`.
-**Document revision:** 3 — Phase 23.2 corrections (the complete
-`convert_membership_type` contract including `granted_role`, and
-internal → external-only notification preference changes).
+plan reviewed at `23e3a6f5fb086b5ac44750a0daa8b97745b2b23e`.
+**Document revision:** 4 — Phase 23.3 corrections (notification authorization at
+creation, render and dispatch time; the complete organization-role ownership rule
+for `convert_membership_type`; explicit legacy and pending-delivery handling and
+the Observer rollout gate).
 **Status:** plan only. No migration, model, service, template, or test below has
 been written.
 
@@ -55,7 +56,8 @@ Phase 5  visibility/publication schema, backfill all-internal   (additive)
    │
 Phase 6  ENFORCEMENT: resolver, querysets, views, API, templates
    │         (behaviour switch; shadow mode first)
-Phase 7  publishing services/UI + notification audience guards
+Phase 7  publishing services/UI + notification authorization
+         (creation, render, dispatch) + Observer rollout gate
    │
 Phase 8  contract: drop legacy columns, remove ROLE_RANK, admin review
 ```
@@ -64,6 +66,14 @@ Hard dependencies: 2 → 4 (team link before task team), 3 → 6 (roles before
 enforcement), 4 → 7 (team before publish workflow only if publishing requires
 team-scoped validation — see OPEN-3), 5 → 7, 6 → 7 (a client must not be able to
 reach an endpoint that has no resolver yet).
+
+**Phase 7 is also the notification gate.** Phase 3 defines the transition and
+writes disabled preferences; it does not suppress pending external deliveries,
+because the delivery policy does not exist yet at that point. Phase 7 adds the
+shared policy, the render-time check, the dispatch-time check and the pending
+delivery suppression call inside `convert_membership_type`. No external
+membership may be created or converted in an environment where Phase 7 is not
+deployed and its tests are not green (§9.5).
 
 Phase 1 is itself split into ordered migrations, because `access` and
 `organizations` end up referencing each other (§1.3). The phase boundary stays
@@ -198,6 +208,13 @@ real row, protected from deletion by `PROTECT`.
 | `activity` | `0003_visibility_backfill` | `RunPython` setting `internal` / `False` |
 | `notifications` | `0003_audience_and_reference` | `audience`, `object_type`, `object_id`, `payload_safe` |
 | `notifications` | `0004_legacy_payload_flags` | `RunPython` setting `audience` from the recipient's membership type, `payload_safe=False` for every existing row |
+
+No notification migration is added for suppression. A suppressed delivery is an
+existing row with `status="skipped"` and a fixed reason code in `last_error`;
+`DeliveryStatus` already has `SKIPPED` and `last_error` is a bounded text field,
+so Phase 7 changes code only. `Notification.url` is already `blank=True`, and new
+rows leave it empty because the route is derived from the resolved object at
+render time (design §10.2e).
 | `projects` | `0005_drop_project_team` *(Phase 8)* | remove `Project.team` |
 
 The pre-existing graph is `accounts → organizations → teams → projects → tasks →
@@ -645,8 +662,12 @@ Rules encoded above, each with a test:
 - `organization_role` and `membership_type` are written in one `save()`, so the
   CHECK can never see an inconsistent pair;
 - converting to external **rejects** a supplied role and clears the column;
-  converting to internal **requires** a role from the same organization, active
-  and organization-scoped, and validates the actor's authority to grant it;
+  converting to internal **requires** an active, organization-scoped role that is
+  either owned by the same organization **or** one of the seeded
+  organization-level system roles (`owner`, `admin`, `member`), and validates the
+  actor's authority to grant it; anything else — another tenant's role, a global
+  role outside the seeded set, a project- or team-scoped role, a deactivated
+  role — fails closed in `resolve_organization_role`;
 - no role is ever restored from `MembershipTransition` history, and no
   `TeamMembership` or `ProjectMembership` is reactivated, so conversion back to
   internal is not a restore;
@@ -698,6 +719,13 @@ invitation acceptance.
   role, a project- or team-scoped role, and a role containing
   `organization.manage_members` when the actor does not hold it; nothing is
   written in each case.
+- External → internal **accepts** a seeded organization-level system role
+  (`owner`, `admin`, `member`) and an active custom role owned by the same
+  organization, and stores it in both `Membership.organization_role` and
+  `MembershipTransition.granted_role`.
+- External → internal **rejects** an unapproved global role (a system role whose
+  key is outside the seeded organization set), a system role of project or team
+  scope, and a deactivated system role; nothing is written in each case.
 - External → internal deactivates existing `observer` project memberships, never
   promotes them, restores no `TeamMembership`, and stores the supplied role in
   both `Membership.organization_role` and `MembershipTransition.granted_role`.
@@ -1139,35 +1167,99 @@ record the project status in the activity summary.
 
 ### 9.3 Notifications
 
-- `apps/notifications/services.py:notify()` rejects a recipient whose
-  organization membership is external unless
-  `event_type in CLIENT_SAFE_EVENTS` (initially empty), and builds every payload
-  through `apps/notifications/payloads.py` — reference plus generic text only
-  (design §10.2a). The event modules stop interpolating `task.title`,
-  `project.name`, priority and comment excerpts into `title`/`body`.
-- `apps/notifications/views.py:84-125` `open_notification` resolves the parsed
-  target through the same policy as the destination view; failure returns the
-  inbox with the existing informational message.
-- The inbox, the API list and every channel renderer consult `payload_safe` and
-  the recipient's current access (design §10.2b): a row whose payload is unsafe
-  shows no title, body, project name or actor unless the recipient can still
-  read the referenced object.
-- `notifications/0004_legacy_payload_flags` (the data half of design §10.2):
-  sets `audience` from the recipient's `membership_type` and `payload_safe=False`
-  for every pre-existing row. It rewrites **no** text — a guessed sanitizer would
-  either destroy the audit trail or leave the leak, and the render-time rule
-  handles both without inventing content.
-- `convert_membership_type` (§5.6) writes disabled `NotificationPreference`
-  rows for internal event types on every channel during internal → external, in
-  the same transaction. It deletes no `PushSubscription`, `TelegramLink` or
-  `WhatsAppLink` row: those are transport identities, not authorization, and
-  `notify()` already refuses internal event types to external recipients
-  (design §10.2e). External → internal does **not** re-enable them.
-- The outbox, dispatcher, retry policy, provider adapters, credentials and
-  channel set are unchanged by these phases (design §10.2f).
-- No notification rows are deleted or rewritten by unpublish, by a role change,
-  or by a membership-type change. The recall limitation for already-delivered
-  external messages is documented, not worked around (design §10.2c).
+Phase 7 ships all three authorization layers. None of them exists today, and none
+is optional: the Observer rollout gate in §9.5 is written in terms of this list.
+
+**CURRENT FACT to preserve in the plan.** Today `notify()` creates a
+`Notification` and its delivery rows without reading any membership, scope or
+publication state; `target_channels()` filters on availability, destination and
+preference only; the inbox and the API render stored `title`/`body`; and
+`dispatch_due()`/`_attempt()` re-check nothing but provider configuration. Nothing
+below describes existing behaviour.
+
+**Creation-time (design §10.2b–d).**
+
+- New `apps/notifications/audience.py`: the `EventType` → audience
+  classification (`internal` / `client` / `none`), `CLIENT_SAFE_EVENTS`
+  (initially empty) and
+  `evaluate_notification(*, recipient, organization, event_type, object_ref, actor)`
+  returning `Decision(allow, reason, audience)`. Membership, scope, publication
+  and object visibility are read from the database; a missing or ambiguous input
+  denies.
+- `notify()` calls the policy first and returns `None` on denial, writing no
+  `Notification` and no `NotificationDelivery`. It stays the only writer of both
+  models.
+- New `apps/notifications/payloads.py`: one function per event returning a
+  reference plus generic text. `events.py` stops interpolating `task.title`,
+  `project.name`, priority and comment excerpts into `title`/`body`, and passes a
+  reference instead.
+
+**Render-time (design §10.2e).**
+
+- `apps/notifications/views.py` inbox and `open_notification`, and
+  `NotificationViewSet` list/retrieve, resolve the referenced object through
+  `apps/access/policies.py` under current authorization. Failure renders the
+  fallback with no title, body, project name, actor or object type, and does not
+  follow the link.
+- `open_notification` re-derives the target route from the resolved object and
+  keeps the existing `safe_redirect_target` and active-membership checks. A
+  same-origin URL is not accepted as authorization for its destination.
+- `notifications/0004_legacy_payload_flags` sets `audience` from the recipient's
+  `membership_type` and `payload_safe=False` for every pre-existing row, and
+  rewrites **no** text. A guessed sanitizer would either destroy the audit trail
+  or leave the leak; the render-time rule handles both without inventing content.
+  A row with `payload_safe=False`, a null reference, an unknown `object_type` or
+  an unknown `audience` renders the fallback.
+
+**Dispatch-time (design §10.2f).**
+
+- One check at the top of `_attempt()`, before `provider.send()`: re-run
+  `evaluate_notification`, then `user_has_channel()` and `preference_enabled()`.
+  Any denial, or any input that cannot be established, marks the row `SKIPPED`
+  with a fixed reason code (`authorization_revoked`, `membership_external`,
+  `object_not_visible`, `not_published`, `destination_invalid`,
+  `preference_disabled`, `reference_invalid`) and sends nothing. The reason code
+  never contains a title, body, URL, object id or provider response.
+- `_attempt()` remains the only caller of `provider.send()` and
+  `dispatch_delivery()` remains a thin wrapper over it, so a retry, a manual run
+  and a single-row dispatch all pass through the same check.
+- Transport failures keep the existing retry/backoff behaviour. An authorization
+  denial is terminal (`SKIPPED`, no retry).
+- `Channel.CHANNEL_TEST` keeps its explicit test path in `channels.py`: a
+  user-requested test message has no object reference and no audience, and is
+  authorized as itself.
+
+**Transition interaction (design §10.2g).**
+
+- `convert_membership_type` (§5.6) gains, for internal → external only, a call to
+  `suppress_pending_deliveries(user, organization, reason="membership_external")`
+  in the same transaction as the type change. It marks `PENDING` external rows
+  `SKIPPED`; it does not delete a `Notification`, a `PushSubscription`, a
+  `TelegramLink` or a `WhatsAppLink`.
+- It still writes disabled `NotificationPreference` rows for internal event types
+  on every channel. That write is consent bookkeeping, not the security control: a
+  preference can be re-enabled, and the dispatch check is what refuses an
+  unauthorized send.
+- External → internal re-enables nothing, recreates no subscription and restores
+  no preference. Old suppressed rows stay suppressed.
+- Proactive suppression is an optimisation on top of the mandatory dispatch
+  check, never a replacement for it. A delivery created after the conversion is
+  refused at creation time; one already `PENDING` is refused at dispatch time
+  even if the transition's update missed it.
+
+**Provider boundary and rollback.**
+
+- A message already accepted by a provider cannot be recalled. Payload content is
+  therefore the preventive control (no object text in any channel), and the
+  limitation is stated in the release notes rather than worked around.
+- The outbox model, batching, retry policy, provider adapters, credentials and
+  channel set are unchanged. No queue, broker, Celery or Redis is introduced.
+- No notification row is deleted or rewritten by unpublish, a role change or a
+  membership-type change.
+- Rolling back Phase 7 must not restore unguarded dispatch while external
+  memberships can still exist. Either the client surface is withdrawn first, or
+  the dispatch check stays in place while the rest of the phase is reverted.
+  Re-enabling a path that sends without the check is not an acceptable rollback.
 
 ### 9.4 Tests
 
@@ -1199,6 +1291,61 @@ record the project status in the activity summary.
   not publish its comments).
 - Admin cannot edit publication fields (AC-17).
 
+Notification authorization tests (design §10.2; all of them are new, none may be
+satisfied by the preference write):
+
+*Creation time*
+
+- An internal event creates no `Notification` and no `NotificationDelivery` for
+  an external recipient.
+- A published Task does not make its internal comments or `Activity` rows
+  notifiable: those events are still refused for an external recipient.
+- A client-safe event is allowed only when both the recipient's assignment and
+  the referenced content are currently eligible; either half missing denies.
+- A missing, inactive or ambiguous `Membership` fails closed; a recipient in
+  another organization fails closed.
+- A caller-supplied title, URL, event name or organization id cannot change the
+  decision; the policy reads the classification and the database.
+- A client-safe payload contains only the permitted fields — assert the exact
+  field set of the stored row and of the Web Push payload.
+
+*Render time*
+
+- An Observer cannot see a historical internal notification after conversion:
+  the row exists, the title/body/actor are absent, the fallback is rendered.
+- A revoked `ProjectMembership` hides stale project details; an unpublished
+  object hides its related notification content; a revoked role hides it too.
+- An unsafe or unclassified legacy payload (`payload_safe=False`, null or
+  unknown reference) renders the fallback rather than the stored text.
+- Notification ownership does not grant access to the referenced object, and a
+  same-origin redirect does not bypass the destination's authorization.
+
+*Dispatch time*
+
+- A pending external delivery is suppressed after internal → external, after
+  `ProjectMembership` revocation and after unpublish.
+- A retry re-evaluates authorization: a row that was pending before a revocation
+  is suppressed when it becomes due.
+- A delivery with a missing or invalid reference fails closed.
+- No Web Push, Telegram or WhatsApp provider is called for an unauthorized
+  delivery (assert the provider call count is zero).
+- A valid client-safe delivery still reaches the provider, so the check is not a
+  blanket refusal.
+- Suppression is idempotent, writes a fixed reason code, and leaks no title,
+  body, URL, object id or provider response into `last_error` or the log.
+
+*Transition and concurrency*
+
+- Internal → external suppresses the user's pending external deliveries in the
+  same transaction as the type change; a failure rolls both back.
+- A dispatcher run after the transition cannot send a suppressed row, and one
+  that already claimed the row is refused by the dispatch check.
+- The provider-acceptance race is documented and tested within its realistic
+  guarantee: revocation before the check suppresses, revocation after provider
+  acceptance does not claim recall.
+- External → internal restores no project assignment, no team assignment and no
+  notification preference, and does not recreate a subscription.
+
 ### 9.5 Acceptance criteria
 
 - A client account created through the new flow can see exactly the published
@@ -1206,6 +1353,16 @@ record the project status in the activity summary.
   API.
 - No endpoint accepts a publication state as ordinary input.
 - `grep` for `metadata` in any client serializer/template returns nothing.
+- **Observer rollout gate.** No external membership is created or converted in an
+  environment where all three notification layers are not deployed and tested:
+  creation-time refusal, render-time resolution, dispatch-time suppression. The
+  gate is checked before the first external membership in each environment, not
+  after the first incident.
+- A pending delivery cannot be sent to a recipient who is external at dispatch
+  time, by any code path (`dispatch_due`, `dispatch_delivery`, retry), proven by
+  provider-call assertions.
+- Legacy rows render through the fallback when the object is no longer readable,
+  and the migration has flagged every pre-existing row `payload_safe=False`.
 
 ### 9.6 Rollback
 
@@ -1214,6 +1371,14 @@ internal, so no data repair is needed. Publications created during the phase
 become invisible when the endpoints disappear, but remain stored; document this
 and prefer reverting `ACCESS_CONTROL_MODE` to `legacy` over removing routes if a
 partial rollback is required.
+
+Notification rollback is narrower than the rest of the phase. Withdrawing the
+client surface (or reverting to `legacy` for external users) is required before
+reverting the authorization code, because reverting the dispatch check while
+external memberships still exist restores the exact behaviour AC-23 records.
+Suppressed deliveries stay `SKIPPED`; they are not reset to `PENDING` by a
+rollback, and the flags written by `0004_legacy_payload_flags` stay `False`.
+Re-enabling delivery without the check is not an acceptable rollback.
 
 ---
 
@@ -1297,7 +1462,7 @@ session-authenticated (`config/settings/base.py:250-266`).
 | `tasks/task_list.html` | unchanged markup; queryset narrows | 6 |
 | `organization_detail.html` | permission map; "role" shows `role.name` | 3, 6 |
 | `team_detail.html`, `team_list.html` | permission map | 6 |
-| `notifications/notification_list.html` | no change; bodies become audience-safe | 7 |
+| `notifications/notification_list.html` | renders through the current-access policy: fallback text instead of `title`/`body` when the referenced object is no longer readable | 7 |
 | New client templates | `projects/client_project.html`, `tasks/client_task_detail.html`, `client/base.html` | 7 |
 
 `{% if can_manage %}` in a template is never the control; every corresponding
@@ -1316,7 +1481,7 @@ endpoint keeps its server-side check.
 | 4 | backfill 0/1/2 teams, cross-org rejection, `set_task_team`, team-required create, `PROTECT`, reverse via log | suite + `test_tasks`, `test_api.ApiTaskTests` |
 | 5 | publication CHECKs, backfill all-internal, defaults | suite |
 | 6 | audit AC-21 items 1–4, 8, 9–11, 14–15, 19–20; HTML/API parity; permission-without-admission and admission-without-permission denials; query counts; external denial sweep; `report_missing_project_access` | full suite, `test_query_counts`, `test_dashboard`, `test_team_permissions`, `test_api` |
-| 7 | publish/unpublish permissions and audit rows (including denial for the seeded `project_lead`), client serializer key set, comment publication, notification refusal, payload field-set assertions, `payload_safe` legacy rendering, `open_notification` re-check, admin read-only | full suite + `test_notifications` |
+| 7 | publish/unpublish permissions and audit rows (including denial for the seeded `project_lead`), client serializer key set, comment publication, creation-time refusal for external recipients, payload field-set assertions for the stored row and each provider payload, render-time fallback (`payload_safe`, revoked assignment, unpublish, unknown reference), dispatch-time suppression and provider-call assertions, retry re-check, transition-time pending-delivery suppression, admin read-only | full suite + `test_notifications` |
 | 8 | removals leave no dangling references; admin forms validate; docs commands verified | full suite + `test_admin_ops` |
 
 Test-execution rules for the implementation phases: run the focused module
@@ -1369,14 +1534,23 @@ the change is called out in the release notes.
     permissions, removable by editing a role, and bounded by the tenant check.
 18. A membership converted internal → external has no remaining internal
     permission, no team assignment, no internal project role, disabled internal
-    notification preferences, and one `MembershipTransition` row naming the
-    actor, the reason, `granted_role=NULL` and every revoked assignment. The
-    reverse conversion requires an explicit, validated role and restores no
-    assignment or notification preference.
+    notification preferences, no eligible pending external delivery, and one
+    `MembershipTransition` row naming the actor, the reason, `granted_role=NULL`
+    and every revoked assignment. The reverse conversion requires an explicit,
+    validated role — an active, organization-scoped role owned by the same
+    organization or a seeded organization-level system role — and restores no
+    assignment, subscription or notification preference.
 19. Outbound notification payloads (in-app, Web Push, Telegram, WhatsApp) carry
     no task title, project name, priority, comment excerpt or `Activity.metadata`,
     and a notification whose target is no longer readable renders through the
     fallback. The recall limitation is stated in the release notes.
+20. No notification reaches an external recipient through any of the three
+    layers: creation refuses it, render hides its content, and dispatch
+    suppresses a pending delivery whose authorization has been revoked. Provider
+    call counts prove the third point; a rendering assertion proves the second.
+21. No external membership exists in an environment where Phase 7 is not
+    deployed and its notification tests are not green (§9.5). This is verified
+    before rollout, not assumed from the plan.
 
 ---
 
@@ -1389,7 +1563,10 @@ the change is called out in the release notes.
 | Legacy tasks cannot be mapped to one team | Explicit reconciliation workflow, no auto-assignment, `NOT NULL` deferred |
 | Publishing leaks internal text | Independent `client_title`/`client_summary`; CHECK constraints; allowlist client serializer; key-set assertions in tests |
 | Custom roles become a privilege-escalation vector | Reach rule, catalog-only permissions, anti-amplification rule, cross-organization re-check |
-| Notification inbox retains internal detail after downgrade | Three independent controls: external recipients are refused internal event types from the start; new payloads contain a reference and generic text only; legacy rows carry `payload_safe=False` and render through a current-access check. Already-delivered Web Push/Telegram/WhatsApp messages cannot be recalled — stated as a limitation, which is why payload content is the preventive control |
+| Notification inbox retains internal detail after downgrade | Four independent controls: creation-time refusal (`evaluate_notification`), reference-and-generic-text payloads, render-time resolution of the referenced object with a fail-closed fallback for legacy rows, and dispatch-time re-authorization of every pending external delivery. Preference disablement is consent bookkeeping and is never counted as one of them. Already-delivered Web Push/Telegram/WhatsApp messages cannot be recalled — stated as a limitation, which is why payload content is the preventive control |
+| A pending delivery is sent after the recipient was downgraded | The check at the top of `_attempt()` re-runs the policy, destination and preference checks before `provider.send()`; the transition also suppresses that user's pending rows, but the dispatch check is the guarantee and covers retries |
+| A dispatcher run races a membership conversion | The check is as late as possible, not atomic with the send; the window is one provider call, payloads carry no object text, and the limitation is documented rather than claimed away |
+| A system role with `organization_id=NULL` is treated as assignable anywhere | `resolve_organization_role` accepts a global role only when it is a seeded, active, organization-scoped system role (`owner`, `admin`, `member`); every other global role and every wrong-scope role is rejected |
 | Membership type flipped without cleanup leaves internal roles behind | `convert_membership_type` is the only writer: it revokes project and team assignments, clears `organization_role` on the way out, requires an explicitly supplied and validated role on the way back, bumps `authorization_version`, and writes `MembershipTransition` in one transaction; the `membership_role_matches_type` CHECK blocks inconsistent rows |
 | Admin bypasses new invariants | `full_clean()` in admin forms; publication fields read-only; documented staff-only boundary |
 | Query-count regressions from the resolver | Request-scoped context, `select_related` on role/permission joins, exact query-count guards retained and updated only for a constant increase |
