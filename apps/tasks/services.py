@@ -183,7 +183,7 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
             value = value.strip()
         current = getattr(locked, field)
         if field == "project":
-            current_id = getattr(locked, "project_id")
+            current_id = locked.project_id
             if current_id == (value.pk if value is not None else None):
                 continue
         elif current == value:

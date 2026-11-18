@@ -80,9 +80,9 @@ def _webpush_availability() -> ChannelAvailability:
     problems: list[str] = []
     if not settings.WEBPUSH_VAPID_PUBLIC_KEY or not settings.WEBPUSH_VAPID_PRIVATE_KEY:
         problems.append("VAPID keys are not configured")
-    if not provider._subject:  # noqa: SLF001 - same module tree owns the rule
+    if not provider._subject:
         problems.append("WEBPUSH_VAPID_SUBJECT must be a mailto: or https: URI")
-    if provider._module is None:  # noqa: SLF001
+    if provider._module is None:
         problems.append("pywebpush is not installed")
     return ChannelAvailability(
         channel=Channel.WEB_PUSH,

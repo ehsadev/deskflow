@@ -4,8 +4,15 @@
 **Evidence:** `docs/ACCESS_CONTROL_AUDIT.md` (finding IDs `AC-nn` are used here)
 **Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`;
 plan last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3),
-independently reviewed in Phase 23.5 and corrected in Phase 23.5.1.
-**Document revision:** 9 — Phase 23.5.2 correction (adds the invitation authorization
+independently reviewed in Phase 23.5 and corrected in Phase 23.5.1, Phase 23.5.2
+and Phase 23.5.3.
+**Document revision:** 10 — Phase 23.5.3 correction (states the `Comment` parent
+contract that the existing schema already enforces — exactly one of `task`/`ticket`
+via `comment_has_exactly_one_target`, with `organization_id` matching that parent —
+and aligns the notification reference contract, the legacy-FK rule, the backfill
+notes and the Phase 7 tests with it instead of admitting a "neither parent" or
+"both parents" comment).
+**Document revision 9** — Phase 23.5.2 correction (adds the invitation authorization
 lifecycle of design §9.7 to §5.6 and §9.7, splits session establishment into a
 fresh-authentication rebuild and a single-Organization add with fail-closed
 handling of an existing key, states the per-type notification reference contract
@@ -512,9 +519,7 @@ def forwards(apps, schema_editor):
             project_id=project_id, team_id=team_id
         )
         created += int(was_created)
-    logger.info(
-        "projectteam_backfill_done created=%s skipped=%s", created, skipped
-    )
+    logger.info("projectteam_backfill_done created=%s skipped=%s", created, skipped)
 ```
 
 Rules:
@@ -1257,7 +1262,11 @@ Index(fields=["visibility", "published_at"], name="task_visibility_idx")
 `internal`), `published_at`, `published_by`;
 `Activity.is_client_visible` (default `False`), `client_summary` (blank text).
 `Comment` gets the same paired CHECK
-(`comment_publication_consistent`).
+(`comment_publication_consistent`). The existing `comment_has_exactly_one_target`
+(`task` XOR `ticket`) and `comment_body_not_empty` constraints are untouched by this
+migration: the parent contract of design §10.2d is neither relaxed nor widened by
+adding publication columns, and the backfill neither detaches a comment from its
+parent nor gives it a second one.
 
 `notifications/0003_audience_and_reference` — the schema half of design §10.2:
 
@@ -1266,9 +1275,9 @@ Index(fields=["visibility", "published_at"], name="task_visibility_idx")
 # tree at the baseline revision, so there is nothing to rename and no legacy
 # field is invented here.
 audience = CharField(max_length=16, choices=["internal", "client"], default="internal")
-object_type = CharField(max_length=32, blank=True)   # "task" | "ticket" | "comment" | ""
-object_id   = UUIDField(null=True, blank=True)
-payload_safe = BooleanField(default=True)            # new rows are safe by construction
+object_type = CharField(max_length=32, blank=True)  # "task" | "ticket" | "comment" | ""
+object_id = UUIDField(null=True, blank=True)
+payload_safe = BooleanField(default=True)  # new rows are safe by construction
 ```
 
 `audience` is added with `default="internal"` so the `NOT NULL` column can be
@@ -1579,20 +1588,26 @@ below describes existing behaviour.
   or leave the leak; the render-time rule handles both without inventing content.
   A row with `payload_safe=False`, a null reference, an unknown `object_type` or
   an unknown `audience` renders the fallback.
-- The backfill reports, and does not guess: a row with both `task` and `ticket`
-  set, or with neither set and no derivable reference, is logged with its id and
+- The backfill reports, and does not guess: a `Notification` row with both `task`
+  and `ticket` set, or with neither set and no derivable reference, is logged with
+  its id and
   left `object_type=""`, so it renders the fallback. It never picks one of two
   conflicting legacy references, and it never guesses an object identity from a
   URL, a title or an `Activity` row.
 - `comment` references are **not** produced by the backfill: no existing row
   carries one, so the type appears only from Phase 7 code onwards. From then on
   the reference contract of design §10.2d applies — a comment reference resolves to
-  the `Comment` itself, its tenant is checked through the comment's own
-  `organization` **and** its parent, and its legacy FK must mirror
-  `comment.task_id` or `comment.ticket_id` (both `NULL` when the comment names
-  neither parent). A mismatched parent FK is a corrupted row and renders the
-  fallback; the parent task or ticket is never resolved as a substitute object and
-  never acts as an alternative authorization reference.
+  the `Comment` itself; its tenant is checked through the comment's own
+  `organization` **and** the single parent the row already has; and its legacy FK
+  must mirror exactly that parent, leaving the other legacy FK `NULL`. The parent is
+  not optional and not doubled: `comment_has_exactly_one_target` already enforces
+  `task` XOR `ticket`, so the backfill, the reference validator and its tests need
+  no "neither parent" or "both parents" branch for a comment — neither row can be
+  inserted, and one that reaches the table past the constraint is corrupted and
+  renders the fallback. A legacy FK that disagrees with the comment's parent is
+  likewise corrupted and renders the fallback; the parent task or ticket is never
+  resolved as a substitute object and never acts as an alternative authorization
+  reference.
 - `Notification.task`/`ticket` are not read as an authorization fallback. A row
   whose generic reference disagrees with the legacy FK is a corrupted row and
   renders the fallback, not the FK's object (design §10.2d).
@@ -1664,9 +1679,14 @@ below describes existing behaviour.
   longer read renders without its stored title/body, and its link lands in the
   inbox.
 - A `comment` notification resolves to the comment, never to its task: a recipient
-  who can read the task but not the comment gets the fallback, and a comment whose
-  parent FK disagrees with `Notification.task`/`ticket` renders the fallback rather
-  than the parent object.
+  who can read the task but not the comment gets the fallback. A comment whose
+  single parent FK disagrees with `Notification.task`/`ticket`, whose
+  `organization_id` differs from that parent's organization, or which reaches the
+  table without exactly one parent resolves the fallback rather than the parent
+  object. The constraint itself is asserted directly: an insert with both `task`
+  and `ticket` and an insert with neither is rejected by
+  `comment_has_exactly_one_target`, so no test or backfill branch may assume a
+  parentless or double-parent comment.
 - A notification pointing at an unpublished task renders through the fallback and
   never shows the `client_title` from the payload.
 - `PATCH` with `visibility`/`published_at`/`client_title` is rejected.

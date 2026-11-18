@@ -22,10 +22,11 @@ from django.utils import timezone
 
 from apps.notifications.availability import (
     all_availability,
-    channel_available,
     channel_availability,
+    channel_available,
 )
 from apps.notifications.channels import ChannelError, send_test_message
+from apps.notifications.dispatcher import dispatch_delivery
 from apps.notifications.linking import (
     LinkError,
     complete_telegram_link,
@@ -49,7 +50,6 @@ from apps.notifications.models import (
 )
 from apps.notifications.preferences import user_has_channel
 from apps.notifications.providers.base import DeliveryOutcome
-from apps.notifications.dispatcher import dispatch_delivery
 from apps.notifications.providers.registry import (
     get_provider,
     register_provider,
@@ -70,29 +70,29 @@ from apps.notifications.webhooks import apply_delivery_status
 
 from .factories import make_org, make_user
 
-TELEGRAM_SETTINGS = dict(
-    TELEGRAM_ENABLED=True,
-    TELEGRAM_BOT_TOKEN="123456:TEST-BOT-TOKEN",
-    TELEGRAM_BOT_USERNAME="deskflow_test_bot",
-    TELEGRAM_WEBHOOK_SECRET="telegram-webhook-secret",
-    TELEGRAM_LINK_TTL_SECONDS=600,
-    TELEGRAM_LINK_MAX_PER_HOUR=5,
-)
+TELEGRAM_SETTINGS = {
+    "TELEGRAM_ENABLED": True,
+    "TELEGRAM_BOT_TOKEN": "123456:TEST-BOT-TOKEN",
+    "TELEGRAM_BOT_USERNAME": "deskflow_test_bot",
+    "TELEGRAM_WEBHOOK_SECRET": "telegram-webhook-secret",
+    "TELEGRAM_LINK_TTL_SECONDS": 600,
+    "TELEGRAM_LINK_MAX_PER_HOUR": 5,
+}
 
-WHATSAPP_SETTINGS = dict(
-    WHATSAPP_ENABLED=True,
-    WHATSAPP_PROVIDER="meta_cloud",
-    WHATSAPP_PHONE_NUMBER_ID="phone-number-id",
-    WHATSAPP_ACCESS_TOKEN="whatsapp-access-token",
-    WHATSAPP_BUSINESS_NUMBER="15550002222",
-    WHATSAPP_APP_SECRET="whatsapp-app-secret",
-    WHATSAPP_VERIFY_TOKEN="whatsapp-verify-token",
-    WHATSAPP_TEMPLATE_NAME="deskflow_notification",
-    WHATSAPP_TEMPLATE_LANGUAGE="en",
-    WHATSAPP_CHALLENGE_TTL_SECONDS=600,
-    WHATSAPP_CHALLENGE_MAX_ATTEMPTS=3,
-    WHATSAPP_CHALLENGE_MAX_PER_HOUR=5,
-)
+WHATSAPP_SETTINGS = {
+    "WHATSAPP_ENABLED": True,
+    "WHATSAPP_PROVIDER": "meta_cloud",
+    "WHATSAPP_PHONE_NUMBER_ID": "phone-number-id",
+    "WHATSAPP_ACCESS_TOKEN": "whatsapp-access-token",
+    "WHATSAPP_BUSINESS_NUMBER": "15550002222",
+    "WHATSAPP_APP_SECRET": "whatsapp-app-secret",
+    "WHATSAPP_VERIFY_TOKEN": "whatsapp-verify-token",
+    "WHATSAPP_TEMPLATE_NAME": "deskflow_notification",
+    "WHATSAPP_TEMPLATE_LANGUAGE": "en",
+    "WHATSAPP_CHALLENGE_TTL_SECONDS": 600,
+    "WHATSAPP_CHALLENGE_MAX_ATTEMPTS": 3,
+    "WHATSAPP_CHALLENGE_MAX_PER_HOUR": 5,
+}
 
 
 class FakeChannelProvider:
@@ -338,9 +338,8 @@ class PhoneNormalizationTests(TestCase):
 
     def test_local_numbers_are_rejected(self):
         for value in ["4155550123", "+0123456789", "+1234567", "+1" * 10]:
-            with self.subTest(value=value):
-                with self.assertRaises(LinkError):
-                    normalize_phone_number(value)
+            with self.subTest(value=value), self.assertRaises(LinkError):
+                normalize_phone_number(value)
 
 
 @override_settings(**WHATSAPP_SETTINGS)

@@ -185,21 +185,20 @@ class NotificationCreationTests(TestCase):
             title="Hello",
             actor=self.actor,
         )
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                NotificationDelivery.objects.create(
-                    notification=notification, channel=Channel.IN_APP
-                )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            NotificationDelivery.objects.create(
+                notification=notification, channel=Channel.IN_APP
+            )
 
 
 # Channel resolution is now gated on operator configuration as well as a
 # verified destination, so these tests enable Telegram explicitly.
-TELEGRAM_CONFIGURED = dict(
-    TELEGRAM_ENABLED=True,
-    TELEGRAM_BOT_TOKEN="123456:TEST-TOKEN",
-    TELEGRAM_BOT_USERNAME="deskflow_test_bot",
-    TELEGRAM_WEBHOOK_SECRET="test-webhook-secret",
-)
+TELEGRAM_CONFIGURED = {
+    "TELEGRAM_ENABLED": True,
+    "TELEGRAM_BOT_TOKEN": "123456:TEST-TOKEN",
+    "TELEGRAM_BOT_USERNAME": "deskflow_test_bot",
+    "TELEGRAM_WEBHOOK_SECRET": "test-webhook-secret",
+}
 
 
 @override_settings(**TELEGRAM_CONFIGURED)

@@ -1,17 +1,20 @@
 # Access control audit
 
-**Document revision:** 9 — Phase 23.5.2 correction. AC-22 now records that the
+**Document revision:** 10 — Phase 23.5.3 correction. AC-12 now records the `Comment`
+parent contract that the schema already enforces: exactly one of `task` and `ticket`
+is set (`comment_has_exactly_one_target`), and `organization_id` must match that
+single parent's organization, so neither "no parent" nor "two parents" is a
+representable state and no rule may describe one. The notification reference,
+legacy-FK consistency and migration rules follow that one-parent fact (design
+§10.2d, migration plan §9.3). Revision 9 remains in force: AC-22 records that the
 grant authority for an invitation is the **persisted inviter**, revalidated at
 creation and again at acceptance, and never the invitee; that
 `organization.manage_roles` governs a Role *definition* while granting an existing
 definition uses `organization.manage_members` plus `require_grantable`; and that
 session authorization versions are replaced only at a genuine authentication
 boundary or extended by exactly one new Organization, with a missing, malformed or
-boolean value treated as a mismatch (design §7.4, §9.5, §9.7). AC-12 states the
-notification reference contract for `comment`: it resolves to the comment, is
-tenant-checked through the comment's own organization and parent, and is never
-resolved to the parent Task or Ticket (design §10.2d). Revision 8 remains in
-force: AC-22 and AC-23 no longer claim that a membership transition disables
+boolean value treated as a mismatch (design §7.4, §9.5, §9.7). Revision 8 remains
+in force: AC-22 and AC-23 no longer claim that a membership transition disables
 notification preferences: the
 `NotificationPreference` model is account-wide (`user`, `channel`, `event_type`,
 `is_enabled`; no organization FK), so a tenant transition that rewrote it would
@@ -35,8 +38,9 @@ code does.
 **Audit date:** 2026-11-17
 **Review history:** documents reviewed at
 `e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3) and independently
-reviewed in Phase 23.5; corrected in Phase 23.5.1 and Phase 23.5.2 without
-re-reading the source, so every code citation below still refers to `d87b4f2`.
+reviewed in Phase 23.5; corrected in Phase 23.5.1, Phase 23.5.2 and Phase 23.5.3
+without re-reading the source, so every code citation below still refers to
+`d87b4f2`.
 **Method:** static inspection of the working tree at the revision above.
 **Tests executed during this audit:** none. No migrations were run, no server
 was started, and no browser surface was exercised. Every behavioural statement
@@ -687,10 +691,14 @@ accepted as evidence of permission (design §10.2e).
 
 Resolution is by `object_type` + `object_id`, and the legacy `Notification.task` /
 `ticket` fields are lifecycle references only. A `comment` reference resolves to
-the `Comment` through its own organization and parent relationship — never to the
-parent Task or Ticket, even when the parent is what the recipient can read — and a
-comment whose parent disagrees with the legacy FK renders the fallback (design
-§10.2d).
+the `Comment` through its own organization and its single parent — never to the
+parent Task or Ticket, even when the parent is what the recipient can read. That
+parent is exactly one: `comment_has_exactly_one_target` admits `task` XOR `ticket`
+(`apps/activity/models.py:139-145`) and `add_comment()` refuses a parent from
+another organization (`apps/activity/services.py:46-88`), so a comment with no
+parent or two parents cannot be stored and the reference contract has no such
+case. A row whose parent disagrees with the legacy FK, or whose `organization_id`
+differs from that parent's, is corrupted and renders the fallback (design §10.2d).
 
 **Dependencies.** AC-01, AC-06.
 

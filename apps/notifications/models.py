@@ -48,10 +48,10 @@ class EventType(models.TextChoices):
 
 
 class NotificationQuerySet(models.QuerySet["Notification"]):
-    def for_user(self, user) -> "NotificationQuerySet":
+    def for_user(self, user) -> NotificationQuerySet:
         return self.filter(recipient=user)
 
-    def unread(self) -> "NotificationQuerySet":
+    def unread(self) -> NotificationQuerySet:
         return self.filter(is_read=False)
 
 
@@ -133,7 +133,7 @@ class DeliveryStatus(models.TextChoices):
 
 
 class NotificationDeliveryQuerySet(models.QuerySet["NotificationDelivery"]):
-    def due(self) -> "NotificationDeliveryQuerySet":
+    def due(self) -> NotificationDeliveryQuerySet:
         return self.filter(
             status=DeliveryStatus.PENDING, next_attempt_at__lte=timezone.now()
         )

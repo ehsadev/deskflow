@@ -8,8 +8,8 @@ from django.http import HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
-from apps.activity.services import add_comment
 from apps.accounts.models import User
+from apps.activity.services import add_comment
 from apps.organizations.permissions import organization_required
 
 from .forms import TicketFilterForm, TicketForm

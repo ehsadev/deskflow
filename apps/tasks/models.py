@@ -35,16 +35,16 @@ class TaskPriority(models.TextChoices):
 
 
 class TaskQuerySet(models.QuerySet["Task"]):
-    def for_organization(self, organization) -> "TaskQuerySet":
+    def for_organization(self, organization) -> TaskQuerySet:
         return self.filter(organization=organization)
 
-    def open(self) -> "TaskQuerySet":
+    def open(self) -> TaskQuerySet:
         return self.exclude(status__in=CLOSED_TASK_STATUSES)
 
-    def with_relations(self) -> "TaskQuerySet":
+    def with_relations(self) -> TaskQuerySet:
         return self.select_related("project", "assignee", "created_by")
 
-    def visible_to(self, user) -> "TaskQuerySet":
+    def visible_to(self, user) -> TaskQuerySet:
         """Tasks in organizations where `user` holds an active membership."""
         return self.filter(
             organization__memberships__user=user,

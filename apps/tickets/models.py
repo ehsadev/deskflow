@@ -48,13 +48,13 @@ class TicketCategory(TimeStampedModel):
 
 
 class TicketQuerySet(models.QuerySet["Ticket"]):
-    def for_organization(self, organization) -> "TicketQuerySet":
+    def for_organization(self, organization) -> TicketQuerySet:
         return self.filter(organization=organization)
 
-    def open(self) -> "TicketQuerySet":
+    def open(self) -> TicketQuerySet:
         return self.exclude(status__in=[TicketStatus.RESOLVED, TicketStatus.CLOSED])
 
-    def with_relations(self) -> "TicketQuerySet":
+    def with_relations(self) -> TicketQuerySet:
         return self.select_related("requester", "assignee", "category")
 
 

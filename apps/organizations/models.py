@@ -25,7 +25,7 @@ from .roles import Role
 
 
 class OrganizationQuerySet(models.QuerySet["Organization"]):
-    def active(self) -> "OrganizationQuerySet":
+    def active(self) -> OrganizationQuerySet:
         return self.filter(is_active=True)
 
 
@@ -74,13 +74,13 @@ class Organization(TimeStampedModel):
 
 
 class MembershipQuerySet(models.QuerySet["Membership"]):
-    def active(self) -> "MembershipQuerySet":
+    def active(self) -> MembershipQuerySet:
         return self.filter(is_active=True, organization__is_active=True)
 
-    def for_user(self, user) -> "MembershipQuerySet":
+    def for_user(self, user) -> MembershipQuerySet:
         return self.filter(user=user)
 
-    def with_role(self) -> "MembershipQuerySet":
+    def with_role(self) -> MembershipQuerySet:
         return self.select_related("organization", "user")
 
 
@@ -143,7 +143,7 @@ class Membership(TimeStampedModel):
 
 
 class InvitationQuerySet(models.QuerySet["Invitation"]):
-    def unresolved(self) -> "InvitationQuerySet":
+    def unresolved(self) -> InvitationQuerySet:
         """Rows that still occupy the partial unique constraint.
 
         This is exactly the predicate of
@@ -155,7 +155,7 @@ class InvitationQuerySet(models.QuerySet["Invitation"]):
         """
         return self.filter(accepted_at__isnull=True, revoked_at__isnull=True)
 
-    def pending(self) -> "InvitationQuerySet":
+    def pending(self) -> InvitationQuerySet:
         """Invitations a recipient can still accept right now.
 
         Expired rows are excluded even before they are formally revoked, so no

@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.core.validators import validate_email
 
-from .base import *  # noqa: F401,F403
+from .base import *
 from .base import env
 
 DEBUG = False
@@ -120,7 +120,7 @@ STATICFILES_STORAGE_BACKEND = env.str(
     "DJANGO_STATICFILES_STORAGE",
     default="django.contrib.staticfiles.storage.ManifestStaticFilesStorage",
 )
-STORAGES["staticfiles"] = {"BACKEND": STATICFILES_STORAGE_BACKEND}  # noqa: F405
+STORAGES["staticfiles"] = {"BACKEND": STATICFILES_STORAGE_BACKEND}
 
 # --- Email -------------------------------------------------------------------
 EMAIL_BACKEND = env.str(
@@ -183,16 +183,16 @@ if "." not in _sender_address.rsplit("@", 1)[-1]:
     raise ImproperlyConfigured(_sender_error)
 
 # --- Logging -----------------------------------------------------------------
-LOGGING["handlers"]["file"] = {  # noqa: F405
+LOGGING["handlers"]["file"] = {
     "class": "logging.handlers.RotatingFileHandler",
     "filename": env.str("DJANGO_LOG_FILE", default="deskflow.log"),
     "maxBytes": 10 * 1024 * 1024,
     "backupCount": 5,
     "formatter": "verbose",
 }
-LOGGING["root"]["handlers"] = ["console", "file"]  # noqa: F405
+LOGGING["root"]["handlers"] = ["console", "file"]
 # The base configuration gives these loggers console handlers with
 # `propagate = False`, so attaching the file handler to root alone would leave
 # application and security diagnostics out of `deskflow.log`.
 for _logger_name in ("apps", "django", "django.db.backends"):
-    LOGGING["loggers"][_logger_name]["handlers"] = ["console", "file"]  # noqa: F405
+    LOGGING["loggers"][_logger_name]["handlers"] = ["console", "file"]

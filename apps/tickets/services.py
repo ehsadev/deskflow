@@ -130,7 +130,7 @@ def update_ticket(*, ticket: Ticket, actor: User, changes: dict) -> Ticket:
             value = value.strip()
         current = getattr(locked, field)
         if field == "category":
-            current_id = getattr(locked, "category_id")
+            current_id = locked.category_id
             if current_id == (value.pk if value is not None else None):
                 continue
         elif current == value:

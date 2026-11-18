@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from django.contrib import admin
-from django.contrib import messages
+from django.contrib import admin, messages
 from django.utils import timezone
 
 from .models import (
@@ -28,7 +27,7 @@ class DeliveryInline(admin.TabularInline):
     )
     can_delete = False
 
-    def has_add_permission(self, request, obj=None) -> bool:  # noqa: ARG002
+    def has_add_permission(self, request, obj=None) -> bool:
         return False
 
 

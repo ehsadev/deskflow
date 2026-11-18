@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import threading
 
-from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.exceptions import ValidationError
 from django.db import connection
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
 from apps.organizations.middleware import SESSION_KEY
-from apps.organizations.models import Invitation, Membership, Organization
+from apps.organizations.models import Invitation, Membership
 from apps.organizations.roles import Role, role_at_least
 from apps.organizations.services import (
     add_or_invite_member,

@@ -1,7 +1,15 @@
 # Access control design
 
 **Status:** design only — nothing in this document is implemented.
-**Document revision:** 9 — Phase 23.5.2 correction (resolves the five remaining
+**Document revision:** 10 — Phase 23.5.3 correction (states the `Comment` parent
+contract that the schema already enforces — `comment_has_exactly_one_target` admits
+exactly one of `task`/`ticket`, and `organization_id` must match that parent's
+organization, so neither "no parent" nor "two parents" is a legal comment, and
+aligns notification reference validation, legacy-FK consistency, migration
+rules and planned tests with it (§5.11, §10.2d; migration plan §9.3, §9.4).
+Revision 9 remains in force and is summarized next.)
+
+**Document revision 9** — Phase 23.5.2 correction (resolves the five remaining
 consistency findings A–E of the Phase 23.5.1 review: session authorization
 versions have two operations with different contracts — a fresh-authentication
 rebuild and a single-Organization add that fails closed on an existing key — so no
@@ -34,8 +42,8 @@ requires the External Membership Readiness Gate in migration plan §9.8.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2` (2026-11-17);
 documents last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde`
 (Phase 23.4.3), independently reviewed in Phase 23.5 and corrected in
-Phase 23.5.1 and Phase 23.5.2. The code evidence is unchanged by those
-corrections; they correct what the documents specify and claim.
+Phase 23.5.1, Phase 23.5.2 and Phase 23.5.3. The code evidence is unchanged by
+those corrections; they correct what the documents specify and claim.
 **Companion documents:** `ACCESS_CONTROL_AUDIT.md` (evidence for the current
 state) and `ACCESS_CONTROL_MIGRATION_PLAN.md` (how to get from here to there).
 
@@ -703,6 +711,8 @@ be enough, because that is a single field edit away from leaking content.
 | A custom role's organization matches the assignee's organization | No (cross-table) | `clean()` on each membership model + resolver re-check |
 | `Task.team` and `Task.project` share one organization | No (cross-table) | service + `clean()` + consistency check |
 | `Task.team` is connected to `Task.project` | No (cross-table) | service + `clean()` + consistency check |
+| `Comment` has exactly one parent (`task` XOR `ticket`) | Yes | existing `CHECK` `comment_has_exactly_one_target` (`apps/activity/models.py:139-145`) |
+| `Comment.organization` matches that single parent's organization | No (cross-table) | `add_comment()` at creation + resolver re-check on read (§10.2d) |
 | Assignee is an active member of the responsible team | No (cross-table, time-dependent) | `assign_task()` service only |
 | `Task.team` not null | Yes | `NOT NULL` in the final phase |
 | Team cannot be deleted while Tasks reference it | Yes | `on_delete=PROTECT` |
@@ -2301,18 +2311,31 @@ of `""`, `NULL` or anything else is "no reference" and renders the fallback.
 |---|---|---|---|
 | `task` | the `Task` itself | `task.organization_id == notification.organization_id` | `Notification.task_id == object_id`, `ticket_id IS NULL` |
 | `ticket` | the `Ticket` itself | `ticket.organization_id == notification.organization_id` | `Notification.ticket_id == object_id`, `task_id IS NULL` |
-| `comment` | the `Comment` itself — **never** its parent Task or Ticket | `comment.organization_id == notification.organization_id`, and the comment's parent (when it has one) belongs to the same organization | `Comment.task_id` set ⇒ `Notification.task_id == comment.task_id`, `ticket_id IS NULL`; `Comment.ticket_id` set ⇒ `Notification.ticket_id == comment.ticket_id`, `task_id IS NULL`; both parent FKs `NULL` ⇒ both notification FKs `NULL` |
+| `comment` | the `Comment` itself — **never** its parent Task or Ticket | `comment.organization_id == notification.organization_id`, and the comment's single parent — exactly one of `task`/`ticket`, per `comment_has_exactly_one_target` — belongs to the same organization | that one parent is mirrored: `comment.task_id` set (so `ticket_id IS NULL`) ⇒ `Notification.task_id == comment.task_id`, `ticket_id IS NULL`; `comment.ticket_id` set (so `task_id IS NULL`) ⇒ `Notification.ticket_id == comment.ticket_id`, `task_id IS NULL`. Neither `both NULL` nor `both set` is a reachable comment state |
 
 `Comment` already carries `organization`, a nullable `task` and a nullable
 `ticket` (`apps/activity/models.py:99-129`), so the parent relationship lives on
-the row and needs no new column and no direct comment FK on `Notification`. A
-comment that names both parents, or whose parent is in another organization, is
-inconsistent and fails closed exactly like a missing object.
+the row and needs no new column and no direct comment FK on `Notification`. The two
+columns are nullable but the parent is not optional: the existing `CHECK`
+constraint `comment_has_exactly_one_target` (`apps/activity/models.py:139-145`)
+admits exactly one of them, so "no parent" and "two parents" are not representable
+states and this contract has no case for either. The cross-table half cannot be a
+`CHECK`: `comment.organization_id` must equal the one parent's organization, which
+`add_comment()` enforces at creation (`apps/activity/services.py:46-88`) and every
+read path re-checks. A row that violates that rule — or one that reaches the table
+past the constraint, through raw SQL or a disabled constraint — is inconsistent and
+fails closed exactly like a missing object, and is never resolved through either
+FK.
 
 - `notify()` writes both representations from the same source in the same
   statement, so a new row cannot point at two different objects. For a comment
   reference that means `object_type="comment"`, `object_id = comment.pk`, and the
-  legacy FK mirroring `comment.task_id` or `comment.ticket_id`;
+  legacy FK mirroring the one parent that is set (`comment.task_id` or
+  `comment.ticket_id`);
+- a comment's parent is read from the `Comment` row and nowhere else. There is no
+  branch for a parentless or double-parent comment: `comment_has_exactly_one_target`
+  rejects both at insert, and a row that reaches the table past the constraint is a
+  corrupted reference that renders the fallback in (e);
 - every read path resolves `object_type` + `object_id` to **that** object. A
   comment reference never resolves to the parent, and the legacy FK is not a
   fallback when the generic reference is missing or unusable;
@@ -3146,6 +3169,17 @@ and parent, and is never resolved to the parent Task, with the legacy FKs kept f
 cascade behaviour only (§10.2d); and `can()` proves scope and tenant before
 reading any permission set, so `ctx.org_perms` cannot bypass a scope object's
 tenant boundary (§12). No approved product rule and no Phase 23.4 decision changes.
+
+**Revision 10 removed one contradiction about `Comment` and adds no OPEN item.** A
+comment has exactly one parent — `task` XOR `ticket`, enforced today by
+`comment_has_exactly_one_target` — and its `organization_id` must match that
+parent's organization, which `add_comment()` already enforces at creation (§5.11,
+§10.2d). The notification reference table, its tenant check, the legacy-FK
+mirroring rule, the migration backfill and the Phase 7 tests now all state that one
+fact. The earlier text treated a comment's parent as possibly absent, carried a
+`both NULL` case and called "names both parents" a possible inconsistent row; none
+of those states is representable, so they are removed rather than decided. No
+approved product rule and no Phase 23.4 decision changes.
 
 None of these blocks starting the migration plan; OPEN-7 must be answered before
 Phase 3 ships the transition service, and OPEN-8 with OPEN-3 before Phase 7 —

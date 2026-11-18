@@ -67,7 +67,7 @@ class UserManager(BaseUserManager["User"]):
         email: str,
         password: str | None = None,
         **extra_fields: Any,
-    ) -> "User":
+    ) -> User:
         if not email:
             raise ValueError("An email address is required.")
         email = self.normalize_email_value(email)
@@ -84,7 +84,7 @@ class UserManager(BaseUserManager["User"]):
         email: str,
         password: str | None = None,
         **extra_fields: Any,
-    ) -> "User":
+    ) -> User:
         extra_fields.setdefault("is_staff", True)
         extra_fields.setdefault("is_superuser", True)
         extra_fields.setdefault("is_active", True)

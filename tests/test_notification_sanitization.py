@@ -19,7 +19,7 @@ from __future__ import annotations
 import io
 import json
 import urllib.error
-from typing import ClassVar
+from typing import ClassVar, Self
 from unittest import mock
 from urllib.error import URLError
 
@@ -75,7 +75,7 @@ class _FakeResponse:
     def read(self, amount: int = -1) -> bytes:
         return self._body[:amount] if amount > 0 else self._body
 
-    def __enter__(self) -> _FakeResponse:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *args: object) -> None:
@@ -633,7 +633,7 @@ class AdminAndApiExposureTests(TestCase):
         self.assertEqual(response.status_code, 200)
         payload = json.loads(response.content)
         self.assertTrue(payload)
-        for item in payload["results"] if "results" in payload else payload:
+        for item in payload.get("results", payload):
             self.assertNotIn("last_error", item)
             self.assertNotIn("deliveries", item)
         _assert_no_secrets(self, response.content.decode())

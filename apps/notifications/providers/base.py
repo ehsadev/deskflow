@@ -29,15 +29,15 @@ class DeliveryOutcome:
     message_id: str = ""
 
     @classmethod
-    def sent(cls, detail: str = "", *, message_id: str = "") -> "DeliveryOutcome":
+    def sent(cls, detail: str = "", *, message_id: str = "") -> DeliveryOutcome:
         return cls(DeliveryStatus.SENT, detail=detail, message_id=message_id)
 
     @classmethod
-    def skipped(cls, detail: str) -> "DeliveryOutcome":
+    def skipped(cls, detail: str) -> DeliveryOutcome:
         return cls(DeliveryStatus.SKIPPED, detail=detail, retryable=False)
 
     @classmethod
-    def failed(cls, detail: str, *, retryable: bool = True) -> "DeliveryOutcome":
+    def failed(cls, detail: str, *, retryable: bool = True) -> DeliveryOutcome:
         return cls(DeliveryStatus.FAILED, detail=detail, retryable=retryable)
 
 

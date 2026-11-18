@@ -17,8 +17,8 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from apps.activity.services import add_comment
 from apps.accounts.models import User
+from apps.activity.services import add_comment
 from apps.notifications.models import Notification
 from apps.organizations.models import Membership, Organization
 from apps.projects.models import Project, ProjectMembership, ProjectRole
