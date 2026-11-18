@@ -3,17 +3,24 @@
 **Target design:** `docs/ACCESS_CONTROL_DESIGN.md`
 **Evidence:** `docs/ACCESS_CONTROL_AUDIT.md` (finding IDs `AC-nn` are used here)
 **Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`;
-plan reviewed at `25ea9ce6c461c0c31701e005ffb036c98cd062af`.
-**Document revision:** 7 — Phase 23.4.2 correction (the external-membership writer
-policy is reconciled with the approved creation paths: §5.6 and §9.7 distinguish
-the one authoritative transition writer from the three creation paths and the
-migration backfill, each creation path may produce `internal` only, and §9.7 now
-carries the normative writer manifest and the repository-wide inventory that
-replaces the "service file only" allowlist. Revision 6 remains in force: System
-Role templates are not assignable, the rollout gate is enforced by the service
-rather than `Model.clean()`, and activation requires the External Membership
-Readiness Gate in §9.8, for which the notification contract version is only a
-compatibility prerequisite).
+plan last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3),
+independently reviewed in Phase 23.5 and corrected in Phase 23.5.1.
+**Document revision:** 8 — Phase 23.5.1 correction (resolves the Phase 23.5 review
+findings for this plan: the `legacy_role` removals move into the migration history
+of each app that owns the field, the `ProjectTeam` backfill is complete and uses
+only historical models, the writer manifest states that no historical assignment
+is restored, `Invitation.accept` refuses an existing external membership instead
+of converting it, the `Notification` schema adds `audience` as a real field rather
+than renaming a field that does not exist, notification references have one
+authoritative resolution path, and no tenant transition rewrites a notification
+preference). Revision 7 remains in force: §5.6 and §9.7 distinguish the one
+authoritative transition writer from the three creation paths and the migration
+backfill, each creation path may produce `internal` only, and §9.7 carries the
+normative writer manifest and the repository-wide inventory. Revision 6 also
+stands: System Role templates are not assignable, the rollout gate is enforced by
+the service rather than `Model.clean()`, and activation requires the External
+Membership Readiness Gate in §9.8, for which the notification contract version is
+only a compatibility prerequisite.
 **Status:** plan only. No migration, model, service, template, or test below has
 been written.
 
@@ -73,9 +80,10 @@ enforcement), 4 → 7 (team before publish workflow only if publishing requires
 team-scoped validation — see OPEN-3), 5 → 7, 6 → 7 (a client must not be able to
 reach an endpoint that has no resolver yet).
 
-**Phase 7 is also the notification gate.** Phase 3 defines the transition and
-writes disabled preferences; it does not suppress pending external deliveries,
-because the delivery policy does not exist yet at that point. Phase 7 adds the
+**Phase 7 is also the notification gate.** Phase 3 defines the transition, the
+type/role writes and the assignment revocation; it does not suppress pending
+external deliveries, and it never touches the user's account-wide notification
+preferences, because the delivery policy does not exist yet at that point. Phase 7 adds the
 shared policy, the render-time check, the dispatch-time check and the pending
 delivery suppression call inside `convert_membership_type`. No external
 membership may be created or converted in an environment where Phase 7 is not
@@ -122,7 +130,7 @@ reversible migration, with no cycle:
 | **B** | *(existing)* `organizations/0001_initial` | Unchanged. `Organization`, `Membership.role` CharField + `membership_role_valid`, invitation. **No new FK.** | `accounts` |
 | **C** | `access/0002_role_organization` | `AddField(Role.organization, FK → organizations.Organization, null=True)`; adds `unique_role_key_per_organization`, `unique_system_role_key`, `role_template_is_system` | `organizations/0001` |
 | **D** | `organizations/0002_membership_organization_role_expand` | Adds nullable `organization_role` FK → `access.Role`, `membership_type`, `authorization_version`, `MembershipTransition`; renames `role` → `legacy_role` (nullable), drops `membership_role_valid` | `access/0002` |
-| **E** | `access/0003_seed_permissions`, `access/0004_seed_system_roles`, `organizations/0003_backfill_membership_role` | Catalog and system roles exist; membership rows mapped; `membership_type="internal"` for every existing row | `access/0002`, `organizations/0002` |
+| **E** | `access/0003_seed_permissions`, `access/0004_seed_system_roles`, `access/0005_provision_organization_roles`, `organizations/0003_backfill_membership_role` | Catalog and system role templates exist; one organization-owned instance of each role is provisioned per existing tenant; membership rows are mapped to those instances; `membership_type="internal"` for every existing row | `access/0004`, `organizations/0002` |
 | **F** | `organizations/0004_organization_role_enforce` | `AlterField(organization_role)` to the final nullability plus `CHECK membership_role_matches_type`; application reads/writes switch | `organizations/0003`, `access/0004` |
 
 ```mermaid
@@ -134,6 +142,7 @@ graph LR
     org2[organizations.0002 organization_role FK, membership_type, transition]
     acc3[access.0003 seed permissions]
     acc4[access.0004 seed system roles]
+    acc5[access.0005 provision organization role instances]
     org3[organizations.0003 backfill membership roles]
     org4[organizations.0004 enforce nullability + CHECK]
     teams1[teams.0001]
@@ -150,16 +159,18 @@ graph LR
     acc2 --> org2
     acc2 --> acc3
     acc3 --> acc4
+    acc4 --> acc5
+    org1 --> acc5
     org2 --> org3
-    acc4 --> org3
+    acc5 --> org3
     org3 --> org4
     org1 --> teams1
     teams1 --> proj1
     proj1 --> proj2
     proj2 --> proj3
-    acc4 --> proj4
+    acc5 --> proj4
     proj1 --> proj4
-    acc4 --> teams2
+    acc5 --> teams2
     teams1 --> teams2
     teams1 --> task2
     proj3 --> task2
@@ -185,6 +196,11 @@ graph LR
    `organization_role`/`membership_type`/`MembershipTransition`; `migrate access
    0001` drops the role tables. No reversal requires dropping the other app's
    tables.
+8. `access/0005_provision_organization_roles` runs **after** the templates exist
+   and after `organizations/0001`, and **before** `organizations/0003` and every
+   Phase 3 role FK: it is the step that makes each tenant's instance available, so
+   a backfill or assignment that ran earlier would have nothing assignable to
+   point at (design §5.2).
 
 **Alternative evaluated and rejected — put `Role` inside `apps/organizations`.**
 It removes the cycle structurally, because `Membership.organization_role` would
@@ -208,7 +224,7 @@ real row, protected from deletion by `PROTECT`.
 | `access` | `0002_role_organization` | `Role.organization` FK (null), partial unique constraints, system/custom CHECK |
 | `access` | `0003_seed_permissions` | `RunPython` loading `catalog.py` |
 | `access` | `0004_seed_system_roles` | `RunPython` creating system roles + role permissions |
-| `access` | `0005_drop_legacy_role_columns` *(Phase 8)* | remove `legacy_role` from the three membership tables |
+| `access` | `0005_provision_organization_roles` | `RunPython` creating one organization-owned instance of each system role per existing organization |
 | `projects` | `0002_projectteam` | `ProjectTeam` + unique constraint |
 | `projects` | `0003_backfill_projectteam` | `RunPython`, forward + reverse |
 | `projects` | `0004_membership_role_fk` | expand → backfill → enforce for `ProjectMembership.role`, plus `is_active` |
@@ -233,7 +249,25 @@ existing row with `status="skipped"` and a fixed reason code in `last_error`;
 so Phase 7 changes code only. `Notification.url` is already `blank=True`, and new
 rows leave it empty because the route is derived from the resolved object at
 render time (design §10.2e).
-| `projects` | `0005_drop_project_team` *(Phase 8)* | remove `Project.team` |
+
+The Phase 8 removals are **one migration per field, in the app that owns the
+field**. A migration in `access` cannot drop a column that another app's model
+declares, so `access` has no Phase 8 migration at all:
+
+| App | Migration | Removes | Owning model |
+|---|---|---|---|
+| `organizations` | `0005_drop_membership_legacy_role` | `Membership.legacy_role` | `apps/organizations/models.py` |
+| `projects` | `0005_drop_membership_legacy_role` | `ProjectMembership.legacy_role` | `apps/projects/models.py` |
+| `projects` | `0006_drop_project_team` | `Project.team` | `apps/projects/models.py` |
+| `teams` | `0003_drop_membership_legacy_role` | `TeamMembership.legacy_role` | `apps/teams/models.py` |
+
+Each is separate so it can be applied, reviewed and reversed on its own, and each
+depends on its app's highest Phase 3–5 migration (`organizations/0004`,
+`projects/0004`, `teams/0002`). The numbers assume the migration history at the
+baseline revision, where every one of these apps has exactly `0001_initial` plus
+the migrations this plan adds; if another change lands first, the numbers shift
+and the dependencies follow the real graph — `makemigrations --check` is the
+acceptance test, not the proposed filename.
 
 The pre-existing graph is `accounts → organizations → teams → projects → tasks →
 activity`; `notifications` depends on `accounts`, `organizations`, `tasks`.
@@ -429,22 +463,53 @@ No `created_by` (design §5.8). `Project.team` is **not** modified in this phase
 ### 4.2 Backfill (`projects/0003_backfill_projectteam`)
 
 ```python
+import logging
+
+logger = logging.getLogger("deskflow.migrations.projects")
+CHUNK = 500
+
+
 def forwards(apps, schema_editor):
+    Team = apps.get_model("teams", "Team")
     Project = apps.get_model("projects", "Project")
     ProjectTeam = apps.get_model("projects", "ProjectTeam")
-    rows = Project.objects.filter(team__isnull=False).values_list(
-        "id", "team_id", "organization_id"
+
+    # Historical models only: no runtime application model is imported into a
+    # migration, and no model instance is held across the loop.
+    team_org = {}
+    for team_id, organization_id in Team.objects.values_list(
+        "id", "organization_id"
+    ).iterator(chunk_size=CHUNK):
+        team_org[team_id] = organization_id
+
+    rows = (
+        Project.objects.filter(team__isnull=False)
+        .values_list("id", "team_id", "organization_id")
+        .order_by("id")
+        .iterator(chunk_size=CHUNK)
     )
-    for project_id, team_id, organization_id in rows.iterator(chunk_size=500):
-        # Cross-organization rows are impossible via the form and clean(), but
-        # a historical admin write could exist. Do not silently keep them.
-        team_org = Team.objects.values_list("organization_id", flat=True).get(
-            pk=team_id
-        )
-        if team_org != organization_id:
-            record_problem(project_id, team_id)
+    skipped = 0
+    created = 0
+    for project_id, team_id, organization_id in rows:
+        # Cross-organization rows are impossible through the form and clean(),
+        # but a historical admin write could exist. Skip and report; never repair.
+        if team_org.get(team_id) != organization_id:
+            skipped += 1
+            logger.warning(
+                "projectteam_backfill_cross_organization "
+                "project_id=%s team_id=%s project_organization_id=%s",
+                project_id,
+                team_id,
+                organization_id,
+            )
             continue
-        ProjectTeam.objects.get_or_create(project_id=project_id, team_id=team_id)
+        _, was_created = ProjectTeam.objects.get_or_create(
+            project_id=project_id, team_id=team_id
+        )
+        created += int(was_created)
+    logger.info(
+        "projectteam_backfill_done created=%s skipped=%s", created, skipped
+    )
 ```
 
 Rules:
@@ -453,8 +518,14 @@ Rules:
   given a team (they are reconciliation candidates in Phase 4).
 - A project whose team belongs to another organization is **skipped and
   reported**, not repaired: the safe resolution is a human decision. The report
-  is written to stdout and to a `ProjectTeamBackfillProblem` log line; the
-  migration does not fail, so it cannot block a release on pre-existing bad data.
+  is the migration module's Python logger (`deskflow.migrations.projects`), one
+  `WARNING` per skipped row carrying exactly the project id, the team id and the
+  project's organization id — no email, name, title or any other tenant data —
+  plus one `INFO` line with the created and skipped counts. It is not written to
+  stdout directly, creates no log model, and adds no table. The migration does
+  not fail on these rows, so it cannot block a release on pre-existing bad data;
+  the operator copies the warnings into the release notes and Phase 4
+  reconciliation owns the follow-up.
 - `get_or_create` makes a re-run harmless.
 - Reverse: `ProjectTeam.objects.filter(project_id__in=...).delete()` for rows
   whose project still has the same `team_id`, which restores the pre-phase state
@@ -681,12 +752,25 @@ calls in the body below touch assignment flags, never `membership_type`. The
 rollout guard is called on the transition path, which is what makes it a
 boundary rather than a convention.
 
-`Invitation.accept` uses `get_or_create`, so it doubles as a reactivation path.
-It may reactivate an existing **internal** membership; if the existing row is
-external, acceptance must not flip it. That case goes through
-`convert_membership_type`, because otherwise an unauthenticated invitation token
-would be a second path that changes an existing type without the guard, the
-assignment rules or a `MembershipTransition` row.
+`Invitation.accept` uses `get_or_create` today, so it doubles as a reactivation
+path (`apps/organizations/models.py:271`). The contract after Phase 3 is exact:
+
+| Existing row for (organization, user) | Behaviour |
+|---|---|
+| none | create an `internal` membership through the approved creation path, with the invitation's role resolved by `resolve_assignable_role(..., scope_type="organization")` and checked by `require_grantable` (design §7.4) |
+| internal, inactive | reactivate it and apply the invitation's role, exactly as today; the type stays `internal` |
+| internal, active | idempotent success: the row is not modified and the invitation is consumed |
+| **external** (active or inactive) | **refuse** with the typed error `membership_external`; the membership, its `organization_role` and its `authorization_version` are unchanged, and the invitation is **not** consumed (`accepted_at` stays `NULL`, so it remains actionable or can be revoked) |
+
+Refusal rather than conversion is deliberate. Acceptance is reachable with an
+invitation token by a user who holds no organization authority, so converting
+there would let a token holder trigger a type transition without
+`organization.manage_members`, without `require_grantable`, without the rollout
+guard running after authorization, and without a `MembershipTransition` row.
+`Invitation.accept` is therefore never a transition writer, and holding a token
+never confers the authority of `organization.manage_members`. The operator either
+converts the membership through `convert_membership_type` and re-invites, or the
+invitation is revoked through the existing `revoked_at` path.
 
 ```
 convert_membership_type(*, membership, new_type, actor, reason, organization_role=None)
@@ -734,7 +818,9 @@ def convert_membership_type(
         )
         # resolve_assignable_role rejects None, a global template, a role from
         # another organization, a project/team-scoped role and an inactive role.
-        require_grantable(actor, granted_role, organization=m.organization)  # §7.4
+        # design §7.4: every permission in the role must already be in the
+        # actor's ORG_PERMS (rule-3 subset); no role name or rank is consulted.
+        require_grantable(actor, granted_role, organization=m.organization)
 
     # Everything above validates; every write is below. A rejected call rolls back
     # without deactivating an assignment or clearing a role.
@@ -758,7 +844,9 @@ def convert_membership_type(
 
     m.membership_type = new_type
     m.organization_role = granted_role  # NULL when converting to external
-    m.authorization_version += 1
+    # Database-side increment: two concurrent conversions cannot write the same
+    # value, and the counter commits with the transition row (design §9.5).
+    m.authorization_version = F("authorization_version") + 1
     m.save(
         update_fields=[
             "membership_type",
@@ -767,8 +855,11 @@ def convert_membership_type(
             "updated_at",
         ]
     )
-    if new_type == "external":
-        disable_internal_notification_preferences(m.user, m.organization)  # §9.3
+    m.refresh_from_db(fields=["authorization_version"])
+    # No NotificationPreference write: preferences are account-wide consent and
+    # no tenant transition mutates them (design §10.2g). Phase 7 adds
+    # suppress_pending_deliveries(m.user, m.organization) to this transaction
+    # when the delivery policy exists (§9.3).
     MembershipTransition.objects.create(
         membership=m,
         organization=m.organization,
@@ -814,10 +905,14 @@ Rules encoded above, each with a test:
 - the transition row is written in the same transaction, with `granted_role`
   populated only for external → internal, so an audit row cannot be missing for
   a successful change;
-- internal notification preferences are disabled **only** when converting to
-  external, and are not re-enabled on the way back (§9.3);
-- `authorization_version` invalidates sessions; the middleware compares the
-  session copy with the row on every request (design §9.5 step 8).
+- no `NotificationPreference` row is written in either direction: preferences are
+  account-wide consent, so a tenant transition must not change the person's
+  notification behaviour in another organization (design §10.2g). Phase 7 adds
+  pending-delivery suppression to this transaction, and only that (§9.3);
+- `authorization_version` invalidates the session entry for **this organization
+  only**; the middleware compares the per-organization session value with the row
+  on every request, a missing entry is a mismatch, and neither a switch nor a
+  notification may refresh it (design §9.5).
 
 Existing owner invitations (`Invitation.role="owner"`) are revoked by the Phase 3
 data step described in §5.1, so no conversion can be triggered from an
@@ -835,6 +930,20 @@ invitation acceptance.
 - `TeamMembership` for an external member is rejected.
 - `Invitation.accept` with `role="owner"` is rejected; existing owner
   invitations are revoked by the migration's data step.
+- `Invitation.accept` for a user whose membership is already `external` raises
+  `membership_external`, leaves the membership, its `organization_role` and its
+  `authorization_version` untouched, and leaves `accepted_at` `NULL` so the
+  invitation is still actionable or revocable — it is not a transition writer and
+  it grants no `organization.manage_members` authority.
+- `require_grantable` rejects a role containing any permission the actor lacks
+  (`grant_not_permitted`), whatever the role's `key`, `name` or `is_system`, and
+  accepts a custom clone whose permission rows the actor holds. A rejected
+  conversion leaves the membership, its role, every assignment and the
+  `MembershipTransition` count unchanged.
+- Session invalidation is per organization: a conversion increments only that
+  membership's `authorization_version`, the stored entry for that organization
+  then mismatches, another organization's entry still matches, and a missing or
+  non-integer entry is treated as a mismatch rather than repaired.
 - Custom role from another organization is rejected on assignment
   (`clean()` + service).
 - Internal → external conversion deactivates every project and team assignment,
@@ -874,10 +983,11 @@ invitation acceptance.
 - A same-type call by an authorized actor writes nothing: no transition row, no
   `authorization_version` change, no assignment change. The same call by an
   actor without `organization.manage_members` is rejected, not silently ignored.
-- Internal → external writes disabled notification preferences for internal
-  event types but deletes or deactivates no `PushSubscription`, `TelegramLink`
-  or `WhatsAppLink` row; external → internal neither re-enables preferences nor
-  recreates a subscription.
+- Neither conversion direction writes a `NotificationPreference` row, and both
+  leave every `PushSubscription`, `TelegramLink` and `WhatsAppLink` row in place;
+  assert the preference rows are identical before and after, and that an external
+  membership in one organization does not suppress an authorized notification for
+  the same user in another.
 - An external member's `project_lead` assignment is rejected by the allowlist.
 
 ### 5.8 Acceptance criteria
@@ -1088,16 +1198,28 @@ Index(fields=["visibility", "published_at"], name="task_visibility_idx")
 `notifications/0003_audience_and_reference` — the schema half of design §10.2:
 
 ```python
-membership_type_at_delivery -> renamed audience = CharField("internal"|"client", default="internal")
-object_type = CharField(max_length=32, blank=True)   # "task" | "ticket" | ""
+# AddField, not RenameField. `membership_type_at_delivery` does not exist in the
+# tree at the baseline revision, so there is nothing to rename and no legacy
+# field is invented here.
+audience = CharField(max_length=16, choices=["internal", "client"], default="internal")
+object_type = CharField(max_length=32, blank=True)   # "task" | "ticket" | "comment" | ""
 object_id   = UUIDField(null=True, blank=True)
 payload_safe = BooleanField(default=True)            # new rows are safe by construction
 ```
 
-`payload_safe=True` is the default **for new rows only**; the Phase 7 data
-migration in §9.3 sets it to `False` for every row that already exists, because
-those rows contain internal text in `title`/`body`. No existing column is
-dropped in this phase.
+`audience` is added with `default="internal"` so the `NOT NULL` column can be
+added to a populated table without a rewrite prompt; the default is a placeholder
+for the schema step, **not** a claim about existing rows, and §9.3 overwrites it
+for every pre-existing row in the same release. `payload_safe=True` is likewise
+the default for new rows only, and the Phase 7 data migration sets it to `False`
+for every row that already exists, because those rows contain internal text in
+`title`/`body`. No existing column is dropped or renamed in this phase.
+
+`Notification.task` and `Notification.ticket` already exist (nullable, `CASCADE`)
+and are **not** touched by this migration: they become lifecycle references only,
+while `object_type` + `object_id` are the authoritative reference for
+authorization, rendering and link derivation (design §10.2d). The backfill in
+§9.3 derives the generic reference from whichever FK is set.
 
 `notifications/0004_legacy_payload_flags` runs in Phase 7 (§9.3), not here: it
 needs the resolver to decide `audience`, and the resolver does not exist until
@@ -1259,6 +1381,24 @@ Per the audit's missing-coverage list, items 1–4 and 8, plus:
   per-row queries. Update the exact counts **only** if the new count is constant
   at every data shape, with the reason recorded.
 
+Tenant and admission regressions (design §8.3, §12). Each is asserted on the list
+queryset **and** on the detail path, because they are separate code:
+
+- An administrator of Organization A cannot read a Task whose `organization_id`
+  is Organization B — not in the list, not by UUID, not while holding
+  `organization.access_all_projects` in A.
+- A user with an active `TeamMembership` and no `ProjectMembership` gains no
+  access to that team's project or its tasks, even though `ProjectTeam` connects
+  them.
+- A `ProjectMembership` holder reads the project and its tasks with no
+  `TeamMembership` at all, including for a project that has no connected team.
+- `organization.access_all_projects` admits only inside the active organization:
+  the same user is denied in a second tenant where they lack the grant, and
+  switching back restores the original access with no session repair.
+- A stale, missing or non-integer session `authorization_version` entry denies
+  that organization and nothing else; it is never repaired by copying the current
+  database value into the session.
+
 ### 8.6 Acceptance criteria
 
 - Shadow-mode review complete: every denial is classified; unexpected denials are
@@ -1360,11 +1500,19 @@ below describes existing behaviour.
   keeps the existing `safe_redirect_target` and active-membership checks. A
   same-origin URL is not accepted as authorization for its destination.
 - `notifications/0004_legacy_payload_flags` sets `audience` from the recipient's
-  `membership_type` and `payload_safe=False` for every pre-existing row, and
+  `membership_type`, `payload_safe=False` for every pre-existing row, and derives
+  `object_type`/`object_id` **from** the existing `task` or `ticket` FK, and
   rewrites **no** text. A guessed sanitizer would either destroy the audit trail
   or leave the leak; the render-time rule handles both without inventing content.
   A row with `payload_safe=False`, a null reference, an unknown `object_type` or
   an unknown `audience` renders the fallback.
+- The backfill reports, and does not guess: a row with both `task` and `ticket`
+  set, or with neither set and no derivable reference, is logged with its id and
+  left `object_type=""`, so it renders the fallback. It never picks one of two
+  conflicting legacy references.
+- `Notification.task`/`ticket` are not read as an authorization fallback. A row
+  whose generic reference disagrees with the legacy FK is a corrupted row and
+  renders the fallback, not the FK's object (design §10.2d).
 
 **Dispatch-time (design §10.2f).**
 
@@ -1391,12 +1539,13 @@ below describes existing behaviour.
   in the same transaction as the type change. It marks `PENDING` external rows
   `SKIPPED`; it does not delete a `Notification`, a `PushSubscription`, a
   `TelegramLink` or a `WhatsAppLink`.
-- It still writes disabled `NotificationPreference` rows for internal event types
-  on every channel. That write is consent bookkeeping, not the security control: a
-  preference can be re-enabled, and the dispatch check is what refuses an
-  unauthorized send.
-- External → internal re-enables nothing, recreates no subscription and restores
-  no preference. Old suppressed rows stay suppressed.
+- It writes **no** `NotificationPreference` row in either direction. The model is
+  account-wide (`user`, `channel`, `event_type`, `is_enabled`; unique on that
+  triple, no organization column), so a tenant transition that toggled it would
+  change the same person's notifications in an unrelated organization. Consent
+  stays exactly as the user set it (design §10.2g).
+- External → internal re-enables nothing, recreates no subscription and touches no
+  preference. Old suppressed rows stay suppressed.
 - Proactive suppression is an optimisation on top of the mandatory dispatch
   check, never a replacement for it. A delivery created after the conversion is
   refused at creation time; one already `PENDING` is refused at dispatch time
@@ -1500,7 +1649,13 @@ satisfied by the preference write):
   guarantee: revocation before the check suppresses, revocation after provider
   acceptance does not claim recall.
 - External → internal restores no project assignment, no team assignment and no
-  notification preference, and does not recreate a subscription.
+  notification preference, and does not recreate a subscription. Assert that
+  `NotificationPreference` rows are identical before and after **both** conversion
+  directions, and that an external membership in one organization does not
+  suppress an otherwise authorized notification for the same user in another.
+- A notification whose `object_type`/`object_id` disagrees with its `task` or
+  `ticket` FK renders the fallback, and the open path never redirects to the FK's
+  object.
 
 ### 9.5 Acceptance criteria
 
@@ -1557,10 +1712,14 @@ is the literal `"enabled"`; a missing attribute, `None`, `""`, `True`, `1`,
 `"true"`, `"yes"` or a list is disabled, logged once at error level and never
 raised. The accessor is
 `apps/organizations/rollout.py::external_membership_enabled()`, and it also
-requires `apps.notifications.audience.NOTIFICATION_CONTRACT_VERSION` to equal
-`EXPECTED_NOTIFICATION_CONTRACT`, so an environment running pre-Phase-7
-notification code stays disabled even when the setting says otherwise. That
-comparison is a **compatibility precondition only**: it is not a readiness
+requires `apps.notifications.audience.NOTIFICATION_CONTRACT_VERSION` (the producer
+value, owned by the notification code) to equal
+`apps.organizations.rollout.EXPECTED_NOTIFICATION_CONTRACT` (the consumer value,
+a literal written in `rollout.py` and not imported from the producer), so an
+environment running pre-Phase-7 notification code stays disabled even when the
+setting says otherwise. A missing module, a failed import, a missing or
+non-integer value and a mismatch all read as disabled. That comparison is a
+**compatibility precondition only**: it is not a readiness
 certificate and never authorizes activation by itself (§9.8). The accessor is a
 function, not an import-time constant, so a settings override takes effect on the
 next call and a test can exercise both states without a restart.
@@ -1583,10 +1742,10 @@ planned rather than assigned a line number.
 
 | # | Category | Approved operation | Creates / transitions | Permitted type | Guard or service requirement | Source location | Migration-only |
 |---|---|---|---|---|---|---|---|
-| 1 | Authoritative transition | `convert_membership_type` | transitions an existing membership | `internal → external`, `external → internal` | authorization, same-type no-op, `require_external_rollout()` before the first write, assignment revocation/restoration, `authorization_version` bump, one `MembershipTransition` row, one transaction | `apps/organizations/services.py` (planned; design §9.5) | no |
+| 1 | Authoritative transition | `convert_membership_type` | transitions an existing membership | `internal → external`, `external → internal` | authorization, same-type no-op, `require_external_rollout()` before the first write, assignment revocation in both directions with **no** historical assignment restored, `authorization_version` bump, one `MembershipTransition` row, one transaction | `apps/organizations/services.py` (planned; design §9.5) | no |
 | 2 | Approved creation | `create_organization` initial owner membership | creates | `internal` only | literal value, not a caller argument; organization role is active, organization-scoped and tenant-owned (§5.2) | `apps/organizations/services.py:34` | no |
 | 3 | Approved creation | `add_or_invite_member` direct add | creates | `internal` only | literal value; role resolved by `resolve_assignable_role`; no external keyword, form field or request value | `apps/organizations/services.py:89` | no |
-| 4 | Approved creation | `Invitation.accept` | creates or reactivates | `internal` only | literal value, never read from the invitation, the form or the request; an existing external row must go through writer 1, not be flipped here | `apps/organizations/models.py:271` | no |
+| 4 | Approved creation | `Invitation.accept` | creates or reactivates | `internal` only | literal value, never read from the invitation, the form or the request; an existing external row is refused with `membership_external`, not flipped and not converted here — writer 1 is the only way | `apps/organizations/models.py:271` | no |
 | 5 | Migration | `organizations/0003_backfill_membership_role` | assigns the column to every existing row | `internal` only | one-time backfill; not application code and not callable from a request, command or script | planned file, §5.2 | yes |
 
 Invitation *creation* (`add_or_invite_member`'s invitation branch) writes an
@@ -1707,7 +1866,7 @@ preference write:
 | 2 | Setting is `True`, `1`, `"true"`, `"yes"`, `""`, `None` or a list | disabled, one error log, no exception |
 | 3 | Setting `"enabled"` with a `NOTIFICATION_CONTRACT_VERSION` mismatch | disabled; conversion raises |
 | 4 | `convert_membership_type(new_type="external")` with the gate closed | `ExternalMembershipDisabled`; type, role, assignments and `MembershipTransition` count unchanged |
-| 5 | `Invitation.accept` and invitation creation | always `membership_type="internal"`; no invitation field can express external; an existing external row is not flipped by acceptance but sent through the transition service |
+| 5 | `Invitation.accept` and invitation creation | always `membership_type="internal"`; no invitation field can express external; an existing external row raises `membership_external` with the membership, its role and `authorization_version` unchanged and `accepted_at` still `NULL` |
 | 6 | Admin change form with `external` while closed | the field is read-only, so no type can be submitted; an explicit `Membership.full_clean()` raises `ValidationError` and saves nothing |
 | 7 | API write carrying `membership_type` | rejected or ignored as read-only; no type change |
 | 8 | Management command attempting a conversion | same service path, same refusal; no alternate transition writer exists |
@@ -1724,8 +1883,9 @@ preference write:
 | 19 | Any creation path offered a caller-controlled external type | rejected or not expressible; no `external` membership is produced |
 | 20 | A path other than `convert_membership_type` attempting to change an existing type | not supported; the inventory flags it, and no approved writer performs it |
 | 21 | Approved paths after the allowlist correction | owner creation, direct add, invitation acceptance and conversion all still function, and each appears in the manifest with its source location |
+| 22 | `Invitation.accept` where an external membership already exists | typed `membership_external`; no type change, no role change, no `authorization_version` change, invitation still actionable; the case is reported, and the operator must use the transition service |
 
-Rows 14–16 and 19–21 test the control that will exist — a static manifest with a
+Rows 14–16 and 19–22 test the control that will exist — a static manifest with a
 review rule and a writer inventory — rather than a trap that does not: no test
 asserts that `save()` or `objects.create()` raises for an unapproved `external`,
 because Django does not call `clean()` and such an assertion would be false. Rows
@@ -1820,16 +1980,23 @@ rollback.
 
 | Removal | Migration | Precondition |
 |---|---|---|
-| `Membership.legacy_role`, `ProjectMembership.legacy_role`, `TeamMembership.legacy_role` | `access/0005_drop_legacy_role_columns` (operations applied to the three owning apps) | `ACCESS_ROLE_DUAL_WRITE=False` for one full cycle; no code reads `legacy_role` |
+| `Membership.legacy_role` | `organizations/0005_drop_membership_legacy_role` | `ACCESS_ROLE_DUAL_WRITE=False` for one full cycle; no code reads `legacy_role` |
+| `ProjectMembership.legacy_role` | `projects/0005_drop_membership_legacy_role` | same cycle; `projects/0004` applied |
+| `TeamMembership.legacy_role` | `teams/0003_drop_membership_legacy_role` | same cycle; `teams/0002` applied |
 | Old CHECK constraints `membership_role_valid`, `team_membership_role_valid` | same | already dropped for membership in Phase 3; teams in Phase 3 |
 | `ROLE_RANK`, `role_at_least`, `roles_at_least`, `role_required` | code only | no call sites remain |
-| `Project.team` | `projects/0005_drop_project_team` | `ProjectTeam` backfill verified; no code reads `Project.team`; template updated |
+| `Project.team` | `projects/0006_drop_project_team` | `ProjectTeam` backfill verified; no code reads `Project.team`; template updated |
 | `Membership.can_manage_members` | code + template | no template uses it |
 | `TaskTeamBackfillLog` | `tasks/0007_drop_backfill_log` | reconciliation complete; `tasks/0006` applied |
 | `Invitation.role` string | optional later migration | Phase 3 mapping stable for one cycle |
 
-Each removal is a separate migration so a partial failure leaves a reviewable
-state. **No `DROP` is combined with a behaviour change.**
+Each removal is a separate migration, in the app that owns the field, so a partial
+failure leaves a reviewable state. **No `DROP` is combined with a behaviour
+change.** A migration in `access` cannot drop a column declared by
+`organizations`, `projects` or `teams`, so `access` carries no Phase 8 migration;
+the four removals depend on their own app's latest migration (`organizations/0004`,
+`projects/0004`, `teams/0002`), keep the expand-contract order within that app, and
+must leave `makemigrations --check` reporting no pending change after each step.
 
 ### 10.2 Admin review (AC-13)
 
@@ -1851,7 +2018,10 @@ attribution or historical rewriting.
 ### 10.4 Rollback
 
 After this phase there is no reverse migration for the dropped columns. Recovery
-is a database restore from the Phase 0 backup plus a code revert. This is
+is a database restore from the Phase 0 backup plus a code revert. Each of the four
+removals is independent, so a failure in one leaves the others applicable and
+diagnosable; no migration spans two apps, and the release notes record which of
+the four were applied. This is
 acceptable **only because** the columns are dead for a full cycle first; it is
 recorded explicitly so the release is not mistaken for a reversible one.
 
@@ -1911,7 +2081,7 @@ endpoint keeps its server-side check.
 | 5 | publication CHECKs, backfill all-internal, defaults | suite |
 | 6 | audit AC-21 items 1–4, 8, 9–11, 14–15, 19–20; HTML/API parity; permission-without-admission and admission-without-permission denials; query counts; external denial sweep; `report_missing_project_access` | full suite, `test_query_counts`, `test_dashboard`, `test_team_permissions`, `test_api` |
 | 7 | publish/unpublish permissions and audit rows (including denial for the seeded `project_lead`), client serializer key set, comment publication, creation-time refusal for external recipients, payload field-set assertions for the stored row and each provider payload, render-time fallback (`payload_safe`, revoked assignment, unpublish, unknown reference), dispatch-time suppression and provider-call assertions per channel, retry re-check, transition-time pending-delivery suppression, admin read-only, the external rollout gate table in §9.7 (default disabled, malformed value, contract mismatch, every write path refused, external → internal allowed, deactivation command), and the writer-inventory checks of §9.7 rows 14–16 | full suite + `test_notifications` |
-| 8 | removals leave no dangling references; admin forms validate; docs commands verified | full suite + `test_admin_ops` |
+| 8 | each removal lives in the app that owns the field and leaves no dangling reference; `makemigrations --check` reports no pending change; admin forms validate; docs commands verified | full suite + `test_admin_ops` |
 
 Test-execution rules for the implementation phases: run the focused module
 first, then the full PostgreSQL suite once per phase; use `--noinput`; verify
@@ -1962,13 +2132,14 @@ the change is called out in the release notes.
     `organization.access_all_projects`/`access_all_teams` plus the action
     permissions, removable by editing a role, and bounded by the tenant check.
 18. A membership converted internal → external has no remaining internal
-    permission, no team assignment, no internal project role, disabled internal
-    notification preferences, no eligible pending external delivery, and one
-    `MembershipTransition` row naming the actor, the reason, `granted_role=NULL`
-    and every revoked assignment. The reverse conversion requires an explicit,
-    validated role — an active, organization-scoped role owned by the same
-    organization, whether a seeded instance or a custom role — and restores no
-    assignment, subscription or notification preference.
+    permission, no team assignment, no internal project role, no eligible pending
+    external delivery, and one `MembershipTransition` row naming the actor, the
+    reason, `granted_role=NULL` and every revoked assignment. The reverse
+    conversion requires an explicit, validated role — an active,
+    organization-scoped role owned by the same organization, whether a seeded
+    instance or a custom role — and restores no assignment or subscription.
+    Neither direction writes a `NotificationPreference` row: the table is
+    account-wide and identical before and after (design §10.2g).
 19. Outbound notification payloads (in-app, Web Push, Telegram, WhatsApp) carry
     no task title, project name, priority, comment excerpt or `Activity.metadata`,
     and a notification whose target is no longer readable renders through the

@@ -1,21 +1,31 @@
 # Access control audit
 
-**Document revision:** 7 — Phase 23.4.2 correction. AC-25 no longer says
-`convert_membership_type` is the only Membership writer; it separates the one
+**Document revision:** 8 — Phase 23.5.1 correction. AC-22 and AC-23 no longer
+claim that a membership transition disables notification preferences: the
+`NotificationPreference` model is account-wide (`user`, `channel`, `event_type`,
+`is_enabled`; no organization FK), so a tenant transition that rewrote it would
+change the same person's notifications in an unrelated organization, and the
+dispatch-time check is the control instead. AC-22 also names the single
+grantability predicate and the refusal of an existing external membership by
+`Invitation.accept`. Revision 7 remains in force: AC-25 separates the one
 authoritative transition writer from the approved creation paths
 (`create_organization`, `add_or_invite_member`, `Invitation.accept`), which may
-produce `internal` only, and it defers the manifest and repository-wide inventory
-to migration plan §9.7. The guarantee is stated as a supported-path guarantee,
-not as technical impossibility. Revision 6 corrections remain: AC-24 records that
-a nullable `Role.organization` cannot by itself distinguish a template from a
-grant, so `organization_id IS NULL` must never be admitted by a resolver; AC-25
-rests enforcement on an authoritative service, a prohibition on direct and bulk
-writes, defensive-only model validation and a readiness gate rather than a
-constant comparison; AC-22 states the single assignability predicate. The code
-evidence is unchanged — this revision corrects what the remediation may claim,
-not what the code does.
+produce `internal` only, and defers the manifest and repository-wide inventory to
+migration plan §9.7; the guarantee is a supported-path guarantee, not technical
+impossibility. Revision 6 corrections also remain: AC-24 records that a nullable
+`Role.organization` cannot by itself distinguish a template from a grant, so
+`organization_id IS NULL` must never be admitted by a resolver; AC-25 rests
+enforcement on an authoritative service, a prohibition on direct and bulk writes,
+defensive-only model validation and a readiness gate rather than a constant
+comparison; AC-22 states the single assignability predicate. The code evidence is
+unchanged — these revisions correct what the remediation may claim, not what the
+code does.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`
 **Audit date:** 2026-11-17
+**Review history:** documents reviewed at
+`e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3) and independently
+reviewed in Phase 23.5; corrected in Phase 23.5.1 without re-reading the source,
+so every code citation below still refers to `d87b4f2`.
 **Method:** static inspection of the working tree at the revision above.
 **Tests executed during this audit:** none. No migrations were run, no server
 was started, and no browser surface was exercised. Every behavioural statement
@@ -1021,14 +1031,17 @@ produce `internal` only (AC-25):
 `convert_membership_type(*, membership, new_type, actor, reason,
 organization_role=None)`. Internal → external rejects a supplied role, clears
 `organization_role`, deactivates every project and team assignment (recording the
-ids), increments `authorization_version`, writes disabled internal-event
-notification preferences, and suppresses the user's pending external deliveries.
+ids), increments `authorization_version`, and suppresses the user's pending
+external deliveries; it writes no notification preference.
 External → internal requires a role that is active, organization-scoped, and
-owned by the same organization — a seeded instance or a custom role. A global
-System Role template, a role from another organization, an inactive role and a
-project- or team-scoped role are all rejected by the same predicate that validates
-every assignment. It never restores a historical role, a project membership, a team
-membership or a disabled preference. An authorized same-type call is a no-op
+owned by the same organization — a seeded instance or a custom role — and
+`require_grantable` requires every permission in it to be one the actor already
+holds at organization scope, with no hard-coded list of "sensitive" codes. A
+global System Role template, a role from another organization, an inactive role
+and a project- or team-scoped role are all rejected by the same predicate that
+validates every assignment. It never restores a historical role, a project
+membership or a team membership, and it never reads or writes a
+`NotificationPreference` row. An authorized same-type call is a no-op
 with no transition row. Every check runs before the first write, so a rejected
 call changes nothing. Exactly one `MembershipTransition` row per real transition
 carries the actor, reason, previous/new type, revoked ids and `granted_role`.
@@ -1082,9 +1095,10 @@ deactivated or a preference disabled after the row was created is not consulted.
 
 **Risk.** Once membership types exist, a delivery created for an internal member
 can be dispatched after that person becomes an external Observer, or after their
-`ProjectMembership` is revoked, or after the referenced task is unpublished. The
-disabling of notification preferences during a conversion does not help: the
-row already exists, and the dispatcher does not read preferences anyway. The
+`ProjectMembership` is revoked, or after the referenced task is unpublished. No
+preference write would help: the row already exists, the dispatcher does not read
+preferences anyway, and a preference is account-wide consent rather than a tenant
+control (design §10.2g). The
 message that leaves the application contains the stored title, project name and
 comment excerpt, and it cannot be recalled.
 
@@ -1224,8 +1238,9 @@ may produce `internal` only and takes the value as a literal rather than a
 caller-supplied argument or request field: `create_organization` (initial owner,
 `apps/organizations/services.py:34`), `add_or_invite_member` (direct add,
 `apps/organizations/services.py:89`) and `Invitation.accept` (create or
-reactivate, `apps/organizations/models.py:271`, where an existing external row
-must be converted through the service, not flipped by acceptance). Phase 3's
+reactivate, `apps/organizations/models.py:271`, where an existing external row is
+refused with the typed error `membership_external` and is never flipped or
+converted by acceptance — the operator uses the transition service). Phase 3's
 backfill is the only other writer and is migration-only. `remove_member` and
 `MembershipRoleForm` write other fields and are not type writers.
 

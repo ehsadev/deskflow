@@ -1,17 +1,26 @@
 # Access control design
 
 **Status:** design only — nothing in this document is implemented.
-**Document revision:** 7 — Phase 23.4.2 correction (the Membership writer policy
-now separates the one authoritative transition writer from the approved creation
-paths that may produce `internal` only, adds an explicit writer manifest and the
-repository-wide inventory that proves it, and replaces absolute claims such as
-"`external` is unreachable" with the exact scope of the application-level
-guarantee). Revision 6 remains in force: the guard is enforced by a service rather
-than `Model.clean()`, the notification contract version is a compatibility
-prerequisite, and activation requires the External Membership Readiness Gate in
-migration plan §9.8.
+**Document revision:** 8 — Phase 23.5.1 correction (resolves the Phase 23.5 review
+findings F-01–F-14: the project-admission predicate and `task_visible` now carry
+an explicit tenant boundary first and never admit through a `TeamMembership`, the
+per-organization session `authorization_version` contract is defined, notification
+preferences are stated as account-wide consent that no tenant transition
+rewrites, the notification contract comparison has independently owned producer
+and consumer values, invitation acceptance refuses to convert an existing external
+membership, role grantability has one named predicate, and the `Notification`
+schema names one authoritative object reference). Revision 7 remains in force: the
+Membership policy separates one authoritative transition writer from the approved
+creation paths that may produce `internal` only, with an explicit writer manifest
+and the repository-wide inventory that proves it, and the guarantee is stated as a
+supported-path guarantee rather than technical impossibility. Revision 6 remains
+in force: the guard is enforced by a service rather than `Model.clean()`, the
+notification contract version is a compatibility prerequisite, and activation
+requires the External Membership Readiness Gate in migration plan §9.8.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2` (2026-11-17);
-documents reviewed at `25ea9ce6c461c0c31701e005ffb036c98cd062af`.
+documents last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde`
+(Phase 23.4.3), independently reviewed in Phase 23.5 and corrected in
+Phase 23.5.1. The code evidence is unchanged by those corrections.
 **Companion documents:** `ACCESS_CONTROL_AUDIT.md` (evidence for the current
 state) and `ACCESS_CONTROL_MIGRATION_PLAN.md` (how to get from here to there).
 
@@ -306,6 +315,11 @@ erDiagram
     }
 ```
 
+**One authoritative reference on `Notification`.** `object_type` + `object_id`
+decide authorization and rendering; the pre-existing `task` and `ticket` foreign
+keys are lifecycle references kept for their cascade behaviour and are never a
+second source of truth (§10.2d).
+
 ### 5.2 `Role`
 
 | Field | Type | Notes |
@@ -316,7 +330,7 @@ erDiagram
 | `name`, `description` | text | Editable for custom roles; fixed for system roles. |
 | `scope_type` | `organization` \| `project` \| `team` | Immutable after creation. |
 | `is_system` | bool | Provenance only: `True` for a template or a seeded instance, `False` for a custom role. Not client-settable, and never an authorization input on its own. |
-| `is_active` | bool | Deactivating stops new assignments; see §9. |
+| `is_active` | bool | Deactivating stops new assignments and revokes the role at read time; see §7.4 and §8.4. |
 
 **DECISION — nullable `organization` rather than a separate system-role table.**
 A second table would give every membership two nullable FKs and force every
@@ -502,7 +516,7 @@ carries one:
 |---|---|---|
 | `membership_type` | `internal` \| `external` | Default `internal`. Not a generic form field: changed only by `convert_membership_type` (§9.5). |
 | `organization_role` | FK → Role, **nullable** | `NULL` iff `membership_type = "external"`. Must be active, organization-scoped, and owned by this organization — a seeded instance or a custom role, never a global template (§5.2). |
-| `authorization_version` | int, default 0 | Incremented by a type transition; the session stores the value it was issued with, so a transition invalidates existing sessions for that user in that organization (§9.5). |
+| `authorization_version` | int, default 0 | Incremented by a type transition; the session stores one value per organization (`session["authorization_versions"][organization_id]`), so a transition invalidates existing sessions for that user in that organization and leaves other tenants' entries untouched (§9.5). |
 | `is_active` | bool | Unchanged. |
 
 **DECISION — the generic `role` field is not reused across scopes.** The
@@ -962,9 +976,57 @@ An actor may create, edit, deactivate, or assign a custom role only if:
 Rule 3 is the anti-escalation control that a permission-set model needs and a
 ranked model did not have. Without it, an organization admin could compose a
 role granting a capability they cannot exercise themselves, and hand it out.
-`organization.transfer_ownership` is additionally owner-only, enforced by
-`MembershipRoleForm.clean_role` today (`apps/organizations/forms.py:63-75`) and
-kept in the new service.
+
+**DECISION — one grantability predicate, `require_grantable`.** Granting an
+existing Organization Role through *any* path — `add_or_invite_member`,
+`Invitation.accept` or `convert_membership_type` — calls the same helper in
+`apps/access/services.py`:
+
+```
+require_grantable(actor, role, *, organization)          # raises ValidationError
+    role = resolve_assignable_role(role, organization=organization,
+                                   scope_type="organization")   # §5.2, five checks
+    if not set(role.permissions) <= ORG_PERMS(actor, organization):
+        raise ValidationError("grant_not_permitted")       # rule 3, no exceptions
+    # organization.transfer_ownership is an ordinary permission in that set and
+    # only `owner` holds it (§7.1), so rule 3 already makes it owner-only.
+```
+
+It never inspects `role.key`, `role.name`, `role.is_system` or a rank. A custom
+role with the same `RolePermission` rows is granting-equivalent to the seeded
+role of the same name, and a seeded role with a row removed is not (§5.2). There
+is no hard-coded list of "sensitive" permissions: `organization.manage_members`,
+`organization.manage_roles`, `organization.access_all_projects`,
+`organization.access_all_teams`, `visibility.publish` and
+`visibility.unpublish` are all covered by the same subset test, so an actor can
+never grant a role that reaches further than they do. A rejected grant writes
+nothing — no membership change, no assignment change, no `MembershipTransition`.
+
+**Four questions the contract keeps separate.**
+
+| Question | Answered by | Failure |
+|---|---|---|
+| May this actor perform this membership operation at all? | `organization.manage_members` in the active organization (§9.5 step 1) | `PermissionDenied`, no write |
+| Is the role itself assignable in this tenant? | `resolve_assignable_role` (§5.2): resolves, not a template, same tenant, `scope_type="organization"`, active | `ValidationError` with a fixed reason code, no write |
+| May this actor grant *this* role? | `require_grantable`: rule 3 subset over `ORG_PERMS` | `ValidationError("grant_not_permitted")`, no write |
+| Does the grant amplify privilege? | rules 2–3 above, evaluated on the role's permission set; `organization.transfer_ownership` is owner-only by the same test | `ValidationError`, no write |
+
+`organization.transfer_ownership` stays owner-only, and the existing
+`MembershipRoleForm.clean_role` check (`apps/organizations/forms.py:63-75`) is
+kept in the new service rather than replaced by a role-name comparison.
+
+**OPEN-7 — is `organization.manage_roles` independently required to grant a role
+in a membership operation?** The interim rule above requires
+`organization.manage_members` for the operation and rule 3 for the grant, and does
+**not** require `organization.manage_roles`, because `add_or_invite_member`
+already grants an Organization Role today through exactly that combination;
+requiring the extra permission only on the conversion path would make two paths
+that grant the same thing disagree. Both seeded administrative presets hold
+`organization.manage_roles` anyway (§7.1), so no approved behaviour changes either
+way. The unresolved part is a *custom* role holding `manage_members` without
+`manage_roles`. Recorded as OPEN-7 (§16); it must be answered before Phase 3
+ships the transition service, and the answer is one predicate, not a second code
+path.
 
 5. `organization.access_all_projects` and `organization.access_all_teams` are
    covered by rule 3 by construction: only holders may grant them, so a role
@@ -1021,6 +1083,12 @@ ADMITTED(P) := active ProjectMembership(P, U) exists
 ADMITTED(T) := active TeamMembership(T, U) exists
                OR "organization.access_all_teams" in ORG_PERMS
 ```
+
+`ADMITTED(P)` reads exactly two things: an active `ProjectMembership` row for this
+user and this project, or the `organization.access_all_projects` grant evaluated
+inside the active tenant. It never reads `ProjectTeam`, `Project.team`,
+`TeamMembership` or a team role: a connected team is an organizational fact about
+the project, not an admission path for a person (§5.8, §7.3).
 
 Consequences, all intended and all testable:
 
@@ -1118,16 +1186,38 @@ object.
 
 ```
 task_visible(ctx, task):
+    # 1. Tenant boundary. No membership, permission, publication or team
+    #    evaluation happens for an object outside the active organization.
+    if task.organization_id != ctx.O.pk:
+        return False
+    # 2. External audience: published client projection inside an admitted project.
     if ctx.M.membership_type == "external":
         return (task.visibility == "client"
                 and task.published_at is not None
                 and ADMITTED(task.project))
+    # 3. Organization-wide admission, as a permission row, inside this tenant.
     if "organization.access_all_projects" in ctx.org_perms:  # requirement 2.4,
         return task.visibility in {"internal", "project", "client"}  # as a row
+    # 4. Ordinary project admission: an active ProjectMembership only (§8.1).
     if ADMITTED(task.project):
-        return task.visibility in {"internal", "project"} or task.published_at
+        return task.visibility in {"internal", "project"} or task.published_at is not None
+    # 5. No tenant, no admission, no audience path left.
     return False
 ```
+
+Every branch, and what it may not do:
+
+| Branch | Applies to | Tenant boundary | Team membership may not apply |
+|---|---|---|---|
+| 1 | Every task, every membership type | Returns `False` **before** any other evaluation; a mismatch never reaches branch 2–4 | — |
+| 2 | External member | Only after branch 1; the project is admitted by `ProjectMembership` or by `access_all_projects`, both tenant-scoped | An external member holds no `TeamMembership` (§5.7), and one would grant nothing here |
+| 3 | Internal member holding the organization grant | The grant is in `ORG_PERMS`, which is computed for the active organization only | A team role contributes nothing to `ORG_PERMS` |
+| 4 | Internal member with a project row | `ADMITTED(P)` is the two-part predicate above; a linked team is not an input | A `TeamMembership` without a `ProjectMembership` leaves `ADMITTED(P)` false |
+| Unpublished task, branches 3–4 | Internal reader | Branch 3 admits every visibility; branch 4 admits only when `published_at` is set for `client` visibility | unchanged |
+
+Branch 1 is the only place a foreign object is decided, and it decides in one
+direction: `False`, with no 403/404 distinction visible to the caller (the detail
+layer raises `Http404`, so existence is not confirmed).
 
 The second arm is a **permission**, never `role.key in {"owner", "admin"}`. An
 organization that removes `organization.access_all_projects` from a custom
@@ -1259,7 +1349,7 @@ a `Role` or a role id.
 | Rule | `internal → external` | `external → internal` |
 |---|---|---|
 | `organization_role` argument | must be omitted or `None`; a supplied role is rejected | required; missing or `None` is rejected |
-| role validation | — | active; `scope_type="organization"`; owned by the membership's organization (a seeded instance or a custom role, never a global template — §5.2, `resolve_assignable_role`); grantable by the actor (§7.4) |
+| role validation | — | active; `scope_type="organization"`; owned by the membership's organization (a seeded instance or a custom role, never a global template — §5.2, `resolve_assignable_role`); grantable by the actor through `require_grantable` (§7.4) |
 | `Membership.organization_role` | cleared to `NULL` | set to the supplied role |
 | project assignments | every active row deactivated, ids recorded | every active row deactivated, never promoted |
 | team assignments | every active row deactivated, ids recorded | none created or restored |
@@ -1291,7 +1381,7 @@ same four shapes, so a grant that somehow exists cannot resolve to permissions.
 **Same type is a no-op.** Once the actor is authorized,
 `new_type == membership.membership_type` returns without writing anything: no
 `MembershipTransition`, no `authorization_version` bump, no assignment change and
-no notification-preference change. It is not an error (the call is idempotent
+no change to the user's account-wide notification preferences (§10.2g). It is not an error (the call is idempotent
 from an authorized caller's point of view), but it is not a transition and is
 not audited as one. Authorization comes first, so an unauthorized caller cannot
 use the no-op as a probe. A `new_type` outside the two values raises
@@ -1324,23 +1414,26 @@ call deactivates no assignment, clears no role and writes no transition row.
    if the operator explicitly adds them, one project at a time, with an
    `observer` (or other client-safe) role. There is no "convert my project
    memberships" shortcut and no default project.
-6. **Disable internal notifications and pending deliveries.** Increment
-   `authorization_version`, write disabled `NotificationPreference` rows for
-   every internal event type on every channel, and mark every `PENDING` external
+6. **Invalidate the session and suppress pending deliveries.** Increment
+   `authorization_version`, and mark every `PENDING` external
    `NotificationDelivery` for that user in that organization `SKIPPED` with the
-   reason code `membership_external` (§10.2g). `PushSubscription`, `TelegramLink`
-   and `WhatsAppLink` records are **kept**: they are transport identities, not
-   authorization. `Notification` rows are kept too and become unreadable through
-   the render-time policy (§10.2e). Proactive suppression is an optimisation, not
-   the guarantee: the dispatcher's own check (§10.2f) still runs for every
-   delivery, including one created after this transaction.
+   reason code `membership_external` (§10.2g). `NotificationPreference` rows are
+   **not** written: they are account-wide user consent, so a tenant transition
+   must not change the user's notification behaviour in another organization
+   (§10.2g). `PushSubscription`, `TelegramLink` and `WhatsAppLink` records are
+   **kept**: they are transport identities, not authorization. `Notification`
+   rows are kept too and become unreadable through the render-time policy
+   (§10.2e). Proactive suppression is an optimisation, not the guarantee: the
+   dispatcher's own check (§10.2f) still runs for every delivery, including one
+   created after this transaction.
 7. **Record.** Write the `MembershipTransition` row: actor, target user,
    organization, previous and new type, both revoked id lists, reason,
    timestamp, and `granted_role = NULL` (no role was granted).
 8. **Take effect.** The next request by the target fails the middleware's
-   `authorization_version` comparison and is treated as signed out for that
-   tenant; a fresh sign-in lands on the client project picker. No stale internal
-   permission survives, even with a session that was open before the transition.
+   per-organization `authorization_version` comparison (below) and is treated as
+   signed out **for that tenant only**; a fresh sign-in lands on the client
+   project picker. No stale internal permission survives, even with a session
+   that was open before the transition.
 
 **External → internal.** The reverse direction is not a restore:
 
@@ -1350,11 +1443,15 @@ call deactivates no assignment, clears no role and writes no transition row.
 2. **Require an explicit role.** `organization_role` must be supplied; it is
    never inferred from history. `resolve_assignable_role` (above) requires it to
    be active, organization-scoped, and owned by the same organization — a seeded
-   instance or a custom role, never a global template. Granting a role that contains
-   `organization.manage_members` or `organization.transfer_ownership` requires
-   the actor to hold it (§7.4). A role from another organization, an inactive
-   role, a project- or team-scoped role, or a role the actor may not grant is
-   rejected before any write.
+   instance or a custom role, never a global template — and `require_grantable`
+   (§7.4) requires every permission in it to be one the actor already holds at
+   organization scope. That single subset test is what keeps
+   `organization.manage_members`, `organization.manage_roles`,
+   `organization.access_all_projects`, `organization.access_all_teams`,
+   `visibility.*` and `organization.transfer_ownership` out of a role the actor
+   could not exercise themselves; there is no separate hard-coded pair. A role
+   from another organization, an inactive role, a project- or team-scoped role, a
+   global template, or a role the actor may not grant is rejected before any write.
 3. **Revoke the client assignments.** Every active `ProjectMembership` is
    **deactivated**, not promoted: an external `observer` row is not an internal
    role, and promoting it would carry a client-safe role into an internal
@@ -1362,10 +1459,10 @@ call deactivates no assignment, clears no role and writes no transition row.
    other.
 4. **Restore no team assignment.** A `TeamMembership` is added later only
    through `add_team_member`; a historical row is not reactivated.
-5. **Do not restore notification preferences.** The explicit opt-outs written by
-   the earlier internal → external conversion remain in force. The user turns
-   channels back on in notification preferences; nothing is re-enabled
-   silently (§10.2g).
+5. **Touch no notification preference.** Preferences are account-wide consent,
+   not a tenant artifact: neither direction of a conversion reads or writes a
+   `NotificationPreference` row, so the user's choices in every other
+   organization keep applying and nothing is silently re-enabled (§10.2g).
 6. **Set type and role together.** `membership_type = internal` and
    `organization_role = <supplied role>` in one `save()`, so the CHECK never sees
    an inconsistent pair.
@@ -1380,8 +1477,101 @@ call deactivates no assignment, clears no role and writes no transition row.
  cannot use a permission it held a moment earlier.
 
 **What is not attempted.** Delivered outbound messages are not recalled (§10.2f);
- `Activity` rows keep naming the user as a historical actor; no audit row is
- rewritten or deleted.
+`Activity` rows keep naming the user as a historical actor; no audit row is
+rewritten or deleted.
+
+**Session `authorization_version` contract.** The comparison is only meaningful if
+both sides are defined, and today neither is: `CurrentOrganizationMiddleware`
+(`apps/organizations/middleware.py:26-62`) stores a single
+`current_organization_id` and re-selects a membership on every request, and no
+version value exists anywhere in the session. Everything below is **new work**,
+not a description of the current middleware.
+
+*Representation.* One session key holds a mapping, because a user can hold several
+Organizations and each carries an independent version:
+
+```
+request.session["authorization_versions"] = {
+    "<organization uuid>": <int membership.authorization_version>,
+}
+```
+
+An organization id is present only for a tenant whose version was established by a
+trusted flow. An absent key is a mismatch; it is never treated as `0`, and a
+missing key is never created on read.
+
+*Establishment.* Exactly two places affect it:
+
+| Writer | When | What it writes |
+|---|---|---|
+| `establish_authorization_versions(session, user)` in `apps/organizations/session.py` (new), called from the login flow (`django.contrib.auth.login`, `apps/accounts/views.py`) and after a successful `Invitation.accept`, `create_organization` or any flow that signs the user in | the session is created or replaced | one entry per **active** membership read from the database at that moment |
+| `convert_membership_type` (§9.5) | a real transition | nothing in the session; it increments the database value, which is what makes the stored entry stale |
+
+Organization *selection* — the middleware's first-membership fallback and the
+switch view that writes `SESSION_KEY` (`apps/organizations/views.py:95,208`) —
+writes `current_organization_id` only. It must not create, copy or refresh an
+entry in `authorization_versions`, and switching is not a re-authentication.
+
+*Evaluation.* The middleware (and `resolve()`, §12) compares
+`session["authorization_versions"].get(str(M.organization_id))` with
+`M.authorization_version`, and treats **every** outcome other than an exact
+integer match as a mismatch for that organization:
+
+| Situation | Result |
+|---|---|
+| Entry present and equal | membership context established |
+| Entry present and different | mismatch → fail closed for that organization |
+| Entry missing (session predates the field, organization added after login, entry removed, wrong key type) | mismatch → fail closed |
+| Session value is not a dict, the entry is not an `int`, or the key is not the canonical uuid string | mismatch → fail closed |
+
+*Fail-closed behaviour.* A mismatch produces the same outcome as an inactive
+membership for that tenant: `request.membership` and `request.organization` are
+not set for it, `organization_required` redirects to the organization picker, and
+the resolver denies every code. The user is **not** signed out of the
+application, because the other organizations' entries remain valid and unrelated.
+
+*Recovery — never a silent repair.* A mismatch may be cleared only by a trusted
+flow that re-establishes the session: a fresh login, which rewrites the whole
+mapping from the database, or an explicit reauthentication challenge for that
+organization. The middleware must **not** copy the current database value into
+the session to "fix" a stale or missing entry — that would make every revocation
+and every conversion self-healing and reduce the check to decoration. A missing
+entry is repaired the same way, by reauthentication, not by an implicit write.
+The failure is reported as `authorization_version_stale` and logged with the
+organization id and no object content.
+
+*Existing sessions.* A session created before this field exists has no entry, so
+it fails closed for every organization and is repaired by the next login. Nothing
+pre-populates sessions, and there is no exemption for "sessions issued before the
+feature": reauthentication is the safe path, and the cost of getting it wrong — a
+converted client keeping an internal session — is exactly the risk this check
+removes.
+
+*Switching organizations.* Because the mapping is keyed by organization, a switch
+changes `current_organization_id` and nothing else: it cannot refresh an old
+entry, cannot create a missing one, and cannot invalidate another tenant's entry.
+Switching to an organization whose entry is missing or stale lands on the
+reauth path for that organization only.
+
+*Notification-driven switching.* Opening a notification does not select an
+organization from the row: `open_notification` keeps the existing membership
+check and the object policy (§10.2e), and any organization selection it performs
+goes through the same switch path, which writes `current_organization_id` only.
+A notification therefore cannot carry a session past the version check, and a
+stale entry is not refreshed because a notification named that tenant.
+
+*Atomicity.* `authorization_version` is incremented inside the transition
+transaction with a database-side expression (`F("authorization_version") + 1`),
+not a Python read-modify-write, so two concurrent conversions cannot write the
+same value. The transition row, the assignment deactivations, the type/role
+update and the counter commit or roll back together, so a mismatch can never be
+observed for a transition that did not commit.
+
+*No cross-tenant leak through the map.* The lookup key is the active organization
+id from the re-validated membership, never a body or query parameter, so a user
+cannot point the comparison at another tenant's entry. An entry for a tenant the
+user no longer belongs to grants nothing, because the membership lookup runs
+first and the key is only ever read for the membership that lookup returned.
 
 ### 9.6 External membership rollout guard
 
@@ -1417,11 +1607,33 @@ environments, or truthy parsing of `"false"`, is where fail-open bugs live.
    `False`: logged once at error level, never raised as an exception, never
    cached at import time. The accessor is a function precisely so that a test can
    override the setting and the next call observes it.
-2. `apps.notifications.audience.NOTIFICATION_CONTRACT_VERSION` equals
-   `EXPECTED_NOTIFICATION_CONTRACT`. That constant is bumped by any change to
-   `evaluate_notification`, `CLIENT_SAFE_EVENTS`, `payloads.py` or the dispatcher
-   check, so a deployment that enables the flag while running an older
-   notification module stays disabled.
+2. the deployed notification contract equals the requirement this code makes of
+   it. The two values are **owned by different modules**, which is what makes the
+   comparison meaningful:
+
+   | Value | Owner | Meaning |
+   |---|---|---|
+   | `apps.notifications.audience.NOTIFICATION_CONTRACT_VERSION` | the notification producer (Phase 7) | the contract the deployed notification code implements; bumped by any change to `evaluate_notification`, `CLIENT_SAFE_EVENTS`, `payloads.py`, the render policy, the dispatcher check or the reference-resolution rules |
+   | `apps.organizations.rollout.EXPECTED_NOTIFICATION_CONTRACT` | the consumer (Organization access and rollout code) | the contract this gate requires, written as a literal in `rollout.py` and changed only by a reviewed code change that ships with the gate |
+
+   The consumer's literal is **not** imported from the producer module. Importing
+   it would make the comparison `x == x` and hide exactly the deployment skew the
+   check exists to catch; no other module may alias the two names either.
+
+   The check is fail-closed on every abnormal outcome:
+
+   | Outcome | Result |
+   |---|---|
+   | `apps.notifications.audience` is missing, or importing it raises (`ImportError` or any exception during import) | disabled; one error log per call |
+   | `NOTIFICATION_CONTRACT_VERSION` is absent from the module (`AttributeError`) | disabled |
+   | the value is not an `int` (string, `None`, tuple) | disabled |
+   | the value differs from `EXPECTED_NOTIFICATION_CONTRACT` | disabled |
+   | the accessor raises for any other reason | disabled — the caller catches, logs and refuses the write |
+
+   A missing notification module, a missing version, an unexpected value, an
+   import failure or a version mismatch all read as "not compatible", so none of
+   them can enable external membership. The accessor returns `False` and
+   `convert_membership_type` raises `ExternalMembershipDisabled`.
 
 The second condition is a **compatibility prerequisite and nothing more**. It
 proves that the notification module in this deployment is the one the design
@@ -1439,10 +1651,10 @@ They carry different obligations and are not interchangeable:
 
 | Category | Writer | Operation | Permitted type | Required guard |
 |---|---|---|---|---|
-| Authoritative transition | `convert_membership_type` (§9.5) | changes an existing membership | `internal → external`, `external → internal` | authorization, same-type no-op, `require_external_rollout()`, assignment revocation/restoration, `authorization_version` bump and `MembershipTransition`, all in one transaction |
+| Authoritative transition | `convert_membership_type` (§9.5) | changes an existing membership | `internal → external`, `external → internal` | authorization, same-type no-op, `require_external_rollout()`, assignment revocation in both directions with **no** historical assignment restored, `authorization_version` bump and `MembershipTransition`, all in one transaction |
 | Approved creation | `create_organization` | initial owner membership | `internal` only | literal value, not a caller argument; the organization-role invariant of §5.5 |
 | Approved creation | `add_or_invite_member` (direct add) | membership for an existing verified user | `internal` only | literal value; role validated by `resolve_assignable_role` |
-| Approved creation | `Invitation.accept` | membership creation or reactivation at acceptance | `internal` only | literal value, never read from the invitation, the form or the request |
+| Approved creation | `Invitation.accept` | membership creation or reactivation at acceptance | `internal` only | literal value, never read from the invitation, the form or the request; an existing external row is refused with `membership_external`, not converted |
 | Migration | Phase 3 backfill (`organizations/0003_backfill_membership_role`) | one-time assignment to every existing row | `internal` only | migration-only; not application code |
 
 The **writer manifest** that fixes these entries to confirmed source locations,
@@ -1454,7 +1666,12 @@ no type field, so invitation *creation* is not a membership writer at all.
 A creation path may produce `internal` and nothing else. None of them accepts
 `membership_type` — or an equivalent "make this a client" flag — as a keyword,
 form field or request value from an untrusted caller, and none of them can
-produce an `external` row. They stay separate services because they differ in
+produce an `external` row. `Invitation.accept` is the only creation path that can
+*encounter* an existing row of the other type, and its answer is refusal, not
+conversion: the typed error `membership_external`, with the membership and the
+invitation both unchanged (migration plan §5.6). Holding an invitation token
+therefore never confers `organization.manage_members` authority and never
+produces a type transition. They stay separate services because they differ in
 authorization and role rules; if a later change centralizes them into one
 constructor, the manifest is updated to describe the implementation that exists
 rather than the one this document anticipated. Non-type updates are outside this
@@ -1518,7 +1735,7 @@ them assumes `clean()` is invoked automatically:
 | `convert_membership_type` (service, view, API action or command) | `require_external_rollout` in the validation block, before the first write |
 | Organization creation (`create_organization`) | Writes `membership_type="internal"`; the value is not a caller-supplied keyword |
 | Invitation creation (`add_or_invite_member`, `InvitationForm`) | `Invitation` has no `membership_type` field and no field that can express it; acceptance always creates an internal membership |
-| Invitation acceptance (`Invitation.accept`) | Creates or reactivates with `membership_type="internal"` explicitly; the value is never read from the invitation, the form or the request |
+| Invitation acceptance (`Invitation.accept`) | Creates or reactivates with `membership_type="internal"` explicitly; the value is never read from the invitation, the form or the request; if the existing row is external it raises `membership_external` and consumes nothing |
 | Direct membership creation (`add_or_invite_member`) | Writes `membership_type="internal"`; it is not a caller-supplied keyword |
 | API membership writes (`MembershipViewSet`) | `membership_type` and `organization_role` are read-only on the viewset |
 | HTML views and forms (`MembershipRoleForm`) | The form has no `membership_type` field |
@@ -1859,6 +2076,29 @@ policy allowed.
 tenant-scoped query at every read; the id alone proves nothing, and a reference to
 an object the recipient cannot read produces the fallback in (e), not a link.
 
+**One authoritative reference (F-07, F-09).** `object_type` + `object_id` are the
+authoritative reference for authorization, rendering, link derivation and the
+dispatch re-check. `Notification.task` and `Notification.ticket` already exist as
+nullable `CASCADE` foreign keys (`apps/notifications/models.py`); they are retained
+as **lifecycle** references only — they preserve the existing cascade behaviour
+when a task or ticket is deleted — and are never consulted to decide access or to
+choose a different object. The contract:
+
+- `notify()` writes both representations from the same source in the same
+  statement, so a new row cannot point at two different objects;
+- every read path resolves `object_type` + `object_id`; the legacy FK is not a
+  fallback when the generic reference is missing or unusable;
+- a row whose generic reference disagrees with its legacy FK, whose `object_type`
+  is unsupported, or whose object is missing, in another tenant or no longer
+  visible, fails closed and renders the fallback in (e) — it is never resolved
+  through the FK instead;
+- the migration backfills `object_type`/`object_id` **from** the existing FK,
+  deterministically and without rewriting text (migration plan §9.3), and any row
+  with both FKs set or with neither set is reported rather than guessed;
+- the legacy fields are removed only in a later contract step: they stay until the
+  cascade behaviour is either no longer needed or expressed by the generic
+  reference, and that decision belongs to Phase 8 (migration plan §10.1).
+
 **(e) Render-time authorization.**
 
 Three distinct permissions, three distinct outcomes:
@@ -1965,29 +2205,46 @@ runs converge on the same terminal state.
 
 **(g) Membership transitions.**
 
-`NotificationPreference` is the only consent record the application has: an
-explicit row disables a channel for an event type, and absence of a row means
-enabled.
+`NotificationPreference` is the only consent record the application has, and it is
+**account-wide**: the fields are `user`, `channel`, `event_type` and `is_enabled`,
+unique on `(user, channel, event_type)` (`apps/notifications/models.py`), with no
+organization column and no membership link. A row with `is_enabled=False`
+disables that channel for that event type for that person everywhere; absence of
+a row means enabled. It is not a permission record.
 
-- **Internal → external, in the transition transaction:** write `enabled=False`
-  preference rows for every internal event type on every channel; mark every
-  `PENDING` external `NotificationDelivery` for that user and organization
-  `SKIPPED` with reason `membership_external`; leave `PushSubscription`,
-  `TelegramLink`, `WhatsAppLink` and every `Notification` row in place.
-- **Why proactive suppression exists:** it makes the common case immediate and
-  observable. It is **not** the guarantee — the check in (f) is mandatory and
-  runs even for a row created or retried after the transition. A row created
-  after the transition is refused at creation time by (b).
+**DECISION — a tenant transition never writes a preference.** The row has no
+tenant, so writing it during a conversion in Organization A would silently change
+the same person's notification behaviour in Organization B — a cross-tenant side
+effect from an operation that must be bounded by one membership. Therefore:
+
+- **Internal → external, in the transition transaction:** mark every `PENDING`
+  external `NotificationDelivery` for that user and organization `SKIPPED` with
+  reason `membership_external`; leave every `NotificationPreference` row, every
+  `PushSubscription`, `TelegramLink`, `WhatsAppLink` and every `Notification` row
+  exactly as it is.
 - **External → internal:** nothing is re-enabled, no subscription or opt-in is
-  recreated, and no historical preference state is restored. The user turns
-  channels back on deliberately. Old suppressed deliveries stay suppressed; the
-  notifications behind them are re-evaluated at render time like any other row.
-- **Already-delivered messages are unaffected.** Revoking a subscription or
-  suppressing a pending row only stops what has not yet left the application.
-- **A preference is not an authorization.** Disabling preferences is consent
-  bookkeeping: the user can re-enable it, and a preference check cannot decide
-  whether the recipient may see the object. Treating it as the control is exactly
-  the assumption this phase removes.
+  recreated, and no preference row is written, mutated or restored. Old
+  suppressed deliveries stay suppressed; the notifications behind them are
+  re-evaluated at render time like any other row.
+- **Cross-tenant consequence, stated as a test:** an external membership in
+  Organization A does not suppress otherwise authorized internal notifications
+  for the same person in Organization B. Quiet is an account-wide choice the user
+  makes themselves.
+- **Why proactive suppression of deliveries still exists:** it makes the common
+  case immediate and observable. It is **not** the guarantee — the check in (f) is
+  mandatory and runs even for a row created or retried after the transition. A row
+  created after the transition is refused at creation time by (b), and delivery
+  suppression is now the only proactive control on this path.
+- **Already-delivered messages are unaffected.** Suppressing a pending row only
+  stops what has not yet left the application.
+- **A preference is not an authorization.** `preference_enabled()` answers "did
+  this person opt out of this channel for this event type", never "may this person
+  see this object". The mandatory boundary remains the membership and object policy
+  in (b), (e) and (f); treating a preference as the control is exactly the
+  assumption this phase removes.
+- **No schema change here.** Organization-scoped preferences are explicitly out of
+  scope for this design; if they are wanted later they are a separate design with
+  their own migration, not a side effect of the membership work.
 
 **(h) In scope and out of scope.**
 
@@ -2095,8 +2352,8 @@ The call performs these steps in order and returns `False` at the first failure:
 1. **Identity.** `user.is_authenticated and user.is_active`; otherwise deny.
 2. **Active Organization membership.** Load the active `Membership(user,
    organization)` with `select_related("organization_role")`. Missing, inactive,
-   or a session `authorization_version` mismatch ⇒ deny. An external membership is
-   not rejected here; it is confined by steps 3 and 6.
+   or a per-organization session `authorization_version` mismatch (§9.5) ⇒ deny.
+   An external membership is not rejected here; it is confined by steps 3 and 6.
 3. **Internal-only capabilities.** If `code` is in `INTERNAL_ONLY_PERMISSIONS`
    (all `organization.*` and `team.*` codes, plus `project.manage_*`,
    `task.assign`, `report.*`, `visibility.*`) and `membership_type ==
@@ -2119,10 +2376,17 @@ The call performs these steps in order and returns `False` at the first failure:
    fallback and no exception swallowing.
 
 ```
-resolve(U, O):                                    # per request only
+resolve(U, O, session):                           # per request only
     M = active membership (U, O)                  # 1 query with organization_role
     if M is None or not O.is_active: return None
-    if session.authorization_version != M.authorization_version: return None
+    # Per-organization session entry (§9.5). A missing, malformed or different
+    # value is a mismatch for this tenant. It is never repaired here, never
+    # defaulted to 0, and never read for an organization without a membership.
+    versions = session.get("authorization_versions")
+    if not isinstance(versions, dict): return None
+    stored = versions.get(str(O.pk))
+    if not isinstance(stored, int) or isinstance(stored, bool): return None
+    if stored != M.authorization_version: return None
     org_perms = set()
     if M.membership_type == "internal" and usable_role(M.organization_role, O, "organization"):
         org_perms = perms(M.organization_role)
@@ -2170,17 +2434,64 @@ request context object, which lives exactly as long as the request. This
 satisfies "no stale caches" trivially: there is nothing to invalidate.
 
 **DECISION — QuerySet filters, not Python post-filtering.** List endpoints must
-never load rows and discard them:
+never load rows and discard them. `visible_to` is the queryset form of
+`task_visible` above and implements the same predicate: the same tenant boundary
+first, the same two admission paths, and no team-derived admission anywhere in the
+join graph.
 
 ```
-Task.objects.visible_to(actor, organization=O)     # replaces the dead method
-    .filter(project__team_links__team__memberships__user=actor, ...)
+AdmittedProjects(U, O, org_perms):
+    # Exactly ADMITTED(P) from §8.1, as a subquery. No ProjectTeam,
+    # Project.team or TeamMembership join appears in this expression.
+    active ProjectMembership(project, U)
+    OR ("organization.access_all_projects" in org_perms)     # tenant-scoped grant
+
+TaskQuerySet.visible_to(user, *, organization, org_perms,
+                        membership_type):
+    qs = self.filter(organization=organization)              # 1. tenant boundary
+    admitted = Q(project_id__in=AdmittedProjects(user, organization, org_perms))
+    if membership_type == "external":
+        return qs.filter(admitted,
+                         visibility="client",
+                         published_at__isnull=False)          # 2. published only
+    if "organization.access_all_projects" in org_perms:
+        return qs.filter(admitted)                            # 3. every visibility
+    return qs.filter(admitted).filter(                        # 4. ordinary admission
+        Q(visibility__in=["internal", "project"])
+        | Q(published_at__isnull=False)
+    )
 ```
+
+`organization` is the active tenant from the middleware, never a request
+parameter, and it is applied **first**: an object in another organization is
+excluded before any admission join can run, so no predicate reaches across
+tenants. `AdmittedProjects` is the only place a project is admitted, and it
+contains no `ProjectTeam`, `Project.team` or `TeamMembership` reference — a team
+connection describes how work is organized, never who may read it (§5.8, §7.3).
+The `access_all_projects` arm tests `org_perms`, which is computed for the active
+organization only; it is not a second tenant filter and cannot widen one.
+`membership_type` is passed in the same way for the same reason (§13.1 forbids an
+a module-import-time dependency on `apps.organizations`).
 
 The filter is built from the same primitives as `can()`, in
 `apps/access/policies.py`, and every list view/ViewSet/dashboard aggregate calls
 it. Detail views use an object-level check that raises `Http404`, so existence
 is not confirmed to a non-member.
+
+**Regression scenarios this predicate must satisfy (Phase 6 tests, migration plan
+§8.5).** Each is asserted on the queryset *and* on the detail path, because they
+are separate code:
+
+1. An administrator of Organization A cannot read a Task whose
+   `organization_id` is Organization B, even while holding
+   `organization.access_all_projects` in A and even by UUID.
+2. A user with an active `TeamMembership` and no `ProjectMembership` gains no
+   access to that team's projects or tasks, in the list or in the detail.
+3. A `ProjectMembership` holder reads the project and its tasks without holding
+   any `TeamMembership`, including when the project has no connected team at all.
+4. `organization.access_all_projects` admits only inside the active organization:
+   the same user is denied in a second tenant where they lack the grant, and
+   switching back restores the original access without any session repair.
 
 ---
 
@@ -2219,7 +2530,7 @@ code is aware of the staging.
 | `apps.tasks.services` | `create_task`/`update_task`/`assign_task` gain team + visibility validation and `publish_task`/`unpublish_task`. |
 | `apps.teams.services` (new) | membership add/remove with task-assignment checks. |
 | `apps.api.permissions` | `HasPermission(code, scope)` replaces `IsOrganizationAdmin` comparisons. |
-| `apps.notifications.audience` (new) | `EventType` → audience classification (`internal` / `client` / `none`), `CLIENT_SAFE_EVENTS` (initially empty), `evaluate_notification(...)` (§10.2b) and `NOTIFICATION_CONTRACT_VERSION`, a compatibility marker the external-membership gate compares against; it is never evidence that the Phase 7 controls exist or are enabled (§9.6, migration plan §9.8). The only decision point for creation and dispatch authorization. |
+| `apps.notifications.audience` (new) | `EventType` → audience classification (`internal` / `client` / `none`), `CLIENT_SAFE_EVENTS` (initially empty), `evaluate_notification(...)` (§10.2b) and `NOTIFICATION_CONTRACT_VERSION`, the producer-side compatibility marker the external-membership gate compares against the consumer's own `EXPECTED_NOTIFICATION_CONTRACT` in `apps/organizations/rollout.py`; it is never evidence that the Phase 7 controls exist or are enabled (§9.6, migration plan §9.8). The only decision point for creation and dispatch authorization. |
 | `apps.notifications.events` | Stops interpolating object text: every helper passes a reference and lets `payloads.py` compose generic text. |
 | `apps.notifications.payloads` (new) | One function per event returning a reference-only payload (§10.2d); the single place where an outbound body may be composed. It receives no object text field. |
 | `apps.notifications.services` | `notify()` consults `evaluate_notification` before writing anything and remains the only writer of `Notification` / `NotificationDelivery`. |
@@ -2256,8 +2567,10 @@ in HTML and API.
    already hold.
 5. **No stale permissions.** No permission cache outside the request. Removing a
    membership, deactivating a role, or unpublishing content is effective on the
-   next request. This is a hard requirement: the session-stored organization id
-   is the only persisted state, and it is re-validated.
+   next request. This is a hard requirement: the persisted state is the session's
+   selected organization id plus one `authorization_version` entry per
+   organization (§9.5), and both are re-validated on every request, with a
+   missing entry treated as a mismatch rather than as zero.
 6. **Defence in depth for external users.** Middleware marks external
    memberships; `organization_required` refuses internal views for them; the
    audience filter applies independently; serializers start from an allowlist.
@@ -2290,13 +2603,17 @@ in HTML and API.
     has one transition writer; the approved creation paths write `internal` as a
     literal (§9.6). Converting to external revokes project and team assignments
     and clears the organization role; converting to internal requires an
-    explicitly supplied, validated organization role and restores nothing. Both
-    bump `authorization_version` and record a `MembershipTransition` (§9.5).
+    explicitly supplied, validated organization role and restores no historical
+    assignment. Neither direction reads or writes a `NotificationPreference` row,
+    which is account-wide consent (§10.2g). Both bump `authorization_version`,
+    record a `MembershipTransition`, and invalidate only that organization's
+    session entry (§9.5).
 14. **Observer rollout is gated by runtime code, not by a release note.**
     `EXTERNAL_MEMBERSHIP_ROLLOUT` defaults to `"disabled"`; a missing, malformed
     or non-canonical value reads as disabled; the accessor additionally requires
-    the deployed notification contract version, which is a compatibility check
-    and not a readiness certificate; `require_external_rollout()` runs inside the
+    the deployed notification contract version to equal the consumer-owned
+    `EXPECTED_NOTIFICATION_CONTRACT` in `apps/organizations/rollout.py`, which is
+    a compatibility check and not a readiness certificate; `require_external_rollout()` runs inside the
     authoritative membership service before the first write, and direct, bulk and
     raw writes of `membership_type` are prohibited (§9.6, migration plan §9.7).
     Activation additionally requires the External Membership Readiness Gate
@@ -2389,12 +2706,13 @@ recorded as activity. No automatic assignment happens.
 to an external membership. The service deactivates her two project memberships
 and her team membership, clears `organization_role`, bumps
 `authorization_version`, writes the `MembershipTransition` row with the affected
-ids and a reason, disables her internal-event notification preferences, and
-suppresses her pending external deliveries (her push endpoint and messaging links
-are kept, §10.2g). Dana's next
-click is signed out for Acme; after signing in she gets the client project
-picker for the projects the owner explicitly re-granted, and sees only published
-tasks. Her inbox renders earlier internal notifications through the access
+ids and a reason, leaves her account-wide notification preferences untouched, and
+suppresses her pending external deliveries for Acme only (her push endpoint and
+messaging links are kept, §10.2g). Dana's next request fails the
+per-organization session version check and is signed out for Acme only (§9.5);
+her membership in Globex and its session entry are unaffected. After signing in
+she gets the client project picker for the projects the owner explicitly
+re-granted, and sees only published tasks. Her inbox renders earlier internal notifications through the access
 re-check, so they show no title or body. Nothing was silently preserved: her
 `project_contributor` role is gone, not carried over.
 
@@ -2409,8 +2727,9 @@ the device said nothing that needed recalling.
 **S11 — Pending push after a downgrade.** A task is assigned to Ivo, an internal
 member with an active Web Push subscription; the delivery row is created
 `PENDING`. Before the dispatcher runs, the owner converts Ivo to external. The
-transition disables his internal preferences and marks the pending delivery
-`SKIPPED` (`membership_external`). If a dispatcher had already claimed the row,
+transition marks the pending delivery `SKIPPED` (`membership_external`) and
+leaves his account-wide preferences alone, so his notifications in a second
+organization keep working. If a dispatcher had already claimed the row,
 the check at the top of `_attempt()` denies it anyway. His inbox still lists the
 old notification, and opening it renders the fallback because he no longer has
 project access. Nothing sensitive left the application, and nothing was silently
@@ -2449,6 +2768,17 @@ blocks the role seed migration on it any more.
   Django version before committing; until then the invariant is
   service-enforced. *Blocks:* whether Phase 4 adds a DB constraint or only a
   consistency check.
+- **OPEN-7 — Is `organization.manage_roles` independently required to grant an
+  Organization Role during a membership operation?** §7.4 requires
+  `organization.manage_members` for the operation and the rule-3 permission
+  subset for the grant, and deliberately does **not** add `manage_roles`, because
+  `add_or_invite_member` already grants roles on that basis today and requiring
+  it only on the conversion path would make two paths that grant the same thing
+  disagree. Both seeded administrative presets hold `organization.manage_roles`
+  (§7.1), so either answer leaves approved behaviour unchanged; the difference is
+  a custom role holding `manage_members` without `manage_roles`. *Blocks:* the
+  Phase 3 transition service's authorization check — the answer must be one
+  predicate used by every role-granting path, not a second code path.
 
 **Revision 4 resolved the organization-role ownership ambiguity; revision 5
 replaced it.** Revision 4 allowed a supplied organization role to be either
@@ -2484,7 +2814,21 @@ inventory checks (migration plan §9.7), and states the guarantee as a
 supported-path guarantee rather than a technical impossibility. It adds no OPEN
 item and changes no Phase 23.4 or 23.4.1 decision.
 
-None of these blocks starting the migration plan; OPEN-3 must be answered before
-Phase 7 (the publish service). OPEN-2 no longer needs an answer: the default
-project lead cannot publish, and organizations extend that by cloning the role
-(§7.2).
+**Revision 8 resolved the Phase 23.5 review findings without changing an approved
+product rule.** The project-admission predicate and `task_visible` now start with
+the tenant check and never admit through a team (§8.1, §8.3, §12); session
+invalidation is a per-organization mapping with an explicit establishment and
+reauthentication contract, and no silent repair (§9.5); notification preferences
+are account-wide consent that no tenant transition rewrites (§10.2g); the
+notification contract comparison has a producer value and an independently owned
+consumer literal, with every failure mode closing the gate (§9.6, migration plan
+§9.7); `Invitation.accept` refuses an existing external membership instead of
+converting it (§9.6, migration plan §5.6); role grantability is one predicate,
+`require_grantable` (§7.4); and `Notification` has one authoritative reference
+(§5.1, §10.2d). It adds exactly one OPEN item, OPEN-7 above, which is a product
+question about a custom role combination rather than a gap in the design.
+
+None of these blocks starting the migration plan; OPEN-7 must be answered before
+Phase 3 ships the transition service, and OPEN-3 before Phase 7 (the publish
+service). OPEN-2 no longer needs an answer: the default project lead cannot
+publish, and organizations extend that by cloning the role (§7.2).
