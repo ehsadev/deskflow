@@ -1710,7 +1710,7 @@ preference write:
 | 5 | `Invitation.accept` and invitation creation | always `membership_type="internal"`; no invitation field can express external; an existing external row is not flipped by acceptance but sent through the transition service |
 | 6 | Admin change form with `external` while closed | the field is read-only, so no type can be submitted; an explicit `Membership.full_clean()` raises `ValidationError` and saves nothing |
 | 7 | API write carrying `membership_type` | rejected or ignored as read-only; no type change |
-| 8 | Management command attempting a conversion | same service path, same refusal; no alternate writer exists |
+| 8 | Management command attempting a conversion | same service path, same refusal; no alternate transition writer exists |
 | 9 | Internal → internal | no-op; no gate error, no transition row |
 | 10 | External → internal with the gate closed | **allowed**; role required and validated, assignments deactivated |
 | 11 | Existing external memberships while the gate is closed | access unchanged; disabling revokes nothing by itself |

@@ -1014,10 +1014,10 @@ An open session makes all three worse: nothing in the current stack invalidates
 a session when a membership's character changes, because there is no such
 character today.
 
-**Required future change.** `convert_membership_type` as the only writer of a
-membership's *type*, in one transaction, with the role as an explicit part of its
-signature — membership creation is separate and may produce `internal` only
-(AC-25):
+**Required future change.** `convert_membership_type` as the only supported
+writer of a membership's *type transition*, in one transaction, with the role as
+an explicit part of its signature — membership creation is separate and may
+produce `internal` only (AC-25):
 `convert_membership_type(*, membership, new_type, actor, reason,
 organization_role=None)`. Internal → external rejects a supplied role, clears
 `organization_role`, deactivates every project and team assignment (recording the
