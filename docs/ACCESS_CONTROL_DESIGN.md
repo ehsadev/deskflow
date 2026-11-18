@@ -317,18 +317,27 @@ integrity. One table plus database constraints is safer *if* the constraints are
 real, so the model carries all three:
 
 ```python
-UniqueConstraint(fields=["organization", "key"],
-                 condition=Q(organization__isnull=False),
-                 name="unique_role_key_per_organization")
-UniqueConstraint(fields=["key"], condition=Q(organization__isnull=True),
-                 name="unique_system_role_key")
+UniqueConstraint(
+    fields=["organization", "key"],
+    condition=Q(organization__isnull=False),
+    name="unique_role_key_per_organization",
+)
+UniqueConstraint(
+    fields=["key"],
+    condition=Q(organization__isnull=True),
+    name="unique_system_role_key",
+)
 CheckConstraint(
-    condition=(Q(is_system=True, organization__isnull=True)
-               | Q(is_system=False, organization__isnull=False)),
+    condition=(
+        Q(is_system=True, organization__isnull=True)
+        | Q(is_system=False, organization__isnull=False)
+    ),
     name="role_system_matches_organization",
 )
-CheckConstraint(condition=Q(scope_type__in=["organization", "project", "team"]),
-                name="role_scope_type_valid")
+CheckConstraint(
+    condition=Q(scope_type__in=["organization", "project", "team"]),
+    name="role_scope_type_valid",
+)
 ```
 
 The two partial unique constraints are the security boundary that makes a
@@ -520,8 +529,9 @@ class ProjectTeam(TimeStampedModel):
     team = FK(Team, CASCADE, related_name="project_links")
 
     class Meta:
-        constraints = [UniqueConstraint(fields=["project", "team"],
-                                        name="unique_project_team")]
+        constraints = [
+            UniqueConstraint(fields=["project", "team"], name="unique_project_team")
+        ]
         indexes = [Index(fields=["team", "project"], name="projectteam_team_idx")]
 ```
 

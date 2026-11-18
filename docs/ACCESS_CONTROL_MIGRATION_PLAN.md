@@ -228,7 +228,9 @@ activity`; `notifications` depends on `accounts`, `organizations`, `tasks`.
 current behaviour:
 
 ```python
-ACCESS_CONTROL_MODE = env.str("ACCESS_CONTROL_MODE", default="legacy")  # legacy|shadow|enforce
+ACCESS_CONTROL_MODE = env.str(
+    "ACCESS_CONTROL_MODE", default="legacy"
+)  # legacy|shadow|enforce
 ACCESS_ROLE_DUAL_WRITE = env.bool("ACCESS_ROLE_DUAL_WRITE", default=False)
 ```
 
@@ -372,14 +374,15 @@ No `created_by` (design §5.8). `Project.team` is **not** modified in this phase
 def forwards(apps, schema_editor):
     Project = apps.get_model("projects", "Project")
     ProjectTeam = apps.get_model("projects", "ProjectTeam")
-    rows = (
-        Project.objects.filter(team__isnull=False)
-        .values_list("id", "team_id", "organization_id")
+    rows = Project.objects.filter(team__isnull=False).values_list(
+        "id", "team_id", "organization_id"
     )
     for project_id, team_id, organization_id in rows.iterator(chunk_size=500):
         # Cross-organization rows are impossible via the form and clean(), but
         # a historical admin write could exist. Do not silently keep them.
-        team_org = Team.objects.values_list("organization_id", flat=True).get(pk=team_id)
+        team_org = Team.objects.values_list("organization_id", flat=True).get(
+            pk=team_id
+        )
         if team_org != organization_id:
             record_problem(project_id, team_id)
             continue
@@ -502,10 +505,16 @@ asserts zero unresolved rows and zero rows with a `NULL` `organization_role`.
 `organizations/0004_organization_role_enforce` (stage F):
 
 ```python
-migrations.AddConstraint("membership", models.CheckConstraint(
-    condition=(Q(membership_type="external", organization_role__isnull=True)
-               | Q(membership_type="internal", organization_role__isnull=False)),
-    name="membership_role_matches_type"))
+migrations.AddConstraint(
+    "membership",
+    models.CheckConstraint(
+        condition=(
+            Q(membership_type="external", organization_role__isnull=True)
+            | Q(membership_type="internal", organization_role__isnull=False)
+        ),
+        name="membership_role_matches_type",
+    ),
+)
 ```
 
 **Why `organization_role` is not `null=False`.** A single column cannot be both
@@ -602,16 +611,22 @@ field, and not an admin field (`MembershipAdmin` renders it read-only).
 
 ```python
 @transaction.atomic
-def convert_membership_type(*, membership, new_type, actor, reason,
-                            organization_role=None):
+def convert_membership_type(
+    *, membership, new_type, actor, reason, organization_role=None
+):
     if new_type not in {"internal", "external"}:
         raise ValidationError("Unknown membership type.")
-    m = Membership.objects.select_for_update() \
-        .select_related("organization", "user").get(pk=membership.pk)
+    m = (
+        Membership.objects.select_for_update()
+        .select_related("organization", "user")
+        .get(pk=membership.pk)
+    )
     previous = m.membership_type
-    require_permission(actor, "organization.manage_members", organization=m.organization)
+    require_permission(
+        actor, "organization.manage_members", organization=m.organization
+    )
     if previous == new_type:
-        return None                     # no-op: no transition row, no version bump
+        return None  # no-op: no transition row, no version bump
     if actor.pk == m.user_id:
         raise ValidationError("A membership cannot convert itself.")
     if not (reason or "").strip():
@@ -622,8 +637,9 @@ def convert_membership_type(*, membership, new_type, actor, reason,
         if organization_role is not None:
             raise ValidationError("An internal → external conversion takes no role.")
     else:
-        granted_role = resolve_organization_role(organization_role,
-                                                 organization=m.organization)
+        granted_role = resolve_organization_role(
+            organization_role, organization=m.organization
+        )
         # resolve_organization_role rejects None, a role from another organization,
         # an inactive role and a project/team-scoped role.
         require_grantable(actor, granted_role, organization=m.organization)  # §7.4
@@ -632,25 +648,46 @@ def convert_membership_type(*, membership, new_type, actor, reason,
     # without deactivating an assignment or clearing a role.
     revoked = {"project_memberships": [], "team_memberships": []}
     revoked["project_memberships"] = list(
-        ProjectMembership.objects.filter(user=m.user, is_active=True,
-            project__organization=m.organization).values_list("pk", flat=True))
-    ProjectMembership.objects.filter(pk__in=revoked["project_memberships"]).update(is_active=False)
+        ProjectMembership.objects.filter(
+            user=m.user, is_active=True, project__organization=m.organization
+        ).values_list("pk", flat=True)
+    )
+    ProjectMembership.objects.filter(pk__in=revoked["project_memberships"]).update(
+        is_active=False
+    )
     revoked["team_memberships"] = list(
-        TeamMembership.objects.filter(user=m.user, is_active=True,
-            team__organization=m.organization).values_list("pk", flat=True))
-    TeamMembership.objects.filter(pk__in=revoked["team_memberships"]).update(is_active=False)
+        TeamMembership.objects.filter(
+            user=m.user, is_active=True, team__organization=m.organization
+        ).values_list("pk", flat=True)
+    )
+    TeamMembership.objects.filter(pk__in=revoked["team_memberships"]).update(
+        is_active=False
+    )
 
     m.membership_type = new_type
-    m.organization_role = granted_role      # NULL when converting to external
+    m.organization_role = granted_role  # NULL when converting to external
     m.authorization_version += 1
-    m.save(update_fields=["membership_type", "organization_role",
-                          "authorization_version", "updated_at"])
+    m.save(
+        update_fields=[
+            "membership_type",
+            "organization_role",
+            "authorization_version",
+            "updated_at",
+        ]
+    )
     if new_type == "external":
         disable_internal_notification_preferences(m.user, m.organization)  # §9.3
     MembershipTransition.objects.create(
-        membership=m, organization=m.organization, user=m.user, actor=actor,
-        previous_type=previous, new_type=new_type, granted_role=granted_role,
-        revoked_assignments=revoked, reason=reason)
+        membership=m,
+        organization=m.organization,
+        user=m.user,
+        actor=actor,
+        previous_type=previous,
+        new_type=new_type,
+        granted_role=granted_role,
+        revoked_assignments=revoked,
+        reason=reason,
+    )
     return revoked
 ```
 
@@ -765,8 +802,9 @@ restore, not a reverse migration.
 ### 6.1 Schema (`tasks/0002_team`)
 
 ```python
-team = models.ForeignKey("teams.Team", null=True, blank=True,
-                         on_delete=models.PROTECT, related_name="tasks")
+team = models.ForeignKey(
+    "teams.Team", null=True, blank=True, on_delete=models.PROTECT, related_name="tasks"
+)
 ```
 
 Nullable **only** to admit legacy rows. `PROTECT` is the DB-level expression of
@@ -779,10 +817,13 @@ Deterministic, not arbitrary:
 
 ```python
 for task in Task.objects.filter(team__isnull=True).select_related("project"):
-    links = list(ProjectTeam.objects.filter(project_id=task.project_id)
-                 .values_list("team_id", flat=True))
+    links = list(
+        ProjectTeam.objects.filter(project_id=task.project_id).values_list(
+            "team_id", flat=True
+        )
+    )
     if len(links) == 1:
-        task.team_id = links[0]          # only defensible choice
+        task.team_id = links[0]  # only defensible choice
     # 0 links  -> stays NULL, reported as "no connected team"
     # >1 links -> stays NULL, reported as "ambiguous; human decision required"
 ```
@@ -901,11 +942,13 @@ unless OPEN-3 resolves that way.
 `tasks/0004_visibility`:
 
 ```python
-visibility = CharField(max_length=16, choices=[internal, project, client],
-                       default="internal")
+visibility = CharField(
+    max_length=16, choices=[internal, project, client], default="internal"
+)
 published_at = DateTimeField(null=True, blank=True)
-published_by = ForeignKey(User, null=True, blank=True, on_delete=SET_NULL,
-                          related_name="published_tasks")
+published_by = ForeignKey(
+    User, null=True, blank=True, on_delete=SET_NULL, related_name="published_tasks"
+)
 client_title = CharField(max_length=200, blank=True)
 client_summary = TextField(blank=True)
 ```
@@ -914,14 +957,20 @@ Constraints:
 
 ```python
 CheckConstraint(
-    condition=(Q(visibility="client") & Q(published_at__isnull=False)
-               & ~Q(client_title=""))
-    | (~Q(visibility="client") & Q(published_at__isnull=True)
-       & Q(published_by__isnull=True)),
+    condition=(
+        Q(visibility="client") & Q(published_at__isnull=False) & ~Q(client_title="")
+    )
+    | (
+        ~Q(visibility="client")
+        & Q(published_at__isnull=True)
+        & Q(published_by__isnull=True)
+    ),
     name="task_publication_consistent",
 )
-CheckConstraint(condition=Q(visibility__in=["internal", "project", "client"]),
-                name="task_visibility_valid")
+CheckConstraint(
+    condition=Q(visibility__in=["internal", "project", "client"]),
+    name="task_visibility_valid",
+)
 Index(fields=["visibility", "published_at"], name="task_visibility_idx")
 ```
 

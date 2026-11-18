@@ -264,8 +264,13 @@ design §5.8–5.9 and §13.2.
 **Files / symbols:** `apps/projects/models.py:47-53`
 
 ```python
-team = models.ForeignKey("teams.Team", null=True, blank=True,
-                         on_delete=models.SET_NULL, related_name="projects")
+team = models.ForeignKey(
+    "teams.Team",
+    null=True,
+    blank=True,
+    on_delete=models.SET_NULL,
+    related_name="projects",
+)
 ```
 
 Used at: `apps/projects/forms.py:32`, `apps/projects/views.py:22,70`
@@ -425,6 +430,8 @@ Membership in a higher rank implies every lower-rank capability.
 
 ```python
 ROLE_RANK = {Role.MEMBER: 10, Role.ADMIN: 20, Role.OWNER: 30}
+
+
 def role_at_least(role, minimum):
     return ROLE_RANK.get(role, 0) >= ROLE_RANK[minimum]
 ```
@@ -532,14 +539,14 @@ names, priorities, and up to 200 characters of comment text:
 
 ```python
 # apps/notifications/events.py:34-35
-title=f"You were assigned “{task.title}”",
-body=f"Project: {task.project.name} · Priority: {task.get_priority_display()}",
+title = (f"You were assigned “{task.title}”",)
+body = (f"Project: {task.project.name} · Priority: {task.get_priority_display()}",)
 ```
 
 ```python
 # apps/notifications/events.py:124-125
-title=f"New comment on “{task.title}”",
-body=comment.body[:200],
+title = (f"New comment on “{task.title}”",)
+body = (comment.body[:200],)
 ```
 
 `notify()` performs no check on the recipient's membership type or current
@@ -1045,8 +1052,11 @@ moments the dispatcher re-reads only the row and its notification:
 
 ```python
 # apps/notifications/dispatcher.py
-delivery = NotificationDelivery.objects.select_for_update() \
-    .select_related("notification", "notification__recipient").get(pk=delivery_id)
+delivery = (
+    NotificationDelivery.objects.select_for_update()
+    .select_related("notification", "notification__recipient")
+    .get(pk=delivery_id)
+)
 if delivery.status != DeliveryStatus.PENDING:
     continue
 _attempt(delivery, report)
