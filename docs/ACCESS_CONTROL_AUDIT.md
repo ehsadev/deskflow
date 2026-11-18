@@ -1,7 +1,18 @@
 # Access control audit
 
-**Document revision:** 8 — Phase 23.5.1 correction. AC-22 and AC-23 no longer
-claim that a membership transition disables notification preferences: the
+**Document revision:** 9 — Phase 23.5.2 correction. AC-22 now records that the
+grant authority for an invitation is the **persisted inviter**, revalidated at
+creation and again at acceptance, and never the invitee; that
+`organization.manage_roles` governs a Role *definition* while granting an existing
+definition uses `organization.manage_members` plus `require_grantable`; and that
+session authorization versions are replaced only at a genuine authentication
+boundary or extended by exactly one new Organization, with a missing, malformed or
+boolean value treated as a mismatch (design §7.4, §9.5, §9.7). AC-12 states the
+notification reference contract for `comment`: it resolves to the comment, is
+tenant-checked through the comment's own organization and parent, and is never
+resolved to the parent Task or Ticket (design §10.2d). Revision 8 remains in
+force: AC-22 and AC-23 no longer claim that a membership transition disables
+notification preferences: the
 `NotificationPreference` model is account-wide (`user`, `channel`, `event_type`,
 `is_enabled`; no organization FK), so a tenant transition that rewrote it would
 change the same person's notifications in an unrelated organization, and the
@@ -24,8 +35,8 @@ code does.
 **Audit date:** 2026-11-17
 **Review history:** documents reviewed at
 `e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3) and independently
-reviewed in Phase 23.5; corrected in Phase 23.5.1 without re-reading the source,
-so every code citation below still refers to `d87b4f2`.
+reviewed in Phase 23.5; corrected in Phase 23.5.1 and Phase 23.5.2 without
+re-reading the source, so every code citation below still refers to `d87b4f2`.
 **Method:** static inspection of the working tree at the revision above.
 **Tests executed during this audit:** none. No migrations were run, no server
 was started, and no browser surface was exercised. Every behavioural statement
@@ -674,6 +685,13 @@ stored `url` is a hint, not a capability — after this change it is re-derived
 from the resolved object rather than followed, and a same-origin path is never
 accepted as evidence of permission (design §10.2e).
 
+Resolution is by `object_type` + `object_id`, and the legacy `Notification.task` /
+`ticket` fields are lifecycle references only. A `comment` reference resolves to
+the `Comment` through its own organization and parent relationship — never to the
+parent Task or Ticket, even when the parent is what the recipient can read — and a
+comment whose parent disagrees with the legacy FK renders the fallback (design
+§10.2d).
+
 **Dependencies.** AC-01, AC-06.
 
 ---
@@ -1036,8 +1054,12 @@ external deliveries; it writes no notification preference.
 External → internal requires a role that is active, organization-scoped, and
 owned by the same organization — a seeded instance or a custom role — and
 `require_grantable` requires every permission in it to be one the actor already
-holds at organization scope, with no hard-coded list of "sensitive" codes. A
-global System Role template, a role from another organization, an inactive role
+holds at organization scope, with no hard-coded list of "sensitive" codes.
+`organization.manage_roles` is deliberately not part of that check: it governs
+creating, editing and deactivating a Role *definition*, while granting an existing
+definition needs `organization.manage_members` plus `require_grantable` (design
+§7.4, OPEN-7 for the one combination still open). A global System Role template,
+a role from another organization, an inactive role
 and a project- or team-scoped role are all rejected by the same predicate that
 validates every assignment. It never restores a historical role, a project
 membership or a team membership, and it never reads or writes a
@@ -1045,6 +1067,24 @@ membership or a team membership, and it never reads or writes a
 with no transition row. Every check runs before the first write, so a rejected
 call changes nothing. Exactly one `MembershipTransition` row per real transition
 carries the actor, reason, previous/new type, revoked ids and `granted_role`.
+
+**Invitation acceptance is not a transition writer and not a grant of authority.**
+It creates or reactivates an internal membership and refuses an existing external
+row with `membership_external`. The role it applies is authorized by the persisted
+`invited_by`: the inviter's active internal membership,
+`organization.manage_members` and `require_grantable` are revalidated at
+acceptance, and a failure raises a typed error with no membership change and no
+consumed invitation. The invitee's authentication proves identity only and is
+never used as the granting authority, and no fallback to their permissions, no
+downgrade and no default-role substitution exists (design §9.7).
+
+**Session invalidation is per organization, and never self-healing.** A fresh
+authentication rebuilds `session["authorization_versions"]`; a newly gained
+membership adds exactly one entry and preserves every other; switching the active
+organization writes `current_organization_id` only. A missing, malformed,
+boolean or different value is a mismatch for that tenant and is never repaired from
+the database, because a repair would make every revocation and every conversion
+invisible to the session (design §9.5).
 
 Notifications are handled at all three layers, not by the preference write:
 creation-time refusal (AC-11), render-time resolution of the referenced object,

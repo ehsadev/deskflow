@@ -5,7 +5,12 @@
 **Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`;
 plan last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3),
 independently reviewed in Phase 23.5 and corrected in Phase 23.5.1.
-**Document revision:** 8 — Phase 23.5.1 correction (resolves the Phase 23.5 review
+**Document revision:** 9 — Phase 23.5.2 correction (adds the invitation authorization
+lifecycle of design §9.7 to §5.6 and §9.7, splits session establishment into a
+fresh-authentication rebuild and a single-Organization add with fail-closed
+handling of an existing key, states the per-type notification reference contract
+including `comment` for the backfill, and adds direct `can()` regressions to §8.5).
+**Document revision 8** — Phase 23.5.1 correction (resolves the Phase 23.5 review
 findings for this plan: the `legacy_role` removals move into the migration history
 of each app that owns the field, the `ProjectTeam` backfill is complete and uses
 only historical models, the writer manifest states that no historical assignment
@@ -757,10 +762,26 @@ path (`apps/organizations/models.py:271`). The contract after Phase 3 is exact:
 
 | Existing row for (organization, user) | Behaviour |
 |---|---|
-| none | create an `internal` membership through the approved creation path, with the invitation's role resolved by `resolve_assignable_role(..., scope_type="organization")` and checked by `require_grantable` (design §7.4) |
-| internal, inactive | reactivate it and apply the invitation's role, exactly as today; the type stays `internal` |
-| internal, active | idempotent success: the row is not modified and the invitation is consumed |
+| none | create an `internal` membership through the approved creation path, with the invitation's role re-resolved by `resolve_assignable_role(..., scope_type="organization")` and re-checked by `require_grantable` **against the persisted inviter**, then add the session entry for this organization only (design §7.4, §9.5, §9.7) |
+| internal, inactive | reactivate it and apply the invitation's role, exactly as today; the type stays `internal`; the session gains this organization's entry, or the flow fails closed with `authorization_version_conflict` when an entry already exists (design §9.5) |
+| internal, active | idempotent success: the row is not modified, no session entry is written (no authorization state changed), and the invitation is consumed |
 | **external** (active or inactive) | **refuse** with the typed error `membership_external`; the membership, its `organization_role` and its `authorization_version` are unchanged, and the invitation is **not** consumed (`accepted_at` stays `NULL`, so it remains actionable or can be revoked) |
+
+**Who authorizes the grant.** The invitee's authentication proves identity only.
+At creation the actor is the inviter, checked for `organization.manage_members`
+and `require_grantable` against the proposed role. At acceptance the inviter is
+read from the persisted `invited_by` and **both** checks are repeated against
+their *current* active internal membership and permission set, together with
+invitation state, expiration, single use and organization consistency. A `NULL`,
+inactive, deleted, no-longer-member or no-longer-permitted inviter raises a typed
+error (`inviter_missing`, `inviter_inactive`, `inviter_not_member`,
+`inviter_not_permitted`), and an unassignable or ungrantable role raises
+`role_not_assignable` / `role_not_grantable`; either way no membership is created
+or modified and `accepted_at` stays `NULL`. The invitee's own permissions are
+never consulted, no fallback to them exists, and no lesser, alternative or
+default role is substituted. The full lifecycle is design §9.7; the one policy
+question it leaves open is OPEN-8 (refusal when the inviter lost authority),
+which is recorded there rather than decided here.
 
 Refusal rather than conversion is deliberate. Acceptance is reachable with an
 invitation token by a user who holds no organization authority, so converting
@@ -989,6 +1010,49 @@ invitation acceptance.
   membership in one organization does not suppress an authorized notification for
   the same user in another.
 - An external member's `project_lead` assignment is rejected by the allowlist.
+
+Invitation authorization lifecycle (design §9.7) — planned, none implemented:
+
+- Inviter loses `organization.manage_members` between creation and acceptance:
+  acceptance raises `inviter_not_permitted`, creates or modifies no membership,
+  and leaves `accepted_at` `NULL`.
+- Inviter loses the authority to grant the proposed role (a permission is added to
+  the role that the inviter does not hold): `role_not_grantable`, nothing written.
+- Inviter's membership is deactivated or converted to `external`:
+  `inviter_not_member`, nothing written.
+- Inviter account becomes inactive, or `invited_by` becomes `NULL` on deletion:
+  `inviter_inactive` / `inviter_missing`, nothing written.
+- Proposed role is deactivated before acceptance: `role_not_assignable`.
+- An invitee holding **no** management permission still accepts a valid
+  invitation, because the inviter's authority — not the invitee's — is checked.
+- An invitee who happens to be an organization administrator cannot use their own
+  permissions to replace the inviter's grant authority: the role is read from the
+  invitation row, the inviter is still revalidated, and no substitution or
+  downgrade occurs.
+- Failed acceptance leaves the invitation row and every existing membership
+  unchanged — assert before/after equality on `accepted_at`, `revoked_at`,
+  `membership_type`, `organization_role` and `authorization_version`.
+- An existing external membership still returns `membership_external` (the row
+  above), and the invitation is not consumed.
+
+Session authorization-version operations (design §9.5) — planned:
+
+- A stale Organization A entry stays stale after accepting an invitation to
+  Organization B: the add operation writes B and changes nothing in A.
+- Invitation acceptance adds B without changing any other key or value (assert
+  equality on every pre-existing entry, not only on A).
+- `create_organization` adds the new organization and refreshes no existing entry.
+- Switching organizations repairs nothing: a missing or mismatched entry stays
+  missing or mismatched, and `current_organization_id` is the only session write.
+- A missing entry fails closed for that tenant and leaves other tenants usable.
+- A malformed mapping (`None`, a list, a tuple, a string, a non-uuid key) fails
+  closed.
+- `True`/`False` is not accepted as an integer version, even though
+  `isinstance(True, int)` is true.
+- Only a genuine fresh authentication may replace the mapping: an attempt by
+  invitation acceptance, organization creation, switching or notification-driven
+  switching to rebuild it is a defect, and the existing-key case raises
+  `authorization_version_conflict` instead of overwriting the entry.
 
 ### 5.8 Acceptance criteria
 
@@ -1398,6 +1462,15 @@ queryset **and** on the detail path, because they are separate code:
 - A stale, missing or non-integer session `authorization_version` entry denies
   that organization and nothing else; it is never repaired by copying the current
   database value into the session.
+- `can()` is tested **directly**, not only through a view or a service: a
+  project-scoped code with `project=None` denies; with a project from another
+  organization it denies even when `ctx.org_perms` holds that code; a team-scoped
+  code behaves identically; a supplied `obj` from another organization denies;
+  an object that is not a child of the supplied scope object denies; an unknown
+  code or an inactive context denies; and a `project`/`team` argument passed to an
+  organization-scoped code denies. `admitted()`, `project_perms()` and
+  `team_perms()` are asserted to return `False`/`EMPTY` for a foreign scope object
+  before any membership row is read.
 
 ### 8.6 Acceptance criteria
 
@@ -1509,7 +1582,17 @@ below describes existing behaviour.
 - The backfill reports, and does not guess: a row with both `task` and `ticket`
   set, or with neither set and no derivable reference, is logged with its id and
   left `object_type=""`, so it renders the fallback. It never picks one of two
-  conflicting legacy references.
+  conflicting legacy references, and it never guesses an object identity from a
+  URL, a title or an `Activity` row.
+- `comment` references are **not** produced by the backfill: no existing row
+  carries one, so the type appears only from Phase 7 code onwards. From then on
+  the reference contract of design §10.2d applies — a comment reference resolves to
+  the `Comment` itself, its tenant is checked through the comment's own
+  `organization` **and** its parent, and its legacy FK must mirror
+  `comment.task_id` or `comment.ticket_id` (both `NULL` when the comment names
+  neither parent). A mismatched parent FK is a corrupted row and renders the
+  fallback; the parent task or ticket is never resolved as a substitute object and
+  never acts as an alternative authorization reference.
 - `Notification.task`/`ticket` are not read as an authorization fallback. A row
   whose generic reference disagrees with the legacy FK is a corrupted row and
   renders the fallback, not the FK's object (design §10.2d).
@@ -1580,6 +1663,10 @@ below describes existing behaviour.
 - A legacy notification (`payload_safe=False`) for an object the recipient can no
   longer read renders without its stored title/body, and its link lands in the
   inbox.
+- A `comment` notification resolves to the comment, never to its task: a recipient
+  who can read the task but not the comment gets the fallback, and a comment whose
+  parent FK disagrees with `Notification.task`/`ticket` renders the fallback rather
+  than the parent object.
 - A notification pointing at an unpublished task renders through the fallback and
   never shows the `client_title` from the payload.
 - `PATCH` with `visibility`/`published_at`/`client_title` is rejected.
@@ -1745,7 +1832,7 @@ planned rather than assigned a line number.
 | 1 | Authoritative transition | `convert_membership_type` | transitions an existing membership | `internal → external`, `external → internal` | authorization, same-type no-op, `require_external_rollout()` before the first write, assignment revocation in both directions with **no** historical assignment restored, `authorization_version` bump, one `MembershipTransition` row, one transaction | `apps/organizations/services.py` (planned; design §9.5) | no |
 | 2 | Approved creation | `create_organization` initial owner membership | creates | `internal` only | literal value, not a caller argument; organization role is active, organization-scoped and tenant-owned (§5.2) | `apps/organizations/services.py:34` | no |
 | 3 | Approved creation | `add_or_invite_member` direct add | creates | `internal` only | literal value; role resolved by `resolve_assignable_role`; no external keyword, form field or request value | `apps/organizations/services.py:89` | no |
-| 4 | Approved creation | `Invitation.accept` | creates or reactivates | `internal` only | literal value, never read from the invitation, the form or the request; an existing external row is refused with `membership_external`, not flipped and not converted here — writer 1 is the only way | `apps/organizations/models.py:271` | no |
+| 4 | Approved creation | `Invitation.accept` | creates or reactivates | `internal` only | literal value, never read from the invitation, the form or the request; the role is re-resolved and re-checked with `require_grantable` **against the persisted inviter's current authority**, never the invitee's (design §9.7); an existing external row is refused with `membership_external`, not flipped and not converted here — writer 1 is the only way | `apps/organizations/models.py:271` | no |
 | 5 | Migration | `organizations/0003_backfill_membership_role` | assigns the column to every existing row | `internal` only | one-time backfill; not application code and not callable from a request, command or script | planned file, §5.2 | yes |
 
 Invitation *creation* (`add_or_invite_member`'s invitation branch) writes an
@@ -1884,8 +1971,11 @@ preference write:
 | 20 | A path other than `convert_membership_type` attempting to change an existing type | not supported; the inventory flags it, and no approved writer performs it |
 | 21 | Approved paths after the allowlist correction | owner creation, direct add, invitation acceptance and conversion all still function, and each appears in the manifest with its source location |
 | 22 | `Invitation.accept` where an external membership already exists | typed `membership_external`; no type change, no role change, no `authorization_version` change, invitation still actionable; the case is reported, and the operator must use the transition service |
+| 23 | Invitation creation by an actor without `organization.manage_members`, or with a role they cannot grant | typed refusal; no `Invitation` row is written |
+| 24 | Invitation acceptance after the inviter lost `manage_members`, lost the ability to grant the role, was deactivated, converted to external or deleted | typed refusal; no membership created or modified, `accepted_at` still `NULL`, invitation still actionable |
+| 25 | Invitation acceptance by an invitee who is themselves an organization administrator | the role comes from the invitation row and the inviter is still revalidated; the invitee's permissions are never consulted and no substitution or downgrade occurs |
 
-Rows 14–16 and 19–22 test the control that will exist — a static manifest with a
+Rows 14–16 and 19–25 test the control that will exist — a static manifest with a
 review rule and a writer inventory — rather than a trap that does not: no test
 asserts that `save()` or `objects.create()` raises for an unapproved `external`,
 because Django does not call `clean()` and such an assertion would be false. Rows

@@ -1,7 +1,21 @@
 # Access control design
 
 **Status:** design only — nothing in this document is implemented.
-**Document revision:** 8 — Phase 23.5.1 correction (resolves the Phase 23.5 review
+**Document revision:** 9 — Phase 23.5.2 correction (resolves the five remaining
+consistency findings A–E of the Phase 23.5.1 review: session authorization
+versions have two operations with different contracts — a fresh-authentication
+rebuild and a single-Organization add that fails closed on an existing key — so no
+invitation or organization creation can refresh a stale tenant (§9.5); role
+*definition* management and role *granting* are separated, so
+`organization.manage_roles` is no longer an implicit second permission on a
+membership operation (§7.4); the invitation lifecycle names the persisted inviter
+as the grant authority at both creation and acceptance, never the invitee (§9.7);
+generic notification references have a per-type consistency contract that covers
+`comment` without inventing a direct foreign key (§10.2d); and `can()` is
+independently fail-closed on scope and tenant (§12). Revision 8 remains in force
+and is summarized next.)
+
+**Document revision 8** — Phase 23.5.1 correction (resolves the Phase 23.5 review
 findings F-01–F-14: the project-admission predicate and `task_visible` now carry
 an explicit tenant boundary first and never admit through a `TeamMembership`, the
 per-organization session `authorization_version` contract is defined, notification
@@ -20,7 +34,8 @@ requires the External Membership Readiness Gate in migration plan §9.8.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2` (2026-11-17);
 documents last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde`
 (Phase 23.4.3), independently reviewed in Phase 23.5 and corrected in
-Phase 23.5.1. The code evidence is unchanged by those corrections.
+Phase 23.5.1 and Phase 23.5.2. The code evidence is unchanged by those
+corrections; they correct what the documents specify and claim.
 **Companion documents:** `ACCESS_CONTROL_AUDIT.md` (evidence for the current
 state) and `ACCESS_CONTROL_MIGRATION_PLAN.md` (how to get from here to there).
 
@@ -292,7 +307,9 @@ erDiagram
     }
     Comment {
         uuid id PK
-        uuid task FK
+        uuid organization FK
+        uuid task FK (nullable)
+        uuid ticket FK (nullable)
         string visibility
         datetime published_at
         uuid published_by FK
@@ -516,7 +533,7 @@ carries one:
 |---|---|---|
 | `membership_type` | `internal` \| `external` | Default `internal`. Not a generic form field: changed only by `convert_membership_type` (§9.5). |
 | `organization_role` | FK → Role, **nullable** | `NULL` iff `membership_type = "external"`. Must be active, organization-scoped, and owned by this organization — a seeded instance or a custom role, never a global template (§5.2). |
-| `authorization_version` | int, default 0 | Incremented by a type transition; the session stores one value per organization (`session["authorization_versions"][organization_id]`), so a transition invalidates existing sessions for that user in that organization and leaves other tenants' entries untouched (§9.5). |
+| `authorization_version` | int, default 0 | Incremented by a type transition; the session stores one value per organization (`session["authorization_versions"]["<organization uuid>"]`), so a transition invalidates existing sessions for that user in that organization and leaves other tenants' entries untouched. The entry is established only at sign-in or added one Organization at a time when a membership is gained (§9.5). |
 | `is_active` | bool | Unchanged. |
 
 **DECISION — the generic `role` field is not reused across scopes.** The
@@ -746,7 +763,7 @@ be granted. The last column marks whether a current DeskFlow surface needs it.
 | `organization.deactivate` | Organization | future; reserved |
 | `organization.view_members` | Organization | `MembershipViewSet` (`apps/api/views.py:89-99`) |
 | `organization.manage_members` | Organization | invite/remove/role change (`apps/organizations/views.py:109,147,169`) |
-| `organization.manage_roles` | Organization | role editor (new) |
+| `organization.manage_roles` | Organization | role *definition* editor (new); never required to grant an existing definition — §7.4 |
 | `organization.transfer_ownership` | Organization | owner promotion (`MembershipRoleForm`) |
 | `organization.manage_teams` | Organization | `teams:create`, team deletion |
 | `organization.manage_projects` | Organization | `projects:create` |
@@ -965,7 +982,27 @@ redesign keeps that boundary instead of widening it.
 
 ### 7.4 Role editing rules
 
-An actor may create, edit, deactivate, or assign a custom role only if:
+**Two operations, two authorities (F-B).** Managing a Role *definition* and
+granting an existing Role to a Membership are different operations. The previous
+revision ran them together — requiring `organization.manage_roles` "to assign a
+custom role" — which made it a second mandatory permission on every membership
+operation and contradicted both OPEN-7 and the interim grant rule below.
+
+| Operation | Required authorization |
+|---|---|
+| Create a Role definition | `organization.manage_roles` |
+| Edit a Role definition | `organization.manage_roles` |
+| Deactivate a Role definition | `organization.manage_roles` |
+| Assign or change a Role inside an authorized Membership operation | `organization.manage_members` plus `require_grantable` |
+| Convert a Membership type | the transition authorization contract (§9.5) plus `require_grantable` where a Role is assigned or restored |
+| Accept an Invitation | the invitation authorization contract (§9.7), evaluated on the persisted inviter and never on the invitee |
+
+The distinction is the one that matters operationally: `organization.manage_roles`
+answers "may this actor change what a role *means*", and `require_grantable`
+answers "may this actor hand out what this role *already* is". Neither implies the
+other, and no membership operation requires both.
+
+An actor may create, edit, or deactivate a Role **definition** only if:
 
 1. they hold `organization.manage_roles` at the organization, and
 2. the role's `scope_type` is one they can administer, and
@@ -978,9 +1015,9 @@ ranked model did not have. Without it, an organization admin could compose a
 role granting a capability they cannot exercise themselves, and hand it out.
 
 **DECISION — one grantability predicate, `require_grantable`.** Granting an
-existing Organization Role through *any* path — `add_or_invite_member`,
-`Invitation.accept` or `convert_membership_type` — calls the same helper in
-`apps/access/services.py`:
+existing Organization Role through *any* path — `add_or_invite_member`, invitation
+creation and acceptance (evaluated on the persisted inviter, §9.7) or
+`convert_membership_type` — calls the same helper in `apps/access/services.py`:
 
 ```
 require_grantable(actor, role, *, organization)          # raises ValidationError
@@ -1015,18 +1052,26 @@ nothing — no membership change, no assignment change, no `MembershipTransition
 `MembershipRoleForm.clean_role` check (`apps/organizations/forms.py:63-75`) is
 kept in the new service rather than replaced by a role-name comparison.
 
+`organization.manage_roles` appears in none of these four questions, and that is
+deliberate: it is a definition-editing permission (§7.4 table above), not a grant
+permission, so it is never added as an implicit precondition of a membership
+operation — neither on `add_or_invite_member`, nor on invitation acceptance, nor
+on `convert_membership_type`.
+
 **OPEN-7 — is `organization.manage_roles` independently required to grant a role
-in a membership operation?** The interim rule above requires
+in a membership operation?** *What is settled:* the table above requires
 `organization.manage_members` for the operation and rule 3 for the grant, and does
-**not** require `organization.manage_roles`, because `add_or_invite_member`
-already grants an Organization Role today through exactly that combination;
-requiring the extra permission only on the conversion path would make two paths
-that grant the same thing disagree. Both seeded administrative presets hold
-`organization.manage_roles` anyway (§7.1), so no approved behaviour changes either
-way. The unresolved part is a *custom* role holding `manage_members` without
-`manage_roles`. Recorded as OPEN-7 (§16); it must be answered before Phase 3
-ships the transition service, and the answer is one predicate, not a second code
-path.
+**not** require `organization.manage_roles`; `manage_roles` governs the definition,
+never the grant, so it is not a second permission on any membership path. *What
+remains open:* whether the approved product model wants a custom role that holds
+`manage_members` without `manage_roles` to be able to hand out a role at all.
+Requiring the extra permission on one path only would make two paths that grant
+the same thing disagree, so whatever the answer is, it is one predicate applied to
+`add_or_invite_member`, invitation creation and `convert_membership_type`
+simultaneously — never a second code path. Both seeded administrative presets hold
+`organization.manage_roles` anyway (§7.1), so either answer leaves approved
+behaviour unchanged. Recorded as OPEN-7 (§16); it must be answered before Phase 3
+ships the transition service.
 
 5. `organization.access_all_projects` and `organization.access_all_teams` are
    covered by rule 3 by construction: only holders may grant them, so a role
@@ -1500,12 +1545,72 @@ An organization id is present only for a tenant whose version was established by
 trusted flow. An absent key is a mismatch; it is never treated as `0`, and a
 missing key is never created on read.
 
-*Establishment.* Exactly two places affect it:
+*Establishment — two operations, two contracts.* A per-organization mapping can be
+written in exactly two ways, and they are not the same function. One rebuilds the
+whole map at an authentication boundary; the other adds a single new tenant and
+leaves everything else untouched. Sharing one "sync from the database" helper
+between them is the silent repair this section forbids, so the split is part of
+the contract, not an implementation detail.
 
-| Writer | When | What it writes |
+| Operation | May run only when | What it may write |
 |---|---|---|
-| `establish_authorization_versions(session, user)` in `apps/organizations/session.py` (new), called from the login flow (`django.contrib.auth.login`, `apps/accounts/views.py`) and after a successful `Invitation.accept`, `create_organization` or any flow that signs the user in | the session is created or replaced | one entry per **active** membership read from the database at that moment |
-| `convert_membership_type` (§9.5) | a real transition | nothing in the session; it increments the database value, which is what makes the stored entry stale |
+| `establish_authorization_versions(session, user)` in `apps/organizations/session.py` (new) — **fresh authentication** | a genuinely new authenticated session, or an existing session deliberately replaced after successful reauthentication | rebuilds the whole mapping: one entry per **active** membership read from the database at that moment |
+| `add_authorization_version(session, membership)` in the same module — **one newly gained Organization** | an already authenticated user legitimately gains one new Organization membership through an approved flow | adds or initializes only `str(membership.organization_id)`, and preserves every other entry byte for byte |
+
+`convert_membership_type` (§9.5) writes nothing in the session: it increments the
+database value, which is what makes the stored entry stale.
+
+*Fresh authentication.* `establish_authorization_versions` is the only operation
+that may replace the mapping, and it runs only at an authentication boundary: the
+login flow (`django.contrib.auth.login`, `apps/accounts/views.py`), a sign-up that
+logs the user in, or an explicit reauthentication challenge. It reads the user's
+active memberships and writes one entry each. Django's `login()` rotates the
+session key and `cycle_key()` keeps the session data, so the helper writes into
+the session **after** `login()` has run — the fixation defence is that key
+rotation, and the mapping is written after it, never merged into a session that
+was not re-established. It is **never** called because a user accepted an
+invitation, created an organization, switched the active organization, opened a
+notification, or gained a membership some other way: any of those would refresh a
+stale entry for a tenant the session had already lost, which is precisely the
+failure the check exists to catch.
+
+*Adding one Organization.* `add_authorization_version(session, membership)` is the
+only permitted write for an already authenticated user who gains a new membership
+(`Invitation.accept` creating or reactivating a row, `create_organization`'s
+initial owner membership, and any future membership-creation flow). Its contract:
+
+- it writes exactly one key, `str(membership.organization_id)`, with the
+  `authorization_version` the membership committed in that same transaction;
+- every other key and value is left exactly as it was: it never re-reads another
+  membership, never rebuilds the map, never removes an entry, and never
+  normalizes the dict;
+- if the key already exists it **fails closed** rather than replacing it. A new
+  membership in a tenant that already has an entry means the session was
+  established while that tenant was usable and the entry can only be stale or the
+  session corrupt. The operation raises `authorization_version_conflict`, the
+  surrounding transaction rolls back, the membership write does not commit and the
+  invitation is not consumed; recovery is reauthentication, which rebuilds the map
+  from the database, never a repaired entry. The one legitimate exception is
+  documented below: an already-active internal membership is an idempotent
+  success and calls **no** writer at all;
+- it is transactional with the membership: an entry never exists for a membership
+  that rolled back, and a membership never commits without its entry or an
+  explicit reauthentication step in the same response;
+- it grants nothing by itself. The middleware still requires an active membership,
+  and the value it writes equals the version that membership already holds, so
+  the entry cannot authorize more than the row does.
+
+The flows, and which operation each one may call:
+
+| Flow | Session write |
+|---|---|
+| Login, sign-up that signs in, reauthentication challenge | `establish_authorization_versions` (A) |
+| `Invitation.accept` creating or reactivating an `internal` membership | `add_authorization_version` for that organization only (B); `authorization_version_conflict` if the key exists |
+| `Invitation.accept` for an already-active internal membership (idempotent success) | **none** — no membership row changed, so no authorization state changed |
+| `create_organization` | `add_authorization_version` for the new organization only (B); the organization is new, so a conflict means a corrupt session and fails closed |
+| Organization switching (the switch view, the middleware's first-membership fallback) | **none** — `current_organization_id` only |
+| Notification-driven organization selection | **none** — it goes through the switch path |
+| Any future membership-creation flow | **B**, unless it is itself an authentication boundary, in which case **A** and the flow must say so explicitly |
 
 Organization *selection* — the middleware's first-membership fallback and the
 switch view that writes `SESSION_KEY` (`apps/organizations/views.py:95,208`) —
@@ -1522,7 +1627,7 @@ integer match as a mismatch for that organization:
 | Entry present and equal | membership context established |
 | Entry present and different | mismatch → fail closed for that organization |
 | Entry missing (session predates the field, organization added after login, entry removed, wrong key type) | mismatch → fail closed |
-| Session value is not a dict, the entry is not an `int`, or the key is not the canonical uuid string | mismatch → fail closed |
+| Session value is not a dict, the entry is not an `int`, the entry is a `bool` (`isinstance(True, int)` is true, so it is rejected explicitly), or the key is not the canonical uuid string | mismatch → fail closed |
 
 *Fail-closed behaviour.* A mismatch produces the same outcome as an inactive
 membership for that tenant: `request.membership` and `request.organization` are
@@ -1850,6 +1955,113 @@ observe any of that; it verifies the contract version and the flag. Missing or
 malformed evidence reads as not ready and leaves the gate closed, and readiness is
 re-established separately for every deployment and after every rollback.
 
+### 9.7 Invitation authorization lifecycle (creation ⇄ acceptance)
+
+**The gap this closes (F-C).** The existing method is
+`Invitation.accept(self, user) -> Membership` (`apps/organizations/models.py:245`):
+`user` is the **invitee**. Requiring `require_grantable` "on acceptance" would
+therefore evaluate the invitee's permissions, and a person with no authority in
+the organization would acquire the authority to approve their own role by holding
+a token. The invitee's authentication proves identity; the grant authority belongs
+to someone else, and this section says who, checked when.
+
+**The persisted inviter is the grant authority.** `Invitation` already carries
+`organization`, `email`, `role`, `token`, `invited_by` (nullable `SET_NULL`),
+`expires_at`, `accepted_at` and `revoked_at`
+(`apps/organizations/models.py:167-191`). No new column is needed for the
+contract, and `Invitation` deliberately has **no** `membership_type` field, so an
+invitation can never express a type.
+
+*At creation* (the invitation branch of `add_or_invite_member`, and
+`InvitationForm` once the Phase 3 step removes `owner` from its choices), in one
+transaction:
+
+1. the actor is authenticated and active, and is recorded as the invitation's
+   `invited_by`;
+2. the actor holds `organization.manage_members` in the target organization
+   through an active internal membership (the ordinary `has_permission` check,
+   §12);
+3. the proposed role passes
+   `resolve_assignable_role(..., scope_type="organization")` — active,
+   organization-scoped, owned by the target organization, never a global
+   template (§5.2);
+4. `require_grantable(actor, role, organization=target)` passes, so the actor
+   cannot invite anyone into a role that reaches beyond their own permission set
+   (§7.4);
+5. the organization, the intended role and the inviter are written on the row, and
+   `accepted_at`/`revoked_at` stay `NULL`.
+
+A refusal at any step writes nothing. The invitee supplies nothing but the token
+and their own authenticated identity: the role is read from the row created in
+step 5, never from a form, a request value, a default or an invitee-supplied
+field.
+
+*At acceptance* (`Invitation.accept`), in one transaction with the invitation row
+locked (`select_for_update`):
+
+1. **Identity and address.** The authenticated user's email equals the
+   invitation's, and the account's email is verified — the existing checks, kept;
+2. **State.** The invitation is actionable: not accepted, not revoked, not
+   expired; its organization is read from the row (never from the session or a
+   request parameter) and is still `is_active`;
+3. **Inviter resolution.** `invited_by` is read from the persisted row. `NULL`,
+   an inactive inviter or a deleted one fails closed;
+4. **Inviter authority, re-read now.** The inviter's membership in that
+   organization is active and `internal`, and they currently hold
+   `organization.manage_members` there. A membership revoked, deactivated or
+   converted to `external` since creation denies acceptance;
+5. **Role revalidation.** The invitation's role is re-resolved through
+   `resolve_assignable_role(..., scope_type="organization")` and re-checked with
+   `require_grantable(inviter, role, organization=...)` against the inviter's
+   **current** permission set. A role deactivated, moved, re-scoped, or given a
+   permission beyond the inviter's set since creation denies acceptance;
+6. **Existing-row rule.** If a row already exists for (organization, user) it is
+   `internal` and the acceptance semantics of migration plan §5.6 apply
+   (reactivate an inactive row with the invitation's role; an already-active row
+   is idempotent success). An `external` row of either state raises
+   `membership_external` and consumes nothing (§9.6);
+7. **Write.** Only after 1–6: create or reactivate the membership with
+   `membership_type="internal"` as a literal and the revalidated role, add the
+   session entry for this organization only (§9.5, operation B), and set
+   `accepted_at` — all in the same transaction.
+
+A failure in steps 1–6 raises a typed error and writes nothing: no membership is
+created, no existing membership is modified, `accepted_at` stays `NULL` so the
+invitation is still actionable or revocable, and no log line carries object
+content. There is **no** fallback to the invitee's permissions, no downgrade to a
+lesser role, no substitution of a default role, and no retry that skips a failed
+step. Holding a token confers nothing beyond the right to be the invitee.
+
+**Typed refusals (planned, none implemented):** `invitation_expired`,
+`invitation_revoked`, `invitation_consumed`, `invitation_email_mismatch`,
+`invitation_email_unverified`, `inviter_missing`, `inviter_inactive`,
+`inviter_not_member`, `inviter_not_permitted`, `role_not_assignable`,
+`role_not_grantable`, `membership_external`. Each is a fixed code with no object
+content, and each leaves the invitation and every membership unchanged.
+
+**Recorded, not invented.** The contract needs no schema change: `invited_by`,
+`organization`, `role` and `expires_at` already carry what steps 3–5 read, and the
+role is resolved rather than trusted. One policy question is left open because the
+approved decisions do not answer it:
+
+**OPEN-8 — what should happen when the inviter loses the authority to grant before
+acceptance?** This design chooses **refusal**: the invitation is preserved and the
+operator either has the invitation reissued by a currently authorized actor or
+revokes it. The alternative is to treat the invitation as an
+organization-owned offer and re-authorize it at acceptance against whoever
+*currently* administers the organization — which needs an explicit product
+decision, because it changes who the granting actor is and how that is recorded.
+Refusal is the interim rule and what every planned test asserts; the invitee is
+never substituted as the authorizing actor under either policy. A deleted inviter
+is the same question, since `invited_by` is `SET_NULL` and a `NULL` inviter
+currently fails closed. *Blocks:* nothing in Phase 3's transition service; the
+decision is due before Phase 7 enables external memberships, together with
+OPEN-3 and OPEN-7, and it does not gate the migration plan.
+
+Acceptance remains an approved creation path under AC-25: it writes `internal`
+only, it is never a transition writer, and it grants the invitee no
+`organization.manage_members` authority (§9.6).
+
 ---
 
 ## 10. Visibility matrix
@@ -2082,19 +2294,42 @@ dispatch re-check. `Notification.task` and `Notification.ticket` already exist a
 nullable `CASCADE` foreign keys (`apps/notifications/models.py`); they are retained
 as **lifecycle** references only — they preserve the existing cascade behaviour
 when a task or ticket is deleted — and are never consulted to decide access or to
-choose a different object. The contract:
+choose a different object. Three types are supported and no others; `object_type`
+of `""`, `NULL` or anything else is "no reference" and renders the fallback.
+
+| `object_type` | Resolves to | Tenant check (all must hold) | Expected legacy FK state |
+|---|---|---|---|
+| `task` | the `Task` itself | `task.organization_id == notification.organization_id` | `Notification.task_id == object_id`, `ticket_id IS NULL` |
+| `ticket` | the `Ticket` itself | `ticket.organization_id == notification.organization_id` | `Notification.ticket_id == object_id`, `task_id IS NULL` |
+| `comment` | the `Comment` itself — **never** its parent Task or Ticket | `comment.organization_id == notification.organization_id`, and the comment's parent (when it has one) belongs to the same organization | `Comment.task_id` set ⇒ `Notification.task_id == comment.task_id`, `ticket_id IS NULL`; `Comment.ticket_id` set ⇒ `Notification.ticket_id == comment.ticket_id`, `task_id IS NULL`; both parent FKs `NULL` ⇒ both notification FKs `NULL` |
+
+`Comment` already carries `organization`, a nullable `task` and a nullable
+`ticket` (`apps/activity/models.py:99-129`), so the parent relationship lives on
+the row and needs no new column and no direct comment FK on `Notification`. A
+comment that names both parents, or whose parent is in another organization, is
+inconsistent and fails closed exactly like a missing object.
 
 - `notify()` writes both representations from the same source in the same
-  statement, so a new row cannot point at two different objects;
-- every read path resolves `object_type` + `object_id`; the legacy FK is not a
+  statement, so a new row cannot point at two different objects. For a comment
+  reference that means `object_type="comment"`, `object_id = comment.pk`, and the
+  legacy FK mirroring `comment.task_id` or `comment.ticket_id`;
+- every read path resolves `object_type` + `object_id` to **that** object. A
+  comment reference never resolves to the parent, and the legacy FK is not a
   fallback when the generic reference is missing or unusable;
-- a row whose generic reference disagrees with its legacy FK, whose `object_type`
-  is unsupported, or whose object is missing, in another tenant or no longer
-  visible, fails closed and renders the fallback in (e) — it is never resolved
-  through the FK instead;
+- the legacy FKs exist only for their documented lifecycle purpose — the existing
+  `CASCADE` behaviour when a task or ticket is deleted — and **never** authorize
+  access, never widen it, and never select a substitute object. A parent FK that
+  matches `comment.task_id` is a consistency fact, not an alternative grant: the
+  decision is made on the `Comment` row through §8.3, and the task is consulted
+  only as a consistency check;
+- a row whose generic reference disagrees with the expected legacy state above,
+  whose `object_type` is unsupported, or whose object is missing, cross-tenant or
+  no longer visible, fails closed and renders the fallback in (e) — it is never
+  resolved through the FK instead;
 - the migration backfills `object_type`/`object_id` **from** the existing FK,
-  deterministically and without rewriting text (migration plan §9.3), and any row
-  with both FKs set or with neither set is reported rather than guessed;
+  deterministically and without rewriting text (migration plan §9.3). It cannot
+  produce `comment`, because no existing row carries a comment reference; that
+  type appears only from Phase 7 code onwards;
 - the legacy fields are removed only in a later contract step: they stay until the
   cascade behaviour is either no longer needed or expressed by the generic
   reference, and that decision belongs to Phase 8 (migration plan §10.1).
@@ -2395,14 +2630,18 @@ resolve(U, O, session):                           # per request only
 
 admitted(ctx, scope):
     if scope is a Project:
+        if scope.organization_id != ctx.O.pk: return False   # tenant boundary
         return active ProjectMembership(scope, ctx.U).exists() \
                or "organization.access_all_projects" in ctx.org_perms
     if scope is a Team:
+        if scope.organization_id != ctx.O.pk: return False
         return active TeamMembership(scope, ctx.U).exists() \
                or "organization.access_all_teams" in ctx.org_perms
+    return False
 
 project_perms(ctx, P):
-    if P.pk in ctx.project_cache: return cached
+    if P is None: return EMPTY
+    if P.pk in ctx.project_cache: return ctx.project_cache[P.pk]
     if P.organization_id != ctx.O.pk: return EMPTY        # tenant boundary
     if not ctx.M.is_active or not admitted(ctx, P): return EMPTY
     perms = set()
@@ -2412,20 +2651,71 @@ project_perms(ctx, P):
     return perms
 
 team_perms(ctx, T):
+    if T is None: return EMPTY
+    if not ctx.M.is_active: return EMPTY
     if ctx.M.membership_type == "external": return EMPTY  # requirement 2.2
     if T.organization_id != ctx.O.pk: return EMPTY
     if not admitted(ctx, T): return EMPTY
     ... active TeamMembership rows ...
 
 can(ctx, code, *, project=None, team=None, obj=None):
-    perm = CATALOG[code]
-    if perm.scope == "organization":
-        return perm in ctx.org_perms
+    # 1. Valid context and a catalog entry, or deny.
+    if ctx is None or not ctx.M.is_active: return False
+    perm = CATALOG.get(code)
+    if perm is None: return False
+    # 2. A supplied object must belong to the active organization.
+    if obj is not None and getattr(obj, "organization_id", None) != ctx.O.pk:
+        return False
+    # 3. Scope objects are proved to be in this tenant BEFORE any permission set
+    #    is consulted, so ctx.org_perms can never satisfy a scoped code across a
+    #    tenant boundary (F-E).
     if perm.scope == "project":
+        if project is None or project.organization_id != ctx.O.pk: return False
+        if obj is not None and getattr(obj, "project_id", None) != project.pk:
+            return False
         return perm in ctx.org_perms or perm in project_perms(ctx, project)
     if perm.scope == "team":
+        if team is None or team.organization_id != ctx.O.pk: return False
         return perm in ctx.org_perms or perm in team_perms(ctx, team)
+    if perm.scope == "organization":
+        if project is not None or team is not None: return False   # wrong scope object
+        return perm in ctx.org_perms
+    return False                                          # unknown scope: deny
 ```
+
+**DECISION — `can()` is independently fail-closed (F-E), not merely safe behind
+`has_permission`.** The previous pseudocode read
+`perm in ctx.org_perms or perm in project_perms(ctx, project)`. Python evaluates
+the left disjunct first, so an actor holding a project-scoped code at organization
+scope was admitted before `project_perms()` ever compared
+`project.organization_id` — correct only while every caller also performed the
+tenant check. Ordering is a fragile guarantee, so `can()` now performs its own
+scope and tenant checks first:
+
+| Input | Result |
+|---|---|
+| missing or non-`Context` `ctx`, or inactive `ctx.M` | `False` |
+| unknown `code`, or a catalog entry with an unknown scope | `False` |
+| project-scoped code with `project is None` | `False` |
+| project-scoped code whose project is in another organization | `False`, before `ctx.org_perms` is read |
+| team-scoped code with `team is None`, or a team in another organization | `False`, before `ctx.org_perms` is read |
+| `obj` supplied whose `organization_id` differs from `ctx.O.pk` | `False` |
+| `obj` supplied that is not a child of the supplied scope object | `False` |
+| `project` or `team` supplied for an organization-scoped code | `False` |
+
+`ctx.org_perms` may still satisfy a project- or team-scoped code — an organization
+administrator holds those capabilities without a `ProjectMembership` — but only
+**after** the supplied object has been proved to be in `ctx.O`. The grant widens
+*what* the actor may do inside the tenant, never *which* tenant.
+
+**The same boundary in every helper.** `admitted()` rejects a foreign project or
+team before any membership query; `project_perms()` and `team_perms()` return
+`EMPTY` for a `None` or foreign scope object and for an inactive membership, and
+`team_perms()` keeps the external-member exclusion first; `task_visible()` and
+`visible_to()` apply `organization=organization` as the first filter (§8.3); and
+`has_permission()` stays the eight-step entry point that performs the tenant check
+before calling any of them (steps 4–6 above). `can()` must not be the only place a
+tenant check happens, and it must not depend on one happening somewhere else.
 
 Complexity: one membership query per request, one role-permission join, at most
 one admission query and one role query per distinct project/team touched.
@@ -2771,14 +3061,26 @@ blocks the role seed migration on it any more.
 - **OPEN-7 — Is `organization.manage_roles` independently required to grant an
   Organization Role during a membership operation?** §7.4 requires
   `organization.manage_members` for the operation and the rule-3 permission
-  subset for the grant, and deliberately does **not** add `manage_roles`, because
-  `add_or_invite_member` already grants roles on that basis today and requiring
-  it only on the conversion path would make two paths that grant the same thing
-  disagree. Both seeded administrative presets hold `organization.manage_roles`
-  (§7.1), so either answer leaves approved behaviour unchanged; the difference is
-  a custom role holding `manage_members` without `manage_roles`. *Blocks:* the
-  Phase 3 transition service's authorization check — the answer must be one
-  predicate used by every role-granting path, not a second code path.
+  subset for the grant, and deliberately does **not** add `manage_roles`:
+  `manage_roles` governs a Role *definition*, never a grant. What is open is
+  whether a custom role holding `manage_members` without `manage_roles` should be
+  able to hand out a role at all. Both seeded administrative presets hold
+  `organization.manage_roles` (§7.1), so either answer leaves approved behaviour
+  unchanged. *Blocks:* the Phase 3 transition service's authorization check — the
+  answer must be one predicate used by every role-granting path
+  (`add_or_invite_member`, invitation creation, `convert_membership_type`), not a
+  second code path.
+- **OPEN-8 — What happens when an inviter loses the authority to grant before
+  the invitation is accepted?** §9.7 chooses **refusal**: the invitee's
+  authentication is identity only, the persisted inviter's current authority is
+  revalidated at acceptance, and a failed revalidation leaves the invitation and
+  every membership unchanged. The alternative — an organization-owned invitation
+  re-authorized against whoever currently administers the organization — is a
+  product policy change that alters who the granting actor is and how that is
+  recorded. A deleted inviter (`invited_by` is `SET_NULL`) is the same question
+  and currently fails closed. *Blocks:* nothing in the Phase 3 transition service;
+  the decision is due before Phase 7 enables external memberships, with OPEN-3 and
+  OPEN-7, and neither answer substitutes the invitee as the authorizing actor.
 
 **Revision 4 resolved the organization-role ownership ambiguity; revision 5
 replaced it.** Revision 4 allowed a supplied organization role to be either
@@ -2828,7 +3130,25 @@ converting it (§9.6, migration plan §5.6); role grantability is one predicate,
 (§5.1, §10.2d). It adds exactly one OPEN item, OPEN-7 above, which is a product
 question about a custom role combination rather than a gap in the design.
 
+**Revision 9 resolved the five Phase 23.5.2 findings and adds one OPEN item,
+OPEN-8.** Session establishment is split into a fresh-authentication rebuild and a
+single-Organization add, so an invitation acceptance, an organization creation, a
+switch or a notification can never refresh another tenant's stale entry, and an
+existing key fails closed instead of being overwritten (§9.5);
+`organization.manage_roles` is confined to Role *definitions* while grants use
+`organization.manage_members` plus `require_grantable` (§7.4), which removes the
+contradiction with OPEN-7 without deciding it; the invitation lifecycle names the
+persisted inviter as the grant authority at creation and revalidates that authority
+and the role at acceptance, never using the invitee's permissions (§9.7); generic
+notification references get a deterministic per-type contract in which a `comment`
+reference resolves to the comment, is tenant-checked through its own organization
+and parent, and is never resolved to the parent Task, with the legacy FKs kept for
+cascade behaviour only (§10.2d); and `can()` proves scope and tenant before
+reading any permission set, so `ctx.org_perms` cannot bypass a scope object's
+tenant boundary (§12). No approved product rule and no Phase 23.4 decision changes.
+
 None of these blocks starting the migration plan; OPEN-7 must be answered before
-Phase 3 ships the transition service, and OPEN-3 before Phase 7 (the publish
-service). OPEN-2 no longer needs an answer: the default project lead cannot
-publish, and organizations extend that by cloning the role (§7.2).
+Phase 3 ships the transition service, and OPEN-8 with OPEN-3 before Phase 7 —
+invitation policy and publishing respectively. OPEN-2 no longer needs an answer:
+the default project lead cannot publish, and organizations extend that by cloning
+the role (§7.2).
