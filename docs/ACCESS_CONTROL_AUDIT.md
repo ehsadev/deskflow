@@ -1,9 +1,14 @@
 # Access control audit
 
-**Document revision:** 4 — Phase 23.3 corrections. AC-11 now separates the three
-missing notification authorization layers (creation, render, dispatch); AC-23 is
-new and records the dispatch gap; AC-22 states the organization-role ownership
-rule. The code evidence is unchanged.
+**Document revision:** 6 — Phase 23.4.1 corrections. AC-24 records that a nullable
+`Role.organization` cannot by itself distinguish a template from a grant, so
+`organization_id IS NULL` must never be admitted by a resolver; AC-25 records that
+the external-membership prohibition has no enforcement point, and now states the
+enforcement layers accurately: an authoritative service, a prohibition on direct
+and bulk writes, defensive-only model validation, and a readiness gate rather than
+a constant comparison. AC-22 states the single assignability predicate. The code
+evidence is unchanged — this revision corrects what the remediation may claim, not
+what the code does.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`
 **Audit date:** 2026-11-17
 **Method:** static inspection of the working tree at the revision above.
@@ -1012,10 +1017,10 @@ organization_role=None)`. Internal → external rejects a supplied role, clears
 ids), increments `authorization_version`, writes disabled internal-event
 notification preferences, and suppresses the user's pending external deliveries.
 External → internal requires a role that is active, organization-scoped, and
-either owned by the same organization or one of the seeded organization-level
-system roles (`owner`, `admin`, `member`); a role from another organization, an
-inactive role, a project- or team-scoped role and an unapproved global role are
-all rejected. It never restores a historical role, a project membership, a team
+owned by the same organization — a seeded instance or a custom role. A global
+System Role template, a role from another organization, an inactive role and a
+project- or team-scoped role are all rejected by the same predicate that validates
+every assignment. It never restores a historical role, a project membership, a team
 membership or a disabled preference. An authorized same-type call is a no-op
 with no transition row. Every check runs before the first write, so a rejected
 call changes nothing. Exactly one `MembershipTransition` row per real transition
@@ -1090,6 +1095,170 @@ queue, broker or new scheduling component; the existing outbox is sufficient.
 
 ---
 
+### AC-24 — `Role` ownership cannot distinguish a template from a grant
+
+**Severity:** Medium (architectural: no `Role` table exists at this revision, so
+the finding is about the design the migration would create, not about live code)
+
+**Files / symbols**
+- `apps/organizations/roles.py:18-32` — three string vocabularies and a rank
+- `apps/organizations/models.py:87-143` `Membership.role` (CharField)
+- `apps/teams/models.py` `TeamMembership.role`, `apps/projects/models.py`
+  `ProjectMembership.role` — the same shape at two more scopes
+- `docs/ACCESS_CONTROL_DESIGN.md` revision 4 §5.2, §8.1, §12, §14 item 3
+
+**Current behaviour.** A role is a string on three membership models, and the
+three vocabularies share the value `"member"` with different meanings
+(`§1.2`). There is no row, so there is nothing that could own a role, and
+`"admin"` means the same thing in every organization. Anything that needs to
+know "which tenant may use this role" has to answer it from the string plus the
+caller's organization.
+
+**Evidence.** `role_at_least` and `ROLE_RANK` (`apps/organizations/roles.py:18-32`)
+compare integers; no model field references an organization on any of the three
+role columns. The proposed `Role` model introduced a nullable `organization` FK to
+mean "system role", which is the only reason a global row can be discussed at
+all.
+
+**Risk.** A nullable FK invites two readings of `organization_id IS NULL`, and
+revision 4 contained both:
+
+1. the conversion resolver treated it as a narrow allowlist — `owner`, `admin`,
+   `member` only;
+2. permission resolution used `PM.role.organization_id in {None, O.pk}`, which
+   admits **every** global role into **every** tenant's project permission union.
+
+Reading 2 is the dangerous one because it is a shape, not a list. Any later
+global row — a role seeded for an unrelated feature, a role whose organization
+was cleared by a data repair, a fixture — becomes assignable and effective in
+every tenant without touching a permission check. It also reproduces trivially in
+a list endpoint: a QuerySet filter written as
+`Q(role__organization__isnull=True) | Q(role__organization=O)` looks like a
+tenant filter and is not one. The two readings coexisting is the defect; neither
+is safe to leave as the less-specific one.
+
+**Corrected architectural requirement.** `organization_id IS NULL` marks a
+System Role **template**, which is never assignable, never referenced by
+`Membership.organization_role`, `ProjectMembership.role`, `TeamMembership.role`
+or `MembershipTransition.granted_role`, and never consulted during permission
+resolution. Each organization receives its own **instance** of every seeded
+role, and that instance is what a membership references. One predicate,
+`resolve_assignable_role(role, *, organization, scope_type)` at write time and
+`usable_role(role, *, organization, scope_type)` at read time, decides
+assignability with five ordered checks: resolves, `organization_id` is not
+`NULL`, same organization, exact `scope_type`, `is_active`. No resolver contains
+`in {None, …}` or `isnull=True` in a role filter. The required change is
+design §5.2, §8.1 and §12, plus migration plan §3.3 (templates and provisioning)
+and §5.1 (map to an instance, never a template).
+
+**Tests the implementation must carry.** A template is rejected on all three
+assignment paths; another organization's role is rejected; a project role cannot
+satisfy an organization-scope permission and a team role cannot satisfy a
+project-scope permission; an inactive role referenced by an existing row resolves
+to an empty permission set. Each is a write-time assertion and, where applicable,
+a read-time `has_permission` assertion — see the migration plan §5.7.
+
+**Dependencies.** AC-07, AC-08.
+
+---
+
+### AC-25 — The external-membership prohibition has no enforcement point
+
+**Severity:** High (architectural; a documented prohibition that no code path
+checks)
+
+**Files / symbols**
+- `apps/organizations/models.py:87-143` `Membership` — no type field
+- `apps/organizations/services.py:28-40,44-113` `create_organization`,
+  `add_or_invite_member`
+- `apps/organizations/models.py:236-262` `Invitation.accept`
+- `apps/organizations/admin.py` `MembershipAdmin`
+- `config/settings/base.py` — no rollout setting
+
+**Current behaviour.** `membership_type` does not exist, so nothing can set it.
+That is the whole of the current protection, and it disappears the moment Phase 3
+ships the column. There is no flag, no readiness check, no settings entry and no
+service guard that could refuse an external value: a search of `apps/` and
+`config/` for a rollout or external-membership setting returns nothing.
+
+**Evidence.** Membership rows are written by `create_organization`,
+`add_or_invite_member` (direct add and invitation), `Invitation.accept`,
+`remove_member` and `MembershipRoleForm`; `MembershipViewSet` is read-only.
+Every one of those writes a role string and an `is_active` flag. `MembershipAdmin`
+is registered without `readonly_fields`, so a staff user can edit the model
+fields that exist.
+
+**Risk.** The design prohibits creating an external membership before all three
+notification layers exist, and revision 4 stated that prohibition only in prose
+(§1.2, §14 item 14, migration plan §9.5). Phase 3 ships the column and
+`convert_membership_type`; Phase 7 ships `evaluate_notification`, the render
+fallback and the dispatch check. In between, the prohibition is a sentence. Any
+call that sets the field — a service call from a shell, a management script, an
+import, an admin edit, a form added by a later change — produces a client whose
+notifications are created, stored and dispatched by the unchanged pipeline: the
+three gaps AC-11 and AC-23 record, now reachable by design rather than by
+accident. A release checklist is not in the code path and cannot refuse that
+call. The same window makes rollback unsafe, because reverting Phase 7 while an
+external membership exists restores exactly the unguarded dispatch AC-23
+documents.
+
+**Corrected architectural requirement.** One centralized, fail-closed gate:
+`EXTERNAL_MEMBERSHIP_ROLLOUT`, default `"disabled"`, with `"enabled"` the only
+enabling value, read through `external_membership_enabled()`, which also compares
+the deployed notification contract version so a missing, malformed or stale
+configuration is disabled rather than trusted. `require_external_rollout(*,`
+`new_type)` is called by `convert_membership_type` before its first write.
+
+Enforcement rests on the writer, not on `Model.clean()`. `convert_membership_type`
+is the authoritative service and the only writer of `membership_type`;
+organization creation, direct add and invitation acceptance write `"internal"` as
+a literal and cannot express a type; the API viewset renders the field read-only;
+the HTML forms do not have it; and `MembershipAdmin` lists it in
+`readonly_fields`. Creating a membership or changing the field through
+`bulk_create()`, `bulk_update()`, `QuerySet.update()` or raw SQL is prohibited,
+because `save()`, `objects.create()`, bulk operations and `update()` never call
+`full_clean()` — `Membership.clean()` is defensive validation for callers that ask
+for it (admin forms, `ModelForm`s, an explicit `full_clean()`) and is not a
+universal boundary. A genuine bulk workflow requires its own service that applies
+the guard and every transition invariant per record in one transaction.
+
+The database is not the boundary either: `CHECK` constraints hold structural
+rules such as valid types and the type/role pairing, but they cannot read a Django
+setting or a notification constant, so the database does not enforce the rollout
+state and nothing here claims it does. The guard is the runtime authority for
+feature readiness.
+
+`NOTIFICATION_CONTRACT_VERSION` is a **compatibility prerequisite, not a readiness
+certificate**: it proves the notification module is the expected one, not that
+creation, render and dispatch authorization exist, are enabled, cover every
+channel or passed their tests. Enabling the flag therefore requires the normative
+External Membership Readiness Gate in migration plan §9.8 — per-control evidence,
+recorded test and deployment identity, and an explicit approval — and no setting
+change, version match or passing subset is sufficient on its own.
+
+External → internal is never gated. Rollback order is fixed: disable the gate,
+withdraw the client surface, deactivate existing external memberships with a
+reversible command, and only then revert the authorization code. Disabling the gate
+alone does **not** make an existing external membership safe, and the readiness
+record is superseded rather than reused when the flag is re-enabled.
+
+**Tests the implementation must carry.** Default-disabled state; missing,
+malformed and contract-mismatched configuration; direct service conversion, admin
+form, API write, invitation acceptance and a management-command path each refused
+while the gate is closed; internal → internal unaffected; external → internal
+allowed; existing external memberships unchanged by disabling the gate; the
+deactivation command's scope; and, for the write policy, the writer-inventory
+check against fixtures that assign `membership_type` outside the allowlist or use
+`bulk_create`/`QuerySet.update`/raw SQL. Those tests exercise the control that
+exists — a static inventory with a review rule — and deliberately do **not** assert
+that `save()` or `objects.create()` raises, because Django does not call `clean()`
+and such an assertion would be false. They are planned in migration plan §9.7 and
+§9.8, and none of them exists today.
+
+**Dependencies.** AC-11, AC-22, AC-23.
+
+---
+
 ## 3. Inventory of data-exposure paths
 
 Every path below was opened and read. "Gate" is what actually decides access
@@ -1109,6 +1278,8 @@ today.
 | Ticket list/detail/edit | `apps/tickets/views.py:22,104,126` | org membership | organization | AC-05 |
 | Organization detail / member list | `apps/organizations/views.py:58-88` | org membership | organization | AC-10 |
 | Member invite / role / remove | `:109,147,170` | `admin` (`owner` for owner targets) | organization | AC-16 |
+| Membership creation / invitation acceptance | `apps/organizations/services.py:28-40,89`; `Invitation.accept` (`models.py:236`) | none for type — no type exists | organization | AC-22, AC-25 (no service-level writer distinction exists today; every write is a model `save()`) |
+| Role assignment validation | `apps/organizations/forms.py:63-75` | rank comparison | organization | AC-08, AC-24 |
 | Dashboard | `apps/dashboard/views.py:53` | org membership | organization-wide aggregates | AC-01 |
 | Notifications inbox | `apps/notifications/views.py:54` | recipient | none (personal) | AC-11 |
 | Notification open | `:84` | recipient + same-origin + active org membership | organization only | AC-12 |
@@ -1238,6 +1409,8 @@ client visibility.
 | AC-21 | — | 1–8 (test plan per phase) |
 | AC-22 | §5.12, §9.5, §10.2g | 3, 7 |
 | AC-23 | §10.2f–g | 7 |
+| AC-24 | §5.2, §8.1, §12, §14 | 1, 3, 6 |
+| AC-25 | §9.6, §14 | 3, 7 |
 
 `ACCESS_CONTROL_MIGRATION_PLAN.md` carries one phase per group above and a test
 plan that closes AC-21.

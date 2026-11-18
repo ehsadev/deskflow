@@ -1,12 +1,13 @@
 # Access control design
 
 **Status:** design only — nothing in this document is implemented.
-**Document revision:** 4 — Phase 23.3 corrections (notification authorization at
-creation, render and dispatch time; the complete organization-role ownership
-contract for membership conversion; explicit legacy and pending-delivery
-handling).
+**Document revision:** 6 — Phase 23.4.1 corrections (the external-membership guard
+is enforced by an authoritative service, not by `Model.clean()`; the notification
+contract version is a compatibility prerequisite, not proof of readiness, and
+activation requires the External Membership Readiness Gate in migration plan
+§9.8).
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2` (2026-11-17);
-documents reviewed at `23e3a6f5fb086b5ac44750a0daa8b97745b2b23e`.
+documents reviewed at `08ffc9ad2fb6b546583344bd52612354e1abde4d`.
 **Companion documents:** `ACCESS_CONTROL_AUDIT.md` (evidence for the current
 state) and `ACCESS_CONTROL_MIGRATION_PLAN.md` (how to get from here to there).
 
@@ -64,7 +65,10 @@ This document uses four labels throughout, and they are not interchangeable:
   legacy-row safety are all in scope (§10.2). §10.2(h) draws the boundary; this
   is a set of decisions on top of the existing delivery architecture, not a
   delivery redesign. Creating an external membership before all of these layers
-  exist is prohibited (§14 item 14).
+  exist is prohibited, and the prohibition is enforced at runtime by the
+  authoritative service rather than asserted in a checklist (§9.6); enabling the
+  rollout additionally requires the External Membership Readiness Gate
+  (migration plan §9.8).
 
 ---
 
@@ -303,18 +307,18 @@ erDiagram
 | Field | Type | Notes |
 |---|---|---|
 | `id` | UUID pk | `uuid7` for index locality, matching `apps.core.identifiers`. |
-| `organization` | FK → Organization, null | `NULL` = system role. |
+| `organization` | FK → Organization, null | `NULL` = System Role **template**: a definition, never assignable. Non-null = a role owned by that tenant. |
 | `key` | slug, ≤64 | Stable identifier used by code and exports. |
 | `name`, `description` | text | Editable for custom roles; fixed for system roles. |
 | `scope_type` | `organization` \| `project` \| `team` | Immutable after creation. |
-| `is_system` | bool | Set from `organization IS NULL` by the service; not client-settable. |
+| `is_system` | bool | Provenance only: `True` for a template or a seeded instance, `False` for a custom role. Not client-settable, and never an authorization input on its own. |
 | `is_active` | bool | Deactivating stops new assignments; see §9. |
 
 **DECISION — nullable `organization` rather than a separate system-role table.**
 A second table would give every membership two nullable FKs and force every
 resolver query into a `UNION`, or a polymorphic FK with no referential
 integrity. One table plus database constraints is safer *if* the constraints are
-real, so the model carries all three:
+real, so the model carries all four:
 
 ```python
 UniqueConstraint(
@@ -328,11 +332,8 @@ UniqueConstraint(
     name="unique_system_role_key",
 )
 CheckConstraint(
-    condition=(
-        Q(is_system=True, organization__isnull=True)
-        | Q(is_system=False, organization__isnull=False)
-    ),
-    name="role_system_matches_organization",
+    condition=Q(is_system=True) | Q(organization__isnull=False),
+    name="role_template_is_system",
 )
 CheckConstraint(
     condition=Q(scope_type__in=["organization", "project", "team"]),
@@ -340,34 +341,105 @@ CheckConstraint(
 )
 ```
 
-The two partial unique constraints are the security boundary that makes a
-custom role from organization A unassignable in organization B: the resolver
-rejects any role where `role.organization_id not in (None, membership.organization_id)`,
-and the model `clean()` raises first. A cross-organization assignment is
-therefore a validation error in the service *and* an invariant the resolver
-never trusts.
+`role_template_is_system` makes "a global role is a system role" a database
+fact: a row with `organization_id IS NULL` cannot be a custom role. It does
+**not** make such a row assignable.
+
+**DECISION — three kinds of `Role` row, and exactly one of them is assignable.**
+
+| Kind | `organization_id` | `is_system` | Assignable | Editable |
+|---|---|---|---|---|
+| System Role template | `NULL` | `True` | **No** | No (seeded by migration) |
+| Seeded role instance | the tenant | `True` | Yes, inside that tenant and that scope | No (§7.4) |
+| Custom role | the tenant | `False` | Yes, inside that tenant and that scope | Yes (§7.4) |
+
+**DECISION — a global `Role` is a template, never a grant.** `organization_id
+IS NULL` means "the seed definition of a role", not "an unowned permission set
+that may be attached anywhere". A template is never referenced by
+`Membership.organization_role`, `ProjectMembership.role`,
+`TeamMembership.role` or `MembershipTransition.granted_role`; it is copied into
+an organization-owned instance, once per organization, and only the instance is
+assignable (migration plan §3.3). Consequences, all intended:
+
+- no resolver or permission query ever treats `organization_id IS NULL` as a
+  wildcard, because a template never appears in a grant;
+- adding a seeded role later cannot silently create an assignable role in an
+  existing tenant — provisioning is an explicit, reviewable step;
+- a template can be revised by a migration without changing what an existing
+  membership already means, because each tenant holds its own copy.
+
+Rejected alternative: keeping the seeded rows global and assignable behind a
+closed key allowlist per scope. It is safe only while the allowlist, the
+resolver and every predicate agree, and it leaves `organization_id IS NULL` in
+the permission-resolution path — the exact shape this correction removes.
+
+**DECISION — one assignability predicate, used at write time and at read time.**
+`apps/access/services.py` exposes
+
+```
+resolve_assignable_role(role, *, organization, scope_type)  -> Role   # raises
+usable_role(role, *, organization, scope_type)              -> bool
+```
+
+The write-time form accepts a `Role` or a role id, locks the row and raises
+`ValidationError` with a fixed reason code. Its five checks run in this order and
+the first failure wins:
+
+1. the value resolves to an existing `Role`; `None`, a blank id or an unknown id
+   is rejected (`role_missing`);
+2. `role.organization_id is not None` — a global template is rejected
+   (`template_not_assignable`) **before** any tenant comparison, so no code path
+   can reach the conclusion that a template belongs to "every" organization;
+3. `role.organization_id == organization.pk` (`wrong_organization`);
+4. `role.scope_type == scope_type`, exact equality (`wrong_scope`);
+5. `role.is_active` (`inactive_role`).
+
+`scope_type` is supplied by the caller and never inferred from the role: the
+Organization membership passes `"organization"`, `ProjectMembership` passes
+`"project"` with `organization=project.organization`, `TeamMembership` passes
+`"team"` with `organization=team.organization`. Equality in both directions is
+what stops a project role satisfying an organization-scope check and what stops
+an organization role being used as a project role.
+
+The read-time form is the same rule as a boolean. It returns `False` for a
+template, because `organization_id IS NULL` is not equal to any organization's
+primary key; there is no branch that adds `NULL` to an accepted set, and no
+`in {None, …}` comparison anywhere. A role that fails grants nothing: the caller
+receives an empty permission set, never an exception and never a partial grant.
+
+`Membership.clean()`, `ProjectMembership.clean()`, `TeamMembership.clean()`, the
+writing services, `MembershipTransition` and the resolver all call one of these
+two functions. The rule is therefore written once and cannot drift between the
+write path and the read path.
 
 **DECISION — `scope_type` is part of the role, and assignment validates it.**
 `Membership.organization_role.scope_type` must be `organization`;
 `ProjectMembership.role` must be `project`; `TeamMembership.role` must be `team`. This single rule is
 what prevents "use the org Owner role as a project role" confusion.
 
-**DECISION — a system role is a shared template, not an unowned set of
-permissions.** `organization_id IS NULL` means "not owned by a tenant", not "may
-be attached anywhere". The assignment rules (repeated in §5.5 and §9.5):
+**DECISION — a system role is a frozen preset, and identity is not authority.**
+The assignment rule, stated once and applied by `resolve_assignable_role`:
 
-- `Membership.organization_role` accepts a tenant-owned `Role` of the same
-  organization, **or** a seeded system role only when it is `is_system=True`,
-  `organization_id IS NULL`, `scope_type="organization"`, `is_active=True`, and
-  its `key` is in the seeded organization set
-  `SYSTEM_ORGANIZATION_ROLES = {"owner", "admin", "member"}` (migration plan
-  §3.3). Nothing else is accepted — not an arbitrary global role, not a later
-  addition that happens to have `organization_id=NULL`.
-- `ProjectMembership.role` and `TeamMembership.role` accept a tenant-owned role
-  of that project/team's organization, or a seeded system role of their own
-  `scope_type`. A system role of the wrong scope is rejected.
-- System roles cannot be edited or deactivated (§7.4), so the seeded permission
-  set is stable; the resolver still re-reads the rows on every request.
+- `Membership.organization_role` accepts an active role with
+  `scope_type="organization"` whose `organization_id` is the membership's
+  organization — a seeded instance or a custom role. A global template is never
+  accepted (§5.5, §9.5).
+- `ProjectMembership.role` and `TeamMembership.role` accept an active role whose
+  `organization_id` is the project's or team's organization and whose
+  `scope_type` is exactly `"project"` or `"team"`. A global template, a role of
+  another tenant and a role of the wrong scope are all rejected.
+- Every role row is re-read on every request, and a role that no longer satisfies
+  the predicate yields an empty permission set.
+
+`is_system`, `key`, `name` and `scope_type` are properties of a definition, never
+of a grant. `is_system=True` marks a row that migrations own and tenants cannot
+edit or deactivate (§7.4); it grants nothing, and a custom role with the same
+`RolePermission` rows behaves identically.
+
+Changing a preset is a code change plus a migration that updates the templates
+and re-provisions the seeded instances whose permission rows still match their
+template exactly. An organization that cloned the preset is untouched, and no
+membership is ever re-pointed at a different `Role` row.
 
 ### 5.3 `Permission`
 
@@ -425,7 +497,7 @@ carries one:
 | Field | Type | Notes |
 |---|---|---|
 | `membership_type` | `internal` \| `external` | Default `internal`. Not a generic form field: changed only by `convert_membership_type` (§9.5). |
-| `organization_role` | FK → Role, **nullable** | `NULL` iff `membership_type = "external"`. Must be active, organization-scoped, and either owned by this organization or one of the seeded organization-level system roles (§5.2). |
+| `organization_role` | FK → Role, **nullable** | `NULL` iff `membership_type = "external"`. Must be active, organization-scoped, and owned by this organization — a seeded instance or a custom role, never a global template (§5.2). |
 | `authorization_version` | int, default 0 | Incremented by a type transition; the session stores the value it was issued with, so a transition invalidates existing sessions for that user in that organization (§9.5). |
 | `is_active` | bool | Unchanged. |
 
@@ -444,8 +516,8 @@ Invariants:
 | `membership_type` ∈ {`internal`, `external`} | local fields | `CHECK membership_type_valid` |
 | `internal` ⇒ `organization_role IS NOT NULL`; `external` ⇒ `organization_role IS NULL` | local fields | `CHECK membership_role_matches_type` — **database-enforced**, because both columns are on this row |
 | `organization_role.scope_type == "organization"` | cross-table | `clean()` + `apps/organizations/services.py` |
-| `organization_role` is owned by this organization, **or** is a seeded organization-level system role: `organization_id IS NULL` **and** `is_system` **and** `scope_type="organization"` **and** `key ∈ SYSTEM_ORGANIZATION_ROLES` | cross-table | `clean()` + `resolve_organization_role` (§9.5) + resolver re-check |
-| `organization_role.is_active` | cross-table | `resolve_organization_role` at write; resolver denies a deactivated role at read (§8.4) |
+| `organization_role` is an active, organization-scoped role owned by this organization (`organization_id IS NOT NULL`); a global template is never assignable | cross-table | `clean()` + `resolve_assignable_role` (§5.2, §9.5) + `usable_role()` re-check (§8.1) |
+| `organization_role.is_active` | cross-table | `resolve_assignable_role` at write; the resolver denies a deactivated role at read (§8.4) |
 | An external membership holds no `TeamMembership` | cross-table | `add_team_member` service + resolver (§8.1) |
 | An external membership holds only client-safe project roles | cross-table | `add_project_member` service + resolver (§9.3) |
 | `UniqueConstraint(organization, user)` | local fields | unchanged (`apps/organizations/models.py:118-127`) |
@@ -481,6 +553,9 @@ Keeps `project`, `user`, and the `(project, user)` unique constraint. Replaces
 `role CharField` with a project-scoped `role` FK, and adds `is_active` so
 revocation is auditable and reversible without deleting the row.
 
+- `role` **must** be owned by the project's organization and must not be a
+  global template: assignability is the single predicate in §5.2, and the
+  resolver applies the same rule at read time.
 - `role.scope_type` **must** be `project`; cross-table, so `clean()` and the
   service enforce it, and the resolver refuses a role of the wrong scope.
 - The user must hold an active Organization membership in the project's
@@ -508,7 +583,8 @@ is exactly what a client-access review needs.
 Keeps `team`, `user`, unique `(team, user)`. Replaces `role CharField` with a
 team-scoped `role` FK and adds `is_active`.
 
-- `role.scope_type` must be `team`.
+- `role.scope_type` must be `team`; the role must belong to the team's
+  organization, and a global template is rejected (§5.2).
 - **REQUIREMENT — internal memberships only.** The user must hold an active
   **internal** Organization membership in the team's organization. An external
   member cannot be given a `TeamMembership` at all, so a client cannot climb
@@ -598,6 +674,7 @@ be enough, because that is a single field edit away from leaking content.
 | `client_title` non-empty when published | Yes | `CHECK` paired with the above |
 | Membership active ⇒ organization active | No (cross-table) | resolver treats inactive org as deny-all (defence in depth; existing `Membership.clean()` stays) |
 | `membership_type` ⇔ `organization_role` nullability (§5.5) | Yes | `CHECK membership_role_matches_type` |
+| `membership_type = 'external'` only under an approved rollout | **No** — the state is configuration plus a notification-constant comparison, and a `CHECK` can read neither | `require_external_rollout()` inside the authoritative service; `Membership.clean()` is defensive only; the database is never claimed to enforce the flag (§9.6) |
 | Organization role is organization-scoped and belongs to the membership's organization | No (cross-table) | `clean()` + service + resolver re-check |
 | `ProjectMembership.role` is project-scoped; `TeamMembership.role` is team-scoped | No (cross-table) | `clean()` + service + resolver |
 | A client-safe project role for external members; no `TeamMembership` for external members | No (cross-table) | `add_project_member` / `add_team_member` services + resolver |
@@ -619,7 +696,7 @@ authorized transition, written in the same transaction.
 | `membership` | FK → `Membership`, `PROTECT`, `related_name="transitions"`. |
 | `organization`, `user` | Denormalized from the membership so the history is queryable without a join and survives a membership edit. |
 | `actor` | FK user, `SET_NULL`; the operator who performed the transition. |
-| `granted_role` | FK → `Role`, `PROTECT`; the organization role supplied by an external → internal transition, resolved by the rule in §5.2/§9.5 (tenant-owned, or a seeded organization-level system role). `NULL` for internal → external, where no role is granted. A `CHECK` ties nullability to `new_type`. |
+| `granted_role` | FK → `Role`, `PROTECT`; the organization role supplied by an external → internal transition, resolved by `resolve_assignable_role(..., scope_type="organization")` (§5.2/§9.5) — an active role owned by the same organization, never a global template. `NULL` for internal → external, where no role is granted. A `CHECK` ties nullability to `new_type`. |
 | `previous_type`, `new_type` | `internal` \| `external`; a `CHECK` forbids equality, so a "transition" always changes something. |
 | `revoked_assignments` | JSON: `{"project_memberships": [uuid, …], "team_memberships": [uuid, …]}` — exactly what the transition switched off. |
 | `reason` | Text; required by the service for any transition that revokes access. |
@@ -909,15 +986,24 @@ meaning of every existing membership.
 For a request in organization `O`, user `U`, active `Membership M`:
 
 ```
-ORG_PERMS        = perms(M.organization_role) if M.membership_type == internal else EMPTY
+USABLE(role, scope) := usable_role(role, organization=O, scope_type=scope)
+                       # own tenant, exact scope, active; never a template (§5.2)
+
+ORG_PERMS        = perms(M.organization_role) if M.membership_type == internal
+                   and USABLE(M.organization_role, "organization") else EMPTY
                    # M.organization_role is NULL for external members (§5.5)
 PROJECT_PERMS(P) = union of perms(PM.role) over active ProjectMembership(P, U)
-                   where PM.role.scope_type == "project"
-                     and PM.role.organization_id in {None, O.pk}
+                   where USABLE(PM.role, "project")
 TEAM_PERMS(T)    = union of perms(TM.role) over active TeamMembership(T, U)
-                   where TM.role.scope_type == "team"
+                   where USABLE(TM.role, "team")
                    (EMPTY when M.membership_type == external)
 ```
+
+`USABLE` is the only place a role is admitted into a permission set. It is the
+read-time half of the predicate in §5.2, and it returns an empty set rather than
+raising, so a row written before the rule existed grants nothing instead of
+breaking the request. A global template fails it by construction: its
+`organization_id` is `NULL`, which equals no tenant's key.
 
 **DECISION — access to a scope and permission inside a scope are two gates.** A
 role permission says *what may be done*; it never says *where*. Admission comes
@@ -1156,7 +1242,10 @@ in `apps/organizations/services.py`, in one transaction, recorded in
 `MembershipTransition` (§5.12). A typed command object carrying the same five
 inputs is equally acceptable; the non-negotiable part is that the organization
 role is **required** for `external → internal` and **forbidden** for `internal →
-external`. Arbitrary direct edits between the two states are forbidden.
+external`. Arbitrary direct edits between the two states are forbidden. Producing
+the `external` state additionally requires the rollout gate to be enabled (§9.6);
+converting back to `internal` is never gated, because that direction reduces
+exposure and must stay available during a rollback.
 
 **Contract.** `new_type` is `internal` or `external`; `organization_role` accepts
 a `Role` or a role id.
@@ -1164,35 +1253,34 @@ a `Role` or a role id.
 | Rule | `internal → external` | `external → internal` |
 |---|---|---|
 | `organization_role` argument | must be omitted or `None`; a supplied role is rejected | required; missing or `None` is rejected |
-| role validation | — | active; `scope_type="organization"`; owned by the membership's organization **or** a seeded organization-level system role (§5.2, `resolve_organization_role`); grantable by the actor (§7.4) |
+| role validation | — | active; `scope_type="organization"`; owned by the membership's organization (a seeded instance or a custom role, never a global template — §5.2, `resolve_assignable_role`); grantable by the actor (§7.4) |
 | `Membership.organization_role` | cleared to `NULL` | set to the supplied role |
 | project assignments | every active row deactivated, ids recorded | every active row deactivated, never promoted |
 | team assignments | every active row deactivated, ids recorded | none created or restored |
 | `MembershipTransition` | one row, `granted_role = NULL` | one row, `granted_role` = the supplied role |
 | `authorization_version` | incremented | incremented |
 
-**`resolve_organization_role(role, *, organization)` — one function, four
-outcomes.** It accepts a `Role` or a role id and returns the locked role, or
-raises `ValidationError`. Checks, in order:
+**`resolve_assignable_role` is the shared predicate from §5.2, not a second
+rule.** The organization-role call is
 
-1. the value resolves to an existing `Role`; `None`, a blank id or an unknown id
-   is rejected;
-2. `role.is_active` is `True` — a deactivated role is never granted;
-3. `role.scope_type == "organization"` — a project- or team-scoped role is
-   rejected even if its permission set would be harmless;
-4. ownership is exactly one of two shapes:
-   - `role.organization_id == organization.pk` (a custom role of this tenant), or
-   - `role.organization_id IS NULL` **and** `role.is_system` **and**
-     `role.key in SYSTEM_ORGANIZATION_ROLES` — the seeded `owner`, `admin` and
-     `member` templates only.
+```
+granted_role = resolve_assignable_role(
+    organization_role, organization=m.organization, scope_type="organization"
+)
+```
 
-Everything else fails closed: a role of another organization, a global role whose
-key is not in the seeded set, a global role of another scope, and a deactivated
-system role. The rule is a classification, not a "non-null organization wins"
-shortcut, because `organization_id IS NULL` is not by itself permission to
-assign. A role from another tenant is denied at write time here and denied at
-read time by the resolver's own `organization_id ∈ {NULL, this organization}`
-re-check (§14 item 3).
+with the same five checks every other assignment path uses — resolves, not a
+template, same tenant, exact scope, active — and the same function that validates
+`ProjectMembership.role` and `TeamMembership.role` with their own `scope_type`.
+There is no organization-specific variant to keep in sync, which is the property
+revision 4 lacked.
+
+In this direction the rejections that matter are a global System Role template, a
+role owned by another organization, a project- or team-scoped role, and a
+deactivated role. A template is refused because its `organization_id` is `NULL`,
+not because its key is unrecognized, so a future global row cannot become
+assignable by being added to a list. The read-time counterpart (§8.1) rejects the
+same four shapes, so a grant that somehow exists cannot resolve to permissions.
 
 **Same type is a no-op.** Once the actor is authorized,
 `new_type == membership.membership_type` returns without writing anything: no
@@ -1254,9 +1342,9 @@ call deactivates no assignment, clears no role and writes no transition row.
    `organization.manage_members`, is an internal member of the same
    organization, and is not the target.
 2. **Require an explicit role.** `organization_role` must be supplied; it is
-   never inferred from history. `resolve_organization_role` (above) requires it
-   to be active, organization-scoped, and either owned by the same organization
-   or a seeded organization-level system role. Granting a role that contains
+   never inferred from history. `resolve_assignable_role` (above) requires it to
+   be active, organization-scoped, and owned by the same organization — a seeded
+   instance or a custom role, never a global template. Granting a role that contains
    `organization.manage_members` or `organization.transfer_ownership` requires
    the actor to hold it (§7.4). A role from another organization, an inactive
    role, a project- or team-scoped role, or a role the actor may not grant is
@@ -1288,6 +1376,188 @@ call deactivates no assignment, clears no role and writes no transition row.
 **What is not attempted.** Delivered outbound messages are not recalled (§10.2f);
  `Activity` rows keep naming the user as a historical actor; no audit row is
  rewritten or deleted.
+
+### 9.6 External membership rollout guard
+
+**REQUIREMENT — an external membership cannot exist before the controls that make
+it safe.** Creation and conversion are governed by one gate, and that gate is a
+runtime check on the write path, not a checklist entry.
+
+**Two different questions.** "May this call produce `external`?" is answered by
+code on the write path and fails closed. "Is this deployment allowed to have
+clients at all?" is answered by an evidence-and-approval gate that no setting can
+satisfy on its own (migration plan §9.8). A deployment can be ready and still
+disabled; it cannot be enabled without being ready. This section defines the first
+question; the second is normative in the migration plan, and no other document
+restates it in conflicting terms.
+
+**Where the state lives.** One setting, read through one function, in the new
+module `apps/organizations/rollout.py`:
+
+```
+EXTERNAL_MEMBERSHIP_ROLLOUT = "disabled"     # config/settings/base.py default
+external_membership_enabled() -> bool
+```
+
+The setting is a **string with exactly one enabling value**, `"enabled"`. A
+Boolean was rejected: `EXTERNAL_MEMBERSHIP_ENABLED = True` copied between
+environments, or truthy parsing of `"false"`, is where fail-open bugs live.
+
+`external_membership_enabled()` returns `True` only when **both** conditions hold:
+
+1. `settings.EXTERNAL_MEMBERSHIP_ROLLOUT == "enabled"`, compared with `==`
+   against that literal. A missing attribute (`getattr(settings, …, "disabled")`),
+   `None`, `""`, `True`, `1`, `"true"`, `"yes"`, a list or any other value is
+   `False`: logged once at error level, never raised as an exception, never
+   cached at import time. The accessor is a function precisely so that a test can
+   override the setting and the next call observes it.
+2. `apps.notifications.audience.NOTIFICATION_CONTRACT_VERSION` equals
+   `EXPECTED_NOTIFICATION_CONTRACT`. That constant is bumped by any change to
+   `evaluate_notification`, `CLIENT_SAFE_EVENTS`, `payloads.py` or the dispatcher
+   check, so a deployment that enables the flag while running an older
+   notification module stays disabled.
+
+The second condition is a **compatibility prerequisite and nothing more**. It
+proves that the notification module in this deployment is the one the design
+describes. It does not prove that creation-time, render-time and dispatch-time
+authorization are implemented, deployed, enabled, covered on every channel or
+tested, and it must never be read as a security readiness certificate: a matching
+constant next to a broken dispatch check satisfies this accessor. Readiness is a
+separate, evidence-and-approval gate — the **External Membership Readiness Gate**
+in migration plan §9.8 — and the flag is the last step of that gate rather than a
+substitute for it.
+
+**One enforcement point, at the authoritative service.** `membership_type` has
+exactly one writer, `convert_membership_type` (§9.5), and the guard sits inside
+it. Every other surface — organization creation, direct add, invitation
+acceptance, Admin, a management command, an import, a background job or a
+one-off script — either calls that function or cannot express a type at all. No
+alternate writer implements its own weaker check, and nothing else assigns the
+field.
+
+```
+require_external_rollout(*, new_type)
+    if new_type != "external": return
+    if not external_membership_enabled():
+        raise ExternalMembershipDisabled("External memberships are not enabled.")
+```
+
+`convert_membership_type` calls it inside its validation block, after the actor
+is authorized and after the same-type no-op return, and before the first write —
+so a refused call deactivates no assignment, clears no role and writes no
+`MembershipTransition`. The check depends on configuration rather than row state,
+which is why it can precede every other mutation check without weakening it.
+
+`new_type` is the *target* state. Internal → internal remains a no-op, and
+**external → internal is always allowed**: bringing a client back inside, or
+draining clients during a rollback, must never be blocked by the gate that
+prevents new ones.
+
+**Five layers, one of which is authoritative.** The guard is only as good as the
+statement that nothing else writes the field, and `Model.clean()` is not what
+makes that statement true:
+
+| Layer | What it does | What it cannot do |
+|---|---|---|
+| 1. Authoritative service | `convert_membership_type` is the only writer of `membership_type`; it runs `require_external_rollout()` before the first write and owns every transition invariant | Nothing, provided every caller uses it — which is why layers 3 and 5 exist |
+| 2. Model validation | `Membership.clean()` repeats the rule, so a `full_clean()` caller gets a `ValidationError` before any SQL | It is **not** called by `save()`, `objects.create()`, `bulk_create()`, `bulk_update()`, `QuerySet.update()` or raw SQL; it is defensive only |
+| 3. Write policy | Creating a membership or changing `membership_type` through bulk, `update()` or raw SQL is prohibited outside the service; a genuine bulk workflow needs its own service that applies the guard and every invariant per record in one transaction | It is a rule, not a runtime trap: it is enforced by review, a repository-wide writer inventory and tests, not by an exception |
+| 4. Database | `CHECK` constraints hold the structural invariants — valid types, the `membership_type` ⇔ `organization_role` pairing, one row per user per organization (§5.11) | A `CHECK` cannot read a Django setting or a contract constant, so the database does **not** enforce the rollout state |
+| 5. Migration and rollout | The writer inventory, the bypass audit and the readiness gate (migration plan §9.8) make "no other writer exists" a verified statement before activation | It gates activation, not individual writes; the service remains the runtime boundary |
+
+**Coverage — every path that can produce `external`.** Each surface is covered by
+the service call, by a read-only field, or by validation that a `full_clean()`
+caller runs. None of them assumes `clean()` is invoked automatically:
+
+| Path | How it is covered |
+|---|---|
+| `convert_membership_type` (service, view, API action or command) | `require_external_rollout` in the validation block, before the first write |
+| Organization creation (`create_organization`) | Writes `membership_type="internal"`; the value is not a caller-supplied keyword |
+| Invitation creation (`add_or_invite_member`, `InvitationForm`) | `Invitation` has no `membership_type` field and no field that can express it; an invitation always creates an internal membership |
+| Invitation acceptance (`Invitation.accept`) | Creates or reactivates with `membership_type="internal"` explicitly; the value is never read from the invitation, the form or the request |
+| Direct membership creation (`add_or_invite_member`) | Writes `membership_type="internal"`; it is not a caller-supplied keyword |
+| API membership writes (`MembershipViewSet`) | `membership_type` and `organization_role` are read-only on the viewset |
+| HTML views and forms (`MembershipRoleForm`) | The form has no `membership_type` field |
+| Django Admin (`MembershipAdmin`) | `membership_type` and `organization_role` are in `readonly_fields`, so the change form cannot submit a type; a staff user writing the field directly is a prohibited direct write (layer 3), not something `clean()` would catch |
+| Management commands, imports, scripts, background jobs | No such writer exists today; any new one must call `convert_membership_type`, and the pre-activation inventory and readiness gate (migration plan §9.8) must list it before the gate can be enabled |
+
+**Model validation is defensive, not the boundary.** Django does not call
+`full_clean()` from `save()`; `objects.create()` is `save()` with kwargs;
+`bulk_create()`/`bulk_update()` emit SQL without per-instance validation;
+`QuerySet.update()` emits an `UPDATE` and never instantiates the model;
+`loaddata` and raw SQL do not involve the model layer at all. `clean()` therefore
+protects exactly the callers that ask for it:
+
+```
+if self.membership_type == "external" and not external_membership_enabled():
+    raise ValidationError({"membership_type": "External memberships are not enabled."})
+```
+
+It stays because an admin form, a `ModelForm` and any explicit `full_clean()`
+should fail early with a readable error, and because a direct write that is later
+validated is rejected there. No document in this set describes it as the
+guarantee, and no test may assume it runs implicitly. It is a validation rule
+rather than a database constraint because the gate is configuration and a `CHECK`
+cannot read settings; that is also why the service call is mandatory rather than a
+convenience.
+
+**Bulk and direct writes.** `bulk_create()`, `bulk_update()`, `QuerySet.update()`
+and raw SQL must not create a membership or change `membership_type`. If a bulk
+workflow is genuinely required — importing hundreds of clients, say — it is a
+dedicated service that (a) calls `require_external_rollout()` for the batch and
+re-checks the target type per record, (b) applies the same authorization, role and
+assignment invariants as the single-record path, (c) locks and re-reads every
+affected membership inside one transaction, and (d) writes one
+`MembershipTransition` per affected row. A bulk path that cannot honour those four
+conditions is not permitted and the affected records are converted one at a time.
+
+No signal, `pre_save` hook or `clean()` override is claimed as interception.
+Detection is explicit: a repository-wide inventory of every assignment to
+`membership_type` and every `bulk_create`/`bulk_update`/`update()` call on the
+membership models, kept as a short allowlist of files; a review rule that a new
+entry needs a stated reason; and a CI check that fails when a file outside the
+allowlist mentions the field. This is a static control and is described as one: it
+cannot prove the absence of a dynamically constructed write, and in-process
+interception of `update()` or raw SQL is not reliable. A PostgreSQL trigger
+reading a per-transaction setting is the only mechanism that could enforce the
+gate inside the database; it is not designed here, not implemented, and nothing in
+these documents relies on it.
+
+**What the gate does not do.** Disabling it prevents *new* external memberships.
+It does not make an existing one safe, it does not deactivate it, and it does not
+change what that member can read. Those are separate operations (the rollback
+bullets below, and migration plan §9.7), and no document may claim the flag alone
+revokes anything. Enabling it does not make a deployment ready either: it records
+a decision already taken under §9.8, and no document may claim the flag alone
+certifies readiness, because the accessor cannot observe a test run, a review or a
+missing channel adapter.
+
+**Rollback — two situations that are not interchangeable.**
+
+- **Phase 7 controls still deployed.** Set `EXTERNAL_MEMBERSHIP_ROLLOUT =
+  "disabled"`. New creation and conversion stop; existing external members keep
+  the Phase 7 confinement (creation refusal, render fallback, dispatch check),
+  because that code is still running. Nothing is revoked.
+- **Phase 7 code is being removed.** Disabling the gate is the *first* step, not
+  the last: the client routes are withdrawn and every external membership is
+  deactivated (a reversible `deactivate_external_memberships` command, never a
+  delete) **before** the authorization code is reverted. Reverting the dispatch
+  check while an external membership can still receive a notification restores
+  exactly the behaviour audit AC-23 records.
+
+**Activation is the last step of a gate, not a setting change.** The flag is set
+to `"enabled"` only after the **External Membership Readiness Gate** (migration
+plan §9.8) is satisfied for that environment and explicitly approved by the
+authorized release owner. The gate requires recorded evidence for each control —
+creation-time authorization, render-time re-check, dispatch-time re-check
+immediately before the provider send, pending-delivery suppression, internal-only
+event exclusion, independent publication enforcement, Web Push/Telegram/WhatsApp
+parity, retry behaviour, membership and `ProjectMembership` revocation, passing
+security tests, a complete inventory of notification entry points, and a verified
+match between deployed code and the approved contract. This accessor cannot
+observe any of that; it verifies the contract version and the flag. Missing or
+malformed evidence reads as not ready and leaves the gate closed, and readiness is
+re-established separately for every deployment and after every rollback.
 
 ---
 
@@ -1764,9 +2034,9 @@ The call performs these steps in order and returns `False` at the first failure:
    membership row in that scope, or the matching `organization.access_all_*`
    grant. Failure ⇒ deny, regardless of permissions.
 6. **Permission.** `code in ORG_PERMS`, or `code in PROJECT_PERMS(scope)` /
-   `TEAM_PERMS(scope)`, with every role validated (scope match, organization
-   match, `is_active`, and — for external members — the
-   `EXTERNAL_PERMISSION_ALLOWLIST`). Failure ⇒ deny.
+   `TEAM_PERMS(scope)`, with every role admitted only through `usable_role()`
+   (own tenant, exact scope, active, never a global template — §5.2), and — for
+   external members — the `EXTERNAL_PERMISSION_ALLOWLIST`. Failure ⇒ deny.
 7. **Object visibility.** For a Task, Comment, Activity or client projection
    apply §8.3 and §10. A permission never overrides the audience filter, and the
    audience filter never grants a permission.
@@ -1779,7 +2049,9 @@ resolve(U, O):                                    # per request only
     M = active membership (U, O)                  # 1 query with organization_role
     if M is None or not O.is_active: return None
     if session.authorization_version != M.authorization_version: return None
-    org_perms = set() if M.membership_type == "external" else perms(M.organization_role)
+    org_perms = set()
+    if M.membership_type == "internal" and usable_role(M.organization_role, O, "organization"):
+        org_perms = perms(M.organization_role)
     return Context(U=U, O=O, M=M, org_perms=org_perms,
                    project_cache={}, team_cache={})
 
@@ -1797,7 +2069,7 @@ project_perms(ctx, P):
     if not ctx.M.is_active or not admitted(ctx, P): return EMPTY
     perms = set()
     for pm in active ProjectMembership(P, ctx.U).select_related("role"):
-        perms |= role_perms(pm.role)                      # scope + organization + is_active
+        perms |= role_perms(pm.role)                      # usable_role: own tenant, "project", active
     ctx.project_cache[P.pk] = perms
     return perms
 
@@ -1846,7 +2118,7 @@ is not confirmed to a non-member.
 |---|---|---|
 | `catalog.py` | `PermissionCode` constants, catalog metadata, `EXTERNAL_PERMISSION_ALLOWLIST`, `INTERNAL_ONLY_PERMISSIONS` | stdlib only |
 | `models.py` | `Role`, `Permission`, `RolePermission`, `RoleQuerySet` | `apps.core` only |
-| `services.py` | role CRUD, permission-set validation, anti-escalation rule | `apps.access.models`, lazy `apps.organizations` |
+| `services.py` | role CRUD, `resolve_assignable_role`, `usable_role`, permission-set validation, anti-escalation rule | `apps.access.models`, lazy `apps.organizations` |
 | `policies.py` | `visible_to` QuerySets for Task/Comment/Activity; object predicates | models via lazy import |
 
 `apps/access` must not import `apps.organizations` at module import time, or the
@@ -1867,12 +2139,13 @@ code is aware of the staging.
 | Module | Change |
 |---|---|
 | `apps.organizations.permissions` | Becomes the resolver and `@permission_required` decorator; `role_required`/`ROLE_RANK` deprecated then removed. |
-| `apps.organizations.services` | Membership writes validate role scope/type and organization ownership; `remove_member` deactivates project/team assignments; `convert_membership_type` is the only writer of `membership_type`; it requires an explicitly supplied organization role for external → internal, forbids one for internal → external, and writes the `MembershipTransition` row (§9.5). |
+| `apps.organizations.services` | Membership writes validate role scope/type and organization ownership through `resolve_assignable_role`; `remove_member` deactivates project/team assignments; `convert_membership_type` is the only writer of `membership_type`; it requires an explicitly supplied organization role for external → internal, forbids one for internal → external, writes the `MembershipTransition` row, and calls the rollout guard (§9.5, §9.6). |
+| `apps.organizations.rollout` (new) | `external_membership_enabled()` and `require_external_rollout()` — the single external-membership gate, called by the authoritative service before the first write; fail-closed on a missing, malformed or contract-mismatched configuration. It is not a readiness check and does not replace the readiness gate (§9.6, migration plan §9.8). |
 | `apps.projects.services` (new) | `create_project`, `update_project`, `add_project_member`, `connect_team`, `disconnect_team` — currently project writes live in views (`apps/projects/views.py:48-125`), which violates the "business rules in services" constraint. |
 | `apps.tasks.services` | `create_task`/`update_task`/`assign_task` gain team + visibility validation and `publish_task`/`unpublish_task`. |
 | `apps.teams.services` (new) | membership add/remove with task-assignment checks. |
 | `apps.api.permissions` | `HasPermission(code, scope)` replaces `IsOrganizationAdmin` comparisons. |
-| `apps.notifications.audience` (new) | `EventType` → audience classification (`internal` / `client` / `none`), `CLIENT_SAFE_EVENTS` (initially empty), and `evaluate_notification(...)` (§10.2b). The only decision point for creation and dispatch authorization. |
+| `apps.notifications.audience` (new) | `EventType` → audience classification (`internal` / `client` / `none`), `CLIENT_SAFE_EVENTS` (initially empty), `evaluate_notification(...)` (§10.2b) and `NOTIFICATION_CONTRACT_VERSION`, a compatibility marker the external-membership gate compares against; it is never evidence that the Phase 7 controls exist or are enabled (§9.6, migration plan §9.8). The only decision point for creation and dispatch authorization. |
 | `apps.notifications.events` | Stops interpolating object text: every helper passes a reference and lets `payloads.py` compose generic text. |
 | `apps.notifications.payloads` (new) | One function per event returning a reference-only payload (§10.2d); the single place where an outbound body may be composed. It receives no object text field. |
 | `apps.notifications.services` | `notify()` consults `evaluate_notification` before writing anything and remains the only writer of `Notification` / `NotificationDelivery`. |
@@ -1898,10 +2171,10 @@ in HTML and API.
 2. **Two-key scoping.** Every object query filters on the organization *and*
    the object's project/team scope; `get_object_or_404` keeps 404 semantics
    (`apps/tasks/views.py:81-86`, `apps/projects/views.py:68-72`).
-3. **Custom-role confinement.** Two partial unique constraints plus a
-   `role.organization_id ∈ {None, membership.organization_id}` re-check on every
-   resolution. A cross-tenant role assignment is rejected at write time and
-   denied at read time.
+3. **Custom-role confinement.** Two partial unique constraints plus the single
+   assignability predicate (§5.2). A global template, a role from another
+   tenant, a wrong-scope role and a deactivated role are rejected at write time
+   and grant nothing at read time; there is no comparison that admits `NULL`.
 4. **No privilege escalation through role authoring.** Rule 3 in §7.4 (grantor
    must hold every granted permission), the reach rule (§5.4), and the
    admission gate (§8.1): a role cannot grant itself admission, because
@@ -1944,12 +2217,18 @@ in HTML and API.
     and clears the organization role; converting to internal requires an
     explicitly supplied, validated organization role and restores nothing. Both
     bump `authorization_version` and record a `MembershipTransition` (§9.5).
-14. **Observer rollout is gated on all three notification layers.** Creating an
-    external membership, or converting an internal one, is not permitted in an
-    environment where creation-time, render-time and dispatch-time
-    authorization are not all deployed and tested (§10.1, migration plan §9.5).
-    This is a release gate, not a convention: a single missing layer makes every
-    other control cosmetic.
+14. **Observer rollout is gated by runtime code, not by a release note.**
+    `EXTERNAL_MEMBERSHIP_ROLLOUT` defaults to `"disabled"`; a missing, malformed
+    or non-canonical value reads as disabled; the accessor additionally requires
+    the deployed notification contract version, which is a compatibility check
+    and not a readiness certificate; `require_external_rollout()` runs inside the
+    authoritative membership service before the first write, and direct, bulk and
+    raw writes of `membership_type` are prohibited (§9.6, migration plan §9.7).
+    Activation additionally requires the External Membership Readiness Gate
+    (migration plan §9.8), so no external membership is created or converted
+    before creation-time, render-time and dispatch-time authorization are
+    deployed, tested, inventoried and approved. Disabling the gate prevents new
+    clients; it does not revoke an existing one, and no document claims it does.
 
 ### 14.1 Threat model additions
 
@@ -1964,6 +2243,9 @@ in HTML and API.
 | Unpublish while a client page is open | Next request re-checks; no client-side cache is authoritative |
 | Permission held without admission (no membership row) | Admission gate runs before the permission check (§8.1, §12 step 5) |
 | `role.key == "admin"` reintroduced as a shortcut | Forbidden by §5.4/§7.4/§12; a test asserts a custom role with the same rows behaves identically to the system role |
+| A global System Role template is assigned to a membership | `resolve_assignable_role` rejects `organization_id IS NULL` before any tenant comparison, and `usable_role()` treats a template as an empty permission set; no grant ever references one (§5.2) |
+| A client account is created before Phase 7 is verified | The gate defaults to disabled, fails closed on a malformed value or a notification-contract mismatch, and is called inside the authoritative service before the first write; direct and bulk writes of the field are prohibited, and activation requires the readiness gate (§9.6, migration plan §9.8) |
+| A rollback removes the dispatch check while clients remain | `"disabled"` → withdraw client routes → deactivate external memberships → revert code; the dispatch check is never removed while an external membership can still receive a notification (§9.6, migration plan §9.7) |
 | Internal membership converted to external with an old session open | `authorization_version` in the session plus per-request re-resolution (§9.5) |
 | External recipient receives an internal event because a caller passed a title | `evaluate_notification` classifies the event and reads membership state; a caller cannot set the audience (§10.2b) |
 | Pending delivery sent after the recipient became external | Proactive suppression in the transition **and** the mandatory check at the top of `_attempt()` (§10.2f–g) |
@@ -2093,13 +2375,28 @@ blocks the role seed migration on it any more.
   service-enforced. *Blocks:* whether Phase 4 adds a DB constraint or only a
   consistency check.
 
-**Revision 4 resolved the organization-role ownership ambiguity without adding an
-OPEN item.** A supplied organization role is either owned by the membership's
-organization or one of the seeded organization-level system roles (`owner`,
-`admin`, `member`); nothing else is assignable, and §5.2, §5.5, §5.12, §9.5 and
-the migration plan now state the same rule. The notification layers introduce no
-new OPEN item either: `CLIENT_SAFE_EVENTS` starts empty, publishing does not fan
-out notifications, and the rollout gate in §14 item 14 is absolute.
+**Revision 4 resolved the organization-role ownership ambiguity; revision 5
+replaced it.** Revision 4 allowed a supplied organization role to be either
+tenant-owned or one of the seeded global roles (`owner`, `admin`, `member`) and
+left `organization_id IS NULL` inside the resolution path. Revision 5 makes a
+global `Role` a **template** that is never assignable, provisions one
+organization-owned instance per tenant, and writes the rule once in
+`resolve_assignable_role` / `usable_role` (§5.2); §5.5, §5.6, §5.12, §8.1, §9.5
+and the migration plan state the same predicate. The notification layers add no
+OPEN item either: `CLIENT_SAFE_EVENTS` starts empty, publishing does not fan out
+notifications, and the rollout gate is runtime-enforced (§9.6) rather than a
+release convention. Neither correction introduces a new OPEN item.
+
+**Revision 6 narrowed what the rollout guard is allowed to claim.** The guard is
+enforced by the authoritative membership service and by a prohibition on direct,
+bulk and raw writes of `membership_type`; `Membership.clean()` is defensive
+validation that Django does not invoke from `save()`, `objects.create()`,
+`bulk_create()` or `QuerySet.update()`. `NOTIFICATION_CONTRACT_VERSION` is a
+compatibility prerequisite only, and enabling `EXTERNAL_MEMBERSHIP_ROLLOUT`
+requires the External Membership Readiness Gate and a recorded approval
+(migration plan §9.8). Revision 6 also adds no OPEN item: the gate's evidence
+categories are named, and where an exact suite or CI identifier does not yet
+exist the document says so instead of inventing one.
 
 None of these blocks starting the migration plan; OPEN-3 must be answered before
 Phase 7 (the publish service). OPEN-2 no longer needs an answer: the default
