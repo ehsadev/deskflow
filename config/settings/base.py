@@ -326,3 +326,14 @@ NOTIFICATION_MAX_ATTEMPTS = env.int("NOTIFICATION_MAX_ATTEMPTS", default=5)
 NOTIFICATION_DISPATCH_BATCH_SIZE = env.int(
     "NOTIFICATION_DISPATCH_BATCH_SIZE", default=50
 )
+
+# --- Access control rollout --------------------------------------------------
+# Phase 0 prerequisites of the access control migration (migration plan §2).
+# Both flags exist from the start so a later phase can be rolled back by
+# configuration instead of a code revert. Nothing reads them yet: `legacy` and
+# `False` reproduce the current behaviour exactly.
+#   legacy  — current code paths only
+#   shadow  — resolver runs and logs denials; the legacy decision still applies
+#   enforce — resolver decisions are authoritative
+ACCESS_CONTROL_MODE = env.str("ACCESS_CONTROL_MODE", default="legacy")
+ACCESS_ROLE_DUAL_WRITE = env.bool("ACCESS_ROLE_DUAL_WRITE", default=False)
