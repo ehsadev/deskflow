@@ -1,9 +1,16 @@
 # Access control audit
 
-**Document revision:** 12 — Phase 23.5.5 correction. AC-22 now separates mutation
-of the in-memory session object from persistence by
-`SessionMiddleware.process_response`, states that the single-organization entry is
-validated inside the membership transaction before commit and scheduled with
+**Document revision:** 13 — Phase 23.5.6 correction. AC-22 requires the
+single-organization helper to prove it is inside the membership transaction before
+it registers anything, because `transaction.on_commit` runs the callback
+immediately rather than raising when autocommit is on outside an atomic block: the
+contract adds an explicit `connection.in_atomic_block` guard on the alias that
+writes the membership, raises `authorization_version_transaction_required` before
+registering or mutating anything, and registers on that same alias. Revision 12
+remains in force: AC-22 separates mutation of the in-memory session object from
+persistence by `SessionMiddleware.process_response`, states that the
+single-organization entry is validated inside the membership transaction before
+commit and scheduled with
 `transaction.on_commit`, and defines a failing callback or lost session write as
 fail-closed with no repair. Revision 11 remains in force: AC-22 states that refusal
 when the persisted inviter loses authority is the required contract rather than an
@@ -1116,8 +1123,14 @@ transaction. An in-memory assignment made inside that transaction survives its
 rollback, so the contract validates the absent key **inside** the membership
 transaction — a conflict must still abort the membership and `accepted_at` — and
 schedules the assignment with `transaction.on_commit`, which a rollback discards.
-The contract is ordering plus detection: no entry can be persisted for a
-membership that rolled back. If the membership commits and the callback fails or
+The registration is guarded, not assumed: `on_commit` does not raise outside an
+atomic block while autocommit is enabled — it runs the callback immediately — so
+the helper requires `connection.in_atomic_block` on the alias that wrote the
+membership, raises `authorization_version_transaction_required` with nothing
+registered and nothing mutated otherwise, and passes that same alias to
+`on_commit`, because a guard on one connection and a registration on another is the
+other way the entry is written early. The contract is ordering plus detection: no
+entry can be persisted for a membership that rolled back. If the membership commits and the callback fails or
 the session row or response is lost, the membership is already durable and is not
 rolled back, the request reports failure rather than success, and the next request
 fails closed for that organization only (`organization_required` redirects, the

@@ -5,8 +5,17 @@
 **Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`;
 plan last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3),
 independently reviewed in Phase 23.5 and corrected in Phase 23.5.1 through
-Phase 23.5.5.
-**Document revision:** 12 — Phase 23.5.5 correction (states the session mutation,
+Phase 23.5.6.
+**Document revision:** 13 — Phase 23.5.6 correction (requires the
+single-organization helper to prove it is inside the membership transaction before
+it registers anything: Django's `transaction.on_commit` executes the callback
+immediately, instead of raising, when autocommit is on outside an atomic block, so
+the contract adds an explicit `connection.in_atomic_block` guard on the alias that
+writes the membership, raises `authorization_version_transaction_required` before
+registering or mutating anything, registers on that same alias, and adds four
+focused tests in §5.7). Revision 12 remains in force and is summarized next.)
+
+**Document revision 12** — Phase 23.5.5 correction (states the session mutation,
 the persisted session row and the membership commit as three separate writes; moves
 the single-organization entry's absent-key check inside the membership transaction
 so `authorization_version_conflict` still aborts the membership and `accepted_at`;
@@ -14,7 +23,7 @@ schedules the in-memory assignment with `transaction.on_commit`, which a rollbac
 discards; defines a failing callback or lost session write as fail-closed with no
 repair; applies the one contract to `Invitation.accept` and `create_organization`;
 and adds the rollback regression to §5.7). Revision 11 remains in force and is
-summarized next.)
+summarized next.
 
 **Document revision 11** — Phase 23.5.4 contract correction (adds the direct
 `can()` regressions for wrong-scope arguments and for an object that is not a
@@ -806,16 +815,24 @@ inactive` rows — and, identically, for `create_organization` — is therefore:
    organization's key is absent from a mapping that is a `dict`. A present key
    raises `authorization_version_conflict` **there**, which rolls the transaction
    back: no membership, no `accepted_at`, no organization row;
-2. register the assignment with `transaction.on_commit`, which Django discards on
-   rollback and runs only after the outermost commit. Outside an atomic block the
-   call raises rather than degrading to an immediate session write;
+2. call `add_authorization_version`, which first requires
+   `connection.in_atomic_block` on the **same alias that wrote the membership** —
+   `transaction.on_commit` does not raise outside an atomic block under autocommit,
+   it runs the callback immediately — and raises the internal
+   `authorization_version_transaction_required` before registering or mutating
+   anything when that guard fails. Only then does it register
+   `transaction.on_commit(..., using=alias)`, which Django discards on rollback and
+   runs only after the outermost commit;
 3. let the callback assign the single key in memory, and let
    `process_response` persist it as its own write.
 
-No step may be reordered, and the assignment is never made before the commit. If
-the membership commits and the callback is not run, raises, or the session write
-or the response carrying the new cookie is lost, the next request fails closed for
-that organization only (`organization_required` redirects, the resolver denies),
+No step may be reordered, and the assignment is never made before the commit.
+Step 2's guard is what makes that order enforceable rather than merely documented:
+without it the call would run the callback immediately in autocommit, or attach it
+to a connection that never commits. If the membership commits and the callback is
+not run, raises, or the session write or the response carrying the new cookie is
+lost, the next request fails closed for that organization only
+(`organization_required` redirects, the resolver denies),
 other tenants stay usable, the invitation stays consumed, a retried acceptance is
 refused as `invitation_consumed`, and only a fresh authentication rebuilds the
 mapping. A callback's exception is not suppressed (`transaction.on_commit(...,
@@ -1148,6 +1165,34 @@ Session authorization-version operations (design §9.5) — planned:
   is committed, no entry is persisted, the request reports failure rather than
   success, the next request fails closed for that organization only, other tenants
   remain usable, and nothing writes the missing entry.
+
+Helper transaction boundary (design §9.5) — four focused tests, each independent of
+the integration scenarios above, and none of which the guard may be relaxed to
+pass.
+
+- **Outside the transaction.** With `ATOMIC_REQUESTS` disabled (autocommit on) and
+  no enclosing `atomic`, `add_authorization_version(session, membership)` raises
+  `authorization_version_transaction_required` and the session mapping is
+  unchanged: no key added, no entry written, nothing left registered on the
+  connection. This is the case an implementation that relies on `on_commit` to
+  detect the mistake cannot pass, because Django runs the callback there instead of
+  raising.
+- **Inside the correct transaction.** Called inside the `atomic` block that writes
+  the membership, the helper schedules exactly one callback — the connection's
+  registered-hook list grows by one — and the entry is still absent from the
+  in-memory mapping until the outermost commit, then present exactly once. A second
+  call for the same membership is a defect, not a second entry.
+- **Wrong database alias.** With the membership written on one alias and the helper
+  resolving another, the guard must not pass and nothing may be registered: the
+  call raises `authorization_version_transaction_required` (that connection is not
+  in an atomic block), no hook is added to it, and committing it fires nothing.
+  Assert that the alias used for the guard is the alias passed to
+  `transaction.on_commit(..., using=alias)`, so an implementation cannot validate
+  one connection and register on another.
+- **Rollback still discards the callback.** Registered inside a transaction that
+  then rolls back, the callback count is zero afterwards and the mapping is
+  unchanged; the full-request rollback regression above asserts the same end state
+  through the view, and the guard must not turn either into an immediate write.
 
 ### 5.8 Acceptance criteria
 

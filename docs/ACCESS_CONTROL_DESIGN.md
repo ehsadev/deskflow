@@ -1,15 +1,26 @@
 # Access control design
 
 **Status:** design only — nothing in this document is implemented.
-**Document revision:** 12 — Phase 23.5.5 correction (separates mutation of the
+**Document revision:** 13 — Phase 23.5.6 correction (requires the
+single-organization helper to prove it is inside the membership transaction before
+it registers anything, because Django's `transaction.on_commit` executes the
+callback immediately, rather than raising, when autocommit is on outside an atomic
+block: the contract adds an explicit `connection.in_atomic_block` guard on the same
+database alias that writes the membership, raises the internal
+`authorization_version_transaction_required` before registering or mutating
+anything, and registers on that alias; four focused tests are added to the
+migration plan (§9.5; migration plan §5.7). Revision 12 remains in force and is
+summarized next.)
+
+**Document revision 12** — Phase 23.5.5 correction (separates mutation of the
 in-memory session object from persistence by `SessionMiddleware.process_response`,
 and requires every single-organization entry to be validated inside the membership
 transaction before commit and scheduled with `transaction.on_commit`, so an entry
 can never be persisted for a membership that rolled back; defines a failing
 callback and a lost session write as fail-closed with no silent repair; applies
 the one contract to `Invitation.accept` and `create_organization`; and adds a
-focused rollback regression to the migration plan (§9.5, §9.7). Revision 11
-remains in force and is summarized next.)
+focused rollback regression to the migration plan (§9.5, §9.7)). Revision 11
+remains in force and is summarized next.
 
 **Document revision 11** — Phase 23.5.4 contract correction (makes `can()`
 reject a missing or non-`Context` context, a `project`/`team` argument outside the
@@ -1625,14 +1636,15 @@ membership transaction is still open:
    the conflict can still abort the membership: once the transaction has
    committed there is nothing left to abort, and a check performed in the
    callback could only refuse an entry for a membership that already exists;
-2. **Schedule, do not write.** The mutation is registered with
-   `transaction.on_commit(...)` on the transaction that writes the membership.
-   Django discards the callback when that transaction rolls back and runs it only
-   after the outermost commit, so a rolled-back membership cannot produce an
-   entry — neither in the database nor, crucially, in the in-memory session dict
-   that `process_response` would later persist. The call is valid only inside the
-   membership transaction; outside an atomic block it raises rather than
-   degrading to an immediate session write;
+2. **Prove the transaction, then schedule.** The helper resolves the connection
+   of the membership write and requires its `in_atomic_block` to be true; when it
+   is false it raises `authorization_version_transaction_required` **before**
+   anything is registered or mutated, and only then registers
+   `transaction.on_commit(_write_authorization_version, using=alias)` on that same
+   alias. Django discards the callback when that transaction rolls back and runs
+   it only after the outermost commit, so a rolled-back membership cannot produce
+   an entry — neither in the database nor, crucially, in the in-memory session
+   dict that `process_response` would later persist;
 3. **Mutate once, in memory, after commit.** The callback repeats the two cheap
    checks that need no database read — the mapping is still a `dict` and the key
    is still absent, a duplicate schedule being a defect — and then assigns the
@@ -1640,14 +1652,47 @@ membership transaction is still open:
    that assignment, so a callback that fails part-way leaves the mapping exactly
    as it found it.
 
+***`on_commit` is not a transaction check.*** Django's `transaction.on_commit()`
+does **not** raise when it is called outside an atomic block while autocommit is
+enabled: with no active transaction to attach to it **executes the callback
+immediately**. A helper that relied on `on_commit` alone would therefore write the
+entry during the request wherever autocommit is on, and write it inside the
+membership transaction under `ATOMIC_REQUESTS` or a view-level `atomic` — in the
+first case early, in the second case early *and* surviving a rollback. The guard is
+therefore explicit and first:
+
+- `connection.in_atomic_block` is the only reliable test — `False` in autocommit,
+  `True` only inside an `atomic` block — and it is evaluated before the absent-key
+  read, so a misplaced call registers nothing and mutates nothing;
+- the connection inspected is **the one that writes the membership**, and the same
+  alias is passed to `on_commit(..., using=alias)`. Validating one alias and
+  registering on another would either report a transaction the callback never
+  attaches to, or attach it to a connection in autocommit where Django runs it
+  immediately; the alias is resolved once, from the membership write, and never
+  defaulted implicitly;
+- the failure is a **defined internal error**,
+  `authorization_version_transaction_required`, and not one of the flow's typed
+  refusals (`invitation_consumed`, `authorization_version_conflict`, …). It means
+  the caller is wrong, not the request: it is never caught in order to skip the
+  entry, never mapped to a 4xx, never retried, and never degraded into a direct
+  session assignment;
+- the guard proves *a* transaction on that connection, not that it is **the**
+  membership's: `on_commit` attaches to the current atomic context and runs after
+  the outermost commit on that connection, so the call still has to sit inside the
+  membership's `atomic` block. The guard removes the autocommit-fallback failure
+  mode; placement remains part of the contract.
+
 The mechanism, stated once so no flow can place the assignment inside the
 transaction and call it equivalent:
 
 ```
 # inside the membership transaction, after the membership row is written
 add_authorization_version(session, membership)
+#   -> requires connection.in_atomic_block on the membership's alias, else
+#      authorization_version_transaction_required: nothing registered, nothing
+#      mutated, so an autocommit call cannot write the entry early
 #   -> validates the absent key now (raises authorization_version_conflict)
-#   -> transaction.on_commit(_write_authorization_version)
+#   -> transaction.on_commit(_write_authorization_version, using=alias)
 # after the outermost commit, in memory only
 #   -> session["authorization_versions"][str(organization_id)] = version
 # SessionMiddleware.process_response then persists that dict, as its own write
@@ -1671,8 +1716,10 @@ add_authorization_version(session, membership)
   `SessionMiddleware.process_response` persists that dict in a separate write.
   The order is produced by `transaction.on_commit`, not by where the statement
   sits in the view, because only the callback is discarded by a rollback (see the
-  persistence boundary below). An entry therefore never exists for a membership
-  that rolled back, but a membership **can** commit without a persisted entry —
+  persistence boundary below), and the helper refuses to schedule outside that
+  transaction rather than substituting an immediate write for the callback. An
+  entry therefore never exists for a membership that rolled back, but a membership
+  **can** commit without a persisted entry —
   that state is detected, not prevented, and it is never resolved by writing the
   entry outside a fresh authentication;
 - it grants nothing by itself. The middleware still requires an active membership,
@@ -1680,10 +1727,12 @@ add_authorization_version(session, membership)
   the entry cannot authorize more than the row does.
 
 Every row below marked **B** uses the validate-then-schedule contract above: the
-absent-key check runs inside that flow's transaction, and the mutation itself is
-registered with `transaction.on_commit`. A **B** row is never satisfied by
-assigning to `request.session` before commit, however late in the view the
-assignment is placed.
+absent-key check runs inside that flow's transaction, the helper has already
+confirmed that the connection writing the membership is in an atomic block, and the
+mutation itself is registered with `transaction.on_commit` on that same alias. A
+**B** row is never satisfied by assigning to `request.session` before commit,
+however late in the view the assignment is placed, and a helper called outside the
+membership transaction fails instead of writing.
 
 The flows, and which operation each one may call:
 
@@ -2162,10 +2211,12 @@ locked (`select_for_update`):
    reactivate the membership with `membership_type="internal"` as a literal, with
    the revalidated role, and set `accepted_at`; then, still inside that
    transaction, call `add_authorization_version` for this organization only, which
-   validates the absent key **now** — `authorization_version_conflict` aborts the
-   transaction at this point, so neither the membership nor `accepted_at` commits
-   — and registers the in-memory assignment with `transaction.on_commit` (§9.5,
-   operation B). The session value is never assigned before commit, and the
+   first requires `connection.in_atomic_block` on this transaction's connection —
+   outside it, `authorization_version_transaction_required` is raised with nothing
+   registered and nothing mutated — then validates the absent key **now** —
+   `authorization_version_conflict` aborts the transaction at this point, so
+   neither the membership nor `accepted_at` commits — and registers the in-memory
+   assignment with `transaction.on_commit(..., using=alias)` (§9.5, operation B). The session value is never assigned before commit, and the
    durable write is `SessionMiddleware.process_response`, after it (§9.5,
    persistence boundary). A callback that fails after the commit leaves the
    membership and the consumed invitation in place, stores no entry, and surfaces
@@ -3378,6 +3429,19 @@ fact. The earlier text treated a comment's parent as possibly absent, carried a
 `both NULL` case and called "names both parents" a possible inconsistent row; none
 of those states is representable, so they are removed rather than decided. No
 approved product rule and no Phase 23.4 decision changes.
+
+**Revision 13 adds one guard and changes no product rule.** Django's
+`transaction.on_commit` does not raise outside an atomic block while autocommit is
+enabled — it runs the callback immediately — so the single-organization helper now
+requires `connection.in_atomic_block` on the alias that writes the membership
+before it registers anything, raises the internal
+`authorization_version_transaction_required` otherwise, and passes that same alias
+to `on_commit`, so the guard and the registration cannot inspect different
+connections (§9.5). The migration plan gains four focused tests — outside the
+atomic block, inside the correct transaction, a wrong alias, and a rollback — while
+the rollback, nested-transaction, `Invitation.accept` and `create_organization`
+contracts are unchanged. No approved product rule and no Phase 23.4 decision
+changes.
 
 **Revision 12 fixes one mechanism and changes no product rule.** Mutation of the
 in-memory session object and persistence by `SessionMiddleware.process_response`
