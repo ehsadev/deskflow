@@ -4,9 +4,19 @@
 **Evidence:** `docs/ACCESS_CONTROL_AUDIT.md` (finding IDs `AC-nn` are used here)
 **Baseline revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2`;
 plan last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3),
-independently reviewed in Phase 23.5 and corrected in Phase 23.5.1, Phase 23.5.2
-and Phase 23.5.3.
-**Document revision:** 11 — Phase 23.5.4 contract correction (adds the direct
+independently reviewed in Phase 23.5 and corrected in Phase 23.5.1 through
+Phase 23.5.5.
+**Document revision:** 12 — Phase 23.5.5 correction (states the session mutation,
+the persisted session row and the membership commit as three separate writes; moves
+the single-organization entry's absent-key check inside the membership transaction
+so `authorization_version_conflict` still aborts the membership and `accepted_at`;
+schedules the in-memory assignment with `transaction.on_commit`, which a rollback
+discards; defines a failing callback or lost session write as fail-closed with no
+repair; applies the one contract to `Invitation.accept` and `create_organization`;
+and adds the rollback regression to §5.7). Revision 11 remains in force and is
+summarized next.)
+
+**Document revision 11** — Phase 23.5.4 contract correction (adds the direct
 `can()` regressions for wrong-scope arguments and for an object that is not a
 child of the supplied scope object, including an organization administrator
 supplying an object from another Team, and reconciles them with design §12;
@@ -778,22 +788,40 @@ path (`apps/organizations/models.py:271`). The contract after Phase 3 is exact:
 
 | Existing row for (organization, user) | Behaviour |
 |---|---|
-| none | create an `internal` membership through the approved creation path, with the invitation's role re-resolved by `resolve_assignable_role(..., scope_type="organization")` and re-checked by `require_grantable` **against the persisted inviter**, then add the session entry for this organization only (design §7.4, §9.5, §9.7) |
-| internal, inactive | reactivate it and apply the invitation's role, exactly as today; the type stays `internal`; the session gains this organization's entry, or the flow fails closed with `authorization_version_conflict` when an entry already exists (design §9.5) |
+| none | create an `internal` membership through the approved creation path, with the invitation's role re-resolved by `resolve_assignable_role(..., scope_type="organization")` and re-checked by `require_grantable` **against the persisted inviter**, then schedule this organization's session entry on commit as described below (design §7.4, §9.5, §9.7) |
+| internal, inactive | reactivate it and apply the invitation's role, exactly as today; the type stays `internal`; this organization's session entry is scheduled on commit, or `authorization_version_conflict` is raised **before** commit when an entry already exists, which rolls the reactivation back (design §9.5) |
 | internal, active | idempotent success: the row is not modified, no session entry is written (no authorization state changed), and the invitation is consumed |
 | **external** (active or inactive) | **refuse** with the typed error `membership_external`; the membership, its `organization_role` and its `authorization_version` are unchanged, and the invitation is **not** consumed (`accepted_at` stays `NULL`, so it remains actionable or can be revoked) |
 
-**The membership commit and the session write are separate writes.** The
-transaction behind the `none` and `internal, inactive` rows commits the
-membership, its role and `accepted_at`; the session entry is written afterwards by
-`SessionMiddleware.process_response`, so it is ordered after the commit but never
-atomic with it. If the membership commits and the session write or the response
-carrying the new cookie is lost, the next request fails closed for that
-organization only (`organization_required` redirects, the resolver denies), other
-tenants stay usable, the invitation stays consumed, a retried acceptance is
+**The membership commit, the session mutation and the session row are three
+separate writes, in that order.** They must not be collapsed into one another:
+`request.session["authorization_versions"][...] = version` mutates an in-memory
+object and issues no SQL; `SessionMiddleware.process_response` persists that dict
+after the view returns; and an assignment made inside an `atomic` block survives
+that block's rollback, so a view that writes the entry early persists an entry for
+a membership the database discarded. The contract for the `none` and `internal,
+inactive` rows — and, identically, for `create_organization` — is therefore:
+
+1. inside the transaction, after the membership row is written, validate that this
+   organization's key is absent from a mapping that is a `dict`. A present key
+   raises `authorization_version_conflict` **there**, which rolls the transaction
+   back: no membership, no `accepted_at`, no organization row;
+2. register the assignment with `transaction.on_commit`, which Django discards on
+   rollback and runs only after the outermost commit. Outside an atomic block the
+   call raises rather than degrading to an immediate session write;
+3. let the callback assign the single key in memory, and let
+   `process_response` persist it as its own write.
+
+No step may be reordered, and the assignment is never made before the commit. If
+the membership commits and the callback is not run, raises, or the session write
+or the response carrying the new cookie is lost, the next request fails closed for
+that organization only (`organization_required` redirects, the resolver denies),
+other tenants stay usable, the invitation stays consumed, a retried acceptance is
 refused as `invitation_consumed`, and only a fresh authentication rebuilds the
-mapping. Nothing in this plan may add, refresh or repair an entry to recover from
-that state (design §9.5).
+mapping. A callback's exception is not suppressed (`transaction.on_commit(...,
+robust=True)` is prohibited) and is not reported as a rollback, because the
+membership is already committed. Nothing in this plan may add, refresh or repair
+an entry to recover from that state (design §9.5).
 
 **Who authorizes the grant.** The invitee's authentication proves identity only.
 At creation the actor is the inviter, checked for `organization.manage_members`
@@ -1096,6 +1124,30 @@ Session authorization-version operations (design §9.5) — planned:
   acceptance is refused as `invitation_consumed`, and no flow writes the missing
   entry: reauthentication is the only recovery, and the membership is not rolled
   back.
+- **Rollback regression (required).** Force a failure after the membership row is
+  written but before commit — the natural trigger is a session that already holds
+  an entry for that organization, which must raise
+  `authorization_version_conflict` — and assert all of: the membership row does
+  not exist (or the inactive row is unchanged), `accepted_at` is still `NULL`, the
+  invitation is still actionable, and the session mapping is byte-for-byte
+  identical after the response has been processed, with no entry in the session
+  store. A test that omits the last assertion passes on an implementation that
+  assigns to `request.session` inside the transaction and trusts the rollback to
+  protect it, which is the defect this scenario exists to catch.
+- The same rollback regression for `create_organization`: a pre-commit failure (the
+  conflict, or an error injected after the session call) leaves no organization
+  row, no owner membership and no entry; the positive control in the same module
+  creates the organization and asserts exactly one new entry with every
+  pre-existing entry unchanged.
+- Callback ordering: with a spy registered alongside, assert the entry appears only
+  after the outermost commit — zero callbacks fired and an unchanged mapping when
+  the transaction rolls back, exactly one when it commits, and none for a nested
+  block that is rolled back inside an outer commit.
+- Callback and persistence failure: force the scheduled callback to raise, and
+  separately drop the session write, asserting in both cases that the membership
+  is committed, no entry is persisted, the request reports failure rather than
+  success, the next request fails closed for that organization only, other tenants
+  remain usable, and nothing writes the missing entry.
 
 ### 5.8 Acceptance criteria
 

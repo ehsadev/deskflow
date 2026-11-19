@@ -1,7 +1,17 @@
 # Access control design
 
 **Status:** design only — nothing in this document is implemented.
-**Document revision:** 11 — Phase 23.5.4 contract correction (makes `can()`
+**Document revision:** 12 — Phase 23.5.5 correction (separates mutation of the
+in-memory session object from persistence by `SessionMiddleware.process_response`,
+and requires every single-organization entry to be validated inside the membership
+transaction before commit and scheduled with `transaction.on_commit`, so an entry
+can never be persisted for a membership that rolled back; defines a failing
+callback and a lost session write as fail-closed with no silent repair; applies
+the one contract to `Invitation.accept` and `create_organization`; and adds a
+focused rollback regression to the migration plan (§9.5, §9.7). Revision 11
+remains in force and is summarized next.)
+
+**Document revision 11** — Phase 23.5.4 contract correction (makes `can()`
 reject a missing or non-`Context` context, a `project`/`team` argument outside the
 code's scope and an `obj` that is not a child of the supplied scope object, in
 every case before `ctx.org_perms` is read, with direct regression scenarios
@@ -54,8 +64,8 @@ requires the External Membership Readiness Gate in migration plan §9.8.
 **Audited revision:** `master` @ `d87b4f2f8d14d7257cd0c3a59cba917e874c10c2` (2026-11-17);
 documents last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde`
 (Phase 23.4.3), independently reviewed in Phase 23.5 and corrected in
-Phase 23.5.1, Phase 23.5.2 and Phase 23.5.3. The code evidence is unchanged by
-those corrections; they correct what the documents specify and claim.
+Phase 23.5.1 through Phase 23.5.5. The code evidence is unchanged by those
+corrections; they correct what the documents specify and claim.
 **Companion documents:** `ACCESS_CONTROL_AUDIT.md` (evidence for the current
 state) and `ACCESS_CONTROL_MIGRATION_PLAN.md` (how to get from here to there).
 
@@ -1599,34 +1609,81 @@ failure the check exists to catch.
 *Adding one Organization.* `add_authorization_version(session, membership)` is the
 only permitted write for an already authenticated user who gains a new membership
 (`Invitation.accept` creating or reactivating a row, `create_organization`'s
-initial owner membership, and any future membership-creation flow). Its contract:
+initial owner membership, and any future membership-creation flow).
+`Invitation.accept` and `create_organization` are both bound by the contract below,
+word for word; neither keeps a private variant. It **validates before commit and
+schedules the mutation**, and never assigns to `request.session` while the
+membership transaction is still open:
+
+1. **Validate, inside the transaction, before commit.** The mapping must be a
+   `dict` and the canonical key `str(membership.organization_id)` must be
+   **absent**; the value to be written is an `int` read from the membership row
+   the same transaction just wrote. A present key raises
+   `authorization_version_conflict` **there**, so the exception leaves the atomic
+   block, the transaction rolls back, the membership write and `accepted_at` do
+   not commit, and the invitation stays actionable. This is the only point where
+   the conflict can still abort the membership: once the transaction has
+   committed there is nothing left to abort, and a check performed in the
+   callback could only refuse an entry for a membership that already exists;
+2. **Schedule, do not write.** The mutation is registered with
+   `transaction.on_commit(...)` on the transaction that writes the membership.
+   Django discards the callback when that transaction rolls back and runs it only
+   after the outermost commit, so a rolled-back membership cannot produce an
+   entry — neither in the database nor, crucially, in the in-memory session dict
+   that `process_response` would later persist. The call is valid only inside the
+   membership transaction; outside an atomic block it raises rather than
+   degrading to an immediate session write;
+3. **Mutate once, in memory, after commit.** The callback repeats the two cheap
+   checks that need no database read — the mapping is still a `dict` and the key
+   is still absent, a duplicate schedule being a defect — and then assigns the
+   single key with the version captured before commit. It writes nothing before
+   that assignment, so a callback that fails part-way leaves the mapping exactly
+   as it found it.
+
+The mechanism, stated once so no flow can place the assignment inside the
+transaction and call it equivalent:
+
+```
+# inside the membership transaction, after the membership row is written
+add_authorization_version(session, membership)
+#   -> validates the absent key now (raises authorization_version_conflict)
+#   -> transaction.on_commit(_write_authorization_version)
+# after the outermost commit, in memory only
+#   -> session["authorization_versions"][str(organization_id)] = version
+# SessionMiddleware.process_response then persists that dict, as its own write
+```
 
 - it writes exactly one key, `str(membership.organization_id)`, with the
-  `authorization_version` the membership committed (the value is read from the
-  committed row; the session write itself happens after that commit, below);
+  `authorization_version` it validated against the committed row; no other key is
+  created, replaced or removed, and the mapping is never rebuilt or normalized;
 - every other key and value is left exactly as it was: it never re-reads another
-  membership, never rebuilds the map, never removes an entry, and never
-  normalizes the dict;
+  membership, never removes an entry, and never sorts or copies the dict;
 - if the key already exists it **fails closed** rather than replacing it. A new
   membership in a tenant that already has an entry means the session was
   established while that tenant was usable and the entry can only be stale or the
-  session corrupt. The operation raises `authorization_version_conflict`, the
-  surrounding transaction rolls back, the membership write does not commit and the
-  invitation is not consumed; recovery is reauthentication, which rebuilds the map
-  from the database, never a repaired entry. The one legitimate exception is
-  documented below: an already-active internal membership is an idempotent
-  success and calls **no** writer at all;
+  session corrupt. Recovery is reauthentication, which rebuilds the map from the
+  database, never a repaired entry. The one legitimate exception is documented
+  below: an already-active internal membership is an idempotent success and calls
+  **no** writer at all;
 - it is **ordered after** the membership commit and never atomic with it: the
-  membership and `accepted_at` commit inside the request's transaction, and the
-  session entry is written afterwards by `SessionMiddleware.process_response`, in
-  a separate write. An entry therefore never exists for a membership that rolled
-  back, but a membership **can** commit without a persisted entry — see the
-  persistence boundary below for what happens then; that state is detected, not
-  prevented, and it is never resolved by writing the entry outside a fresh
-  authentication;
+  membership and `accepted_at` commit inside the request's transaction, the
+  callback mutates the in-memory session afterwards, and
+  `SessionMiddleware.process_response` persists that dict in a separate write.
+  The order is produced by `transaction.on_commit`, not by where the statement
+  sits in the view, because only the callback is discarded by a rollback (see the
+  persistence boundary below). An entry therefore never exists for a membership
+  that rolled back, but a membership **can** commit without a persisted entry —
+  that state is detected, not prevented, and it is never resolved by writing the
+  entry outside a fresh authentication;
 - it grants nothing by itself. The middleware still requires an active membership,
   and the value it writes equals the version that membership already holds, so
   the entry cannot authorize more than the row does.
+
+Every row below marked **B** uses the validate-then-schedule contract above: the
+absent-key check runs inside that flow's transaction, and the mutation itself is
+registered with `transaction.on_commit`. A **B** row is never satisfied by
+assigning to `request.session` before commit, however late in the view the
+assignment is placed.
 
 The flows, and which operation each one may call:
 
@@ -1635,7 +1692,7 @@ The flows, and which operation each one may call:
 | Login, sign-up that signs in, reauthentication challenge | `establish_authorization_versions` (A) |
 | `Invitation.accept` creating or reactivating an `internal` membership | `add_authorization_version` for that organization only (B); `authorization_version_conflict` if the key exists |
 | `Invitation.accept` for an already-active internal membership (idempotent success) | **none** — no membership row changed, so no authorization state changed |
-| `create_organization` | `add_authorization_version` for the new organization only (B); the organization is new, so a conflict means a corrupt session and fails closed |
+| `create_organization` | `add_authorization_version` for the new organization only (B); the organization is new, so an existing key means a corrupt session: the conflict is raised before commit and aborts the creation transaction, so no organization row is written |
 | Organization switching (the switch view, the middleware's first-membership fallback) | **none** — `current_organization_id` only |
 | Notification-driven organization selection | **none** — it goes through the switch path |
 | Any future membership-creation flow | **B**, unless it is itself an authentication boundary, in which case **A** and the flow must say so explicitly |
@@ -1645,22 +1702,47 @@ switch view that writes `SESSION_KEY` (`apps/organizations/views.py:95,208`) —
 writes `current_organization_id` only. It must not create, copy or refresh an
 entry in `authorization_versions`, and switching is not a re-authentication.
 
-***Persistence boundary — the session write is not atomic with the membership.***
+***Persistence boundary — mutating the session object is not persisting it.***
+Two different operations are both called "the session write", and conflating them
+is what made the earlier ordering claim unfalsifiable:
+
+| Operation | What it does | When it fails |
+|---|---|---|
+| `request.session[key] = value` | mutates the in-memory session object of **this request**; no SQL runs and nothing is durable | never on its own — it simply is not stored |
+| `SessionMiddleware.process_response` | serializes `request.session` and stores the session row, after the view returns | the row is not written, or the response carrying the cookie never arrives |
+
 A database transaction can commit the membership, the invitation's `accepted_at`
-and a new organization row. It cannot commit the session: Django saves the session
-in `SessionMiddleware.process_response`, after the view returns and after the
-transaction has committed, in its own write. The two are therefore **ordered, not
-atomic**, and no part of this document may describe them as one atomic commit.
-Ordering is guaranteed — an entry is written only after the membership committed,
-so no entry exists for a membership that rolled back. "A membership always
-commits together with its entry" is **not** guaranteed. The defined failure
-behaviour:
+and a new organization row. It cannot commit the session, and an in-memory
+assignment made inside an atomic block **survives that block's rollback**: the
+database discards the membership, the dict keeps the entry, and
+`process_response` persists an entry for a row that does not exist. That is the
+defect this contract removes, and it is why the ordering is produced by
+`transaction.on_commit` rather than by placing the assignment "after" the write
+in the view's source: only a callback is discarded by a rollback.
+
+What remains is a gap in the other direction, and it is **ordered, not atomic**:
+the entry is written only after the membership committed, so no entry exists for
+a membership that rolled back; "a membership always commits together with its
+entry" is **not** guaranteed. The defined failure behaviour:
 
 | What happened | Persisted state | Next request | Recovery |
 |---|---|---|---|
-| Membership commits, then the session write fails or the response carrying the new cookie is lost | membership active (or the organization created), `accepted_at` set, **no** entry for that organization in the session | `resolve()` finds no entry ⇒ mismatch ⇒ fail closed for **that** organization only: `request.membership` and `request.organization` are unset, `organization_required` redirects to the picker, and `can()` denies every code for it. Other entries stay valid and the user stays signed in | fresh authentication, which rebuilds the whole mapping from the database |
-| The membership transaction rolls back | nothing written | unchanged | retry the flow |
-| The entry was written, then the membership was revoked or converted | entry stale | mismatch ⇒ the same fail-closed state for that tenant | fresh authentication |
+| The membership transaction rolls back, including a pre-commit `authorization_version_conflict` | nothing written: no membership, `accepted_at` still `NULL`, no organization row; the scheduled callback is discarded, so the mapping is unchanged too | unchanged | retry the flow |
+| The membership commits, then the callback is never run (the worker dies between commit and callback) or raises | membership active (or the organization created), `accepted_at` set, **no** entry; the mapping is untouched because the callback writes last | no entry ⇒ mismatch ⇒ fail closed for **that** organization only: `request.membership` and `request.organization` are unset, `organization_required` redirects to the picker, and `can()` denies every code for it. Other entries stay valid and the user stays signed in | fresh authentication, which rebuilds the whole mapping from the database |
+| The membership commits, the callback mutates the dict, then `process_response` fails or the response carrying the new cookie is lost | the same missing-entry state: whatever the in-memory dict held, no stored session row carries it | the same fail-closed state for that organization | fresh authentication |
+| The entry was written and persisted, then the membership was revoked or converted | entry stale | mismatch ⇒ the same fail-closed state for that tenant | fresh authentication |
+
+**A failing callback is not a rollback.** By the time the callback runs the
+membership is committed, so its failure cannot undo it and must not be reported as
+if it had. The exception is not suppressed — `transaction.on_commit(...,
+robust=True)` is prohibited here, because it would log the failure and let the
+request return a success page for a tenant this session cannot use — it reaches
+the request as a server error rather than a success, and it is logged with the
+organization id and no object content. The durable outcome is the fail-closed row
+above: membership committed, invitation consumed, no entry. It is never repaired
+by writing the entry afterwards, by retrying the acceptance outside a transaction,
+or by rebuilding the mapping; a lost session write is detected the same way and is
+not repaired either.
 
 Nothing repairs that missing entry. A retried acceptance fails the state check
 (`invitation_consumed`) and writes no entry; a switch writes
@@ -2076,11 +2158,19 @@ locked (`select_for_update`):
    (reactivate an inactive row with the invitation's role; an already-active row
    is idempotent success). An `external` row of either state raises
    `membership_external` and consumes nothing (§9.6);
-7. **Write.** Only after 1–6: in the transaction, create or reactivate the
-   membership with `membership_type="internal"` as a literal, with the revalidated
-   role, and set `accepted_at`; then, in the same response but **after** that
-   commit, add the session entry for this organization only (§9.5, operation B).
-   The session write is not part of the transaction (§9.5, persistence boundary).
+7. **Write, then schedule.** Only after 1–6: in the transaction, create or
+   reactivate the membership with `membership_type="internal"` as a literal, with
+   the revalidated role, and set `accepted_at`; then, still inside that
+   transaction, call `add_authorization_version` for this organization only, which
+   validates the absent key **now** — `authorization_version_conflict` aborts the
+   transaction at this point, so neither the membership nor `accepted_at` commits
+   — and registers the in-memory assignment with `transaction.on_commit` (§9.5,
+   operation B). The session value is never assigned before commit, and the
+   durable write is `SessionMiddleware.process_response`, after it (§9.5,
+   persistence boundary). A callback that fails after the commit leaves the
+   membership and the consumed invitation in place, stores no entry, and surfaces
+   an error instead of a success page; the next request fails closed for this
+   organization only, and reauthentication is the only recovery.
 
 A failure in steps 1–6 raises a typed error and writes nothing: no membership is
 created, no existing membership is modified, `accepted_at` stays `NULL` so the
@@ -3287,6 +3377,19 @@ mirroring rule, the migration backfill and the Phase 7 tests now all state that 
 fact. The earlier text treated a comment's parent as possibly absent, carried a
 `both NULL` case and called "names both parents" a possible inconsistent row; none
 of those states is representable, so they are removed rather than decided. No
+approved product rule and no Phase 23.4 decision changes.
+
+**Revision 12 fixes one mechanism and changes no product rule.** Mutation of the
+in-memory session object and persistence by `SessionMiddleware.process_response`
+are now separate statements, because only the second is a database write and an
+in-memory assignment survives the rollback of an enclosing transaction (§9.5).
+The single-organization entry is therefore validated inside the membership
+transaction before commit — so `authorization_version_conflict` still aborts the
+membership and `accepted_at` — and scheduled with `transaction.on_commit`, which
+a rollback discards. `Invitation.accept` and `create_organization` carry the same
+contract, a failing callback and a lost session write are defined as fail-closed
+with no repair, and the migration plan gains a rollback regression that asserts
+the session mapping is unchanged after a rolled-back acceptance (§9.5, §9.7). No
 approved product rule and no Phase 23.4 decision changes.
 
 **Revision 11 makes three contract corrections and adds no OPEN item.** `can()`

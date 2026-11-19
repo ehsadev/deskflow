@@ -1,12 +1,16 @@
 # Access control audit
 
-**Document revision:** 11 — Phase 23.5.4 contract correction. AC-22 now states
-that refusal when the persisted inviter loses authority is the required contract
-rather than an open question (OPEN-8 records only a future organization-owned
-invitation policy), and that the membership commit and the session write are
-ordered rather than atomic, with a lost session write failing closed for that
-organization until reauthentication. Revision 10 remains in force: AC-12 records
-the `Comment`
+**Document revision:** 12 — Phase 23.5.5 correction. AC-22 now separates mutation
+of the in-memory session object from persistence by
+`SessionMiddleware.process_response`, states that the single-organization entry is
+validated inside the membership transaction before commit and scheduled with
+`transaction.on_commit`, and defines a failing callback or lost session write as
+fail-closed with no repair. Revision 11 remains in force: AC-22 states that refusal
+when the persisted inviter loses authority is the required contract rather than an
+open question (OPEN-8 records only a future organization-owned invitation policy),
+and that the membership commit and the session write are ordered rather than
+atomic, with a lost session write failing closed for that organization until
+reauthentication. Revision 10 remains in force: AC-12 records the `Comment`
 parent contract that the schema already enforces: exactly one of `task` and `ticket`
 is set (`comment_has_exactly_one_target`), and `organization_id` must match that
 single parent's organization, so neither "no parent" nor "two parents" is a
@@ -1104,16 +1108,22 @@ membership adds exactly one entry and preserves every other; switching the activ
 organization writes `current_organization_id` only. A missing, malformed,
 boolean or different value is a mismatch for that tenant and is never repaired from
 the database, because a repair would make every revocation and every conversion
-invisible to the session (design §9.5). The membership commit and the session
-write are **not** one atomic unit and must not be described as one: Django
-persists the session in `SessionMiddleware.process_response`, after the database
-transaction commits. The contract is ordering plus detection — an entry is never
-written for a membership that rolled back. If the membership commits and the
-session write or the response is lost, the next request fails closed for that
-organization only (`organization_required` redirects, the resolver denies), the
-other tenants stay usable, and reauthentication is the only recovery; no flow may
-write the missing entry implicitly, and a retried acceptance is refused as
-`invitation_consumed` (design §9.5).
+invisible to the session (design §9.5). Three writes are kept distinct, and no
+part of these documents may merge them: assigning `request.session[...]` mutates
+an in-memory object and stores nothing; `SessionMiddleware.process_response`
+persists the dict after the view returns; and the membership commit is a database
+transaction. An in-memory assignment made inside that transaction survives its
+rollback, so the contract validates the absent key **inside** the membership
+transaction — a conflict must still abort the membership and `accepted_at` — and
+schedules the assignment with `transaction.on_commit`, which a rollback discards.
+The contract is ordering plus detection: no entry can be persisted for a
+membership that rolled back. If the membership commits and the callback fails or
+the session row or response is lost, the membership is already durable and is not
+rolled back, the request reports failure rather than success, and the next request
+fails closed for that organization only (`organization_required` redirects, the
+resolver denies). The other tenants stay usable, and reauthentication is the only
+recovery; no flow may write the missing entry implicitly, and a retried acceptance
+is refused as `invitation_consumed` (design §9.5).
 
 Notifications are handled at all three layers, not by the preference write:
 creation-time refusal (AC-11), render-time resolution of the referenced object,
