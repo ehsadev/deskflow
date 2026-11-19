@@ -65,6 +65,7 @@ THIRD_PARTY_APPS = [
 LOCAL_APPS = [
     "apps.core.apps.CoreConfig",
     "apps.accounts.apps.AccountsConfig",
+    "apps.access.apps.AccessConfig",
     "apps.organizations.apps.OrganizationsConfig",
     "apps.teams.apps.TeamsConfig",
     "apps.projects.apps.ProjectsConfig",

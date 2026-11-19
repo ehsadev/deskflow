@@ -7,6 +7,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from apps.access.services import provision_organization_roles
 from apps.accounts.models import User
 
 from .models import Invitation, Membership, Organization
@@ -15,10 +16,11 @@ from .roles import Role
 
 @transaction.atomic
 def create_organization(*, name: str, description: str, owner: User) -> Organization:
-    """Create an organization and its first owner membership atomically.
+    """Create an organization, its first owner membership, and its roles.
 
-    An organization with no owner would be unmanageable, so both rows are
-    written inside one transaction.
+    An organization with no owner would be unmanageable, and one without its
+    Role instances could grant no role at all, so the organization, the owner
+    membership and the provisioned instances are written in one transaction.
     """
     # Re-read and lock the account: a caller can hold a stale instance whose
     # email or verification state no longer matches the database. Only the
@@ -34,6 +36,7 @@ def create_organization(*, name: str, description: str, owner: User) -> Organiza
     Membership.objects.create(
         organization=organization, user=account, role=Role.OWNER, is_active=True
     )
+    provision_organization_roles(organization=organization)
     return organization
 
 
