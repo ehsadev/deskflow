@@ -1,6 +1,12 @@
 # Access control audit
 
-**Document revision:** 10 — Phase 23.5.3 correction. AC-12 now records the `Comment`
+**Document revision:** 11 — Phase 23.5.4 contract correction. AC-22 now states
+that refusal when the persisted inviter loses authority is the required contract
+rather than an open question (OPEN-8 records only a future organization-owned
+invitation policy), and that the membership commit and the session write are
+ordered rather than atomic, with a lost session write failing closed for that
+organization until reauthentication. Revision 10 remains in force: AC-12 records
+the `Comment`
 parent contract that the schema already enforces: exactly one of `task` and `ticket`
 is set (`comment_has_exactly_one_target`), and `organization_id` must match that
 single parent's organization, so neither "no parent" nor "two parents" is a
@@ -1084,7 +1090,13 @@ row with `membership_external`. The role it applies is authorized by the persist
 acceptance, and a failure raises a typed error with no membership change and no
 consumed invitation. The invitee's authentication proves identity only and is
 never used as the granting authority, and no fallback to their permissions, no
-downgrade and no default-role substitution exists (design §9.7).
+downgrade and no default-role substitution exists (design §9.7). Refusal when the
+inviter's authority has lapsed is therefore the **required** behaviour, not an
+interim or ambiguous one: an implementation may not re-authorize the invitation
+against the invitee or against whoever currently administers the organization.
+OPEN-8 records only the future product question of an organization-owned
+invitation policy, which no approved requirement decides and which would need a
+design revision before it could be built.
 
 **Session invalidation is per organization, and never self-healing.** A fresh
 authentication rebuilds `session["authorization_versions"]`; a newly gained
@@ -1092,7 +1104,16 @@ membership adds exactly one entry and preserves every other; switching the activ
 organization writes `current_organization_id` only. A missing, malformed,
 boolean or different value is a mismatch for that tenant and is never repaired from
 the database, because a repair would make every revocation and every conversion
-invisible to the session (design §9.5).
+invisible to the session (design §9.5). The membership commit and the session
+write are **not** one atomic unit and must not be described as one: Django
+persists the session in `SessionMiddleware.process_response`, after the database
+transaction commits. The contract is ordering plus detection — an entry is never
+written for a membership that rolled back. If the membership commits and the
+session write or the response is lost, the next request fails closed for that
+organization only (`organization_required` redirects, the resolver denies), the
+other tenants stay usable, and reauthentication is the only recovery; no flow may
+write the missing entry implicitly, and a retried acceptance is refused as
+`invitation_consumed` (design §9.5).
 
 Notifications are handled at all three layers, not by the preference write:
 creation-time refusal (AC-11), render-time resolution of the referenced object,

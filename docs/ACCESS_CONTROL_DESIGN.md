@@ -1,7 +1,19 @@
 # Access control design
 
 **Status:** design only — nothing in this document is implemented.
-**Document revision:** 10 — Phase 23.5.3 correction (states the `Comment` parent
+**Document revision:** 11 — Phase 23.5.4 contract correction (makes `can()`
+reject a missing or non-`Context` context, a `project`/`team` argument outside the
+code's scope and an `obj` that is not a child of the supplied scope object, in
+every case before `ctx.org_perms` is read, with direct regression scenarios
+including an organization administrator supplying an object from another Team
+(§12); restates refusal when the persisted inviter loses authority as the
+normative implementation contract and leaves only a future organization-owned
+invitation policy in OPEN-8 (§9.7, §16); and separates the membership commit from
+the session write, which Django performs after the transaction, defining the
+lost-write failure behaviour and requiring reauthentication instead of a repair
+(§9.5). Revision 10 remains in force and is summarized next.)
+
+**Document revision 10** — Phase 23.5.3 correction (states the `Comment` parent
 contract that the schema already enforces — `comment_has_exactly_one_target` admits
 exactly one of `task`/`ticket`, and `organization_id` must match that parent's
 organization, so neither "no parent" nor "two parents" is a legal comment, and
@@ -1590,7 +1602,8 @@ only permitted write for an already authenticated user who gains a new membershi
 initial owner membership, and any future membership-creation flow). Its contract:
 
 - it writes exactly one key, `str(membership.organization_id)`, with the
-  `authorization_version` the membership committed in that same transaction;
+  `authorization_version` the membership committed (the value is read from the
+  committed row; the session write itself happens after that commit, below);
 - every other key and value is left exactly as it was: it never re-reads another
   membership, never rebuilds the map, never removes an entry, and never
   normalizes the dict;
@@ -1603,9 +1616,14 @@ initial owner membership, and any future membership-creation flow). Its contract
   from the database, never a repaired entry. The one legitimate exception is
   documented below: an already-active internal membership is an idempotent
   success and calls **no** writer at all;
-- it is transactional with the membership: an entry never exists for a membership
-  that rolled back, and a membership never commits without its entry or an
-  explicit reauthentication step in the same response;
+- it is **ordered after** the membership commit and never atomic with it: the
+  membership and `accepted_at` commit inside the request's transaction, and the
+  session entry is written afterwards by `SessionMiddleware.process_response`, in
+  a separate write. An entry therefore never exists for a membership that rolled
+  back, but a membership **can** commit without a persisted entry — see the
+  persistence boundary below for what happens then; that state is detected, not
+  prevented, and it is never resolved by writing the entry outside a fresh
+  authentication;
 - it grants nothing by itself. The middleware still requires an active membership,
   and the value it writes equals the version that membership already holds, so
   the entry cannot authorize more than the row does.
@@ -1626,6 +1644,34 @@ Organization *selection* — the middleware's first-membership fallback and the
 switch view that writes `SESSION_KEY` (`apps/organizations/views.py:95,208`) —
 writes `current_organization_id` only. It must not create, copy or refresh an
 entry in `authorization_versions`, and switching is not a re-authentication.
+
+***Persistence boundary — the session write is not atomic with the membership.***
+A database transaction can commit the membership, the invitation's `accepted_at`
+and a new organization row. It cannot commit the session: Django saves the session
+in `SessionMiddleware.process_response`, after the view returns and after the
+transaction has committed, in its own write. The two are therefore **ordered, not
+atomic**, and no part of this document may describe them as one atomic commit.
+Ordering is guaranteed — an entry is written only after the membership committed,
+so no entry exists for a membership that rolled back. "A membership always
+commits together with its entry" is **not** guaranteed. The defined failure
+behaviour:
+
+| What happened | Persisted state | Next request | Recovery |
+|---|---|---|---|
+| Membership commits, then the session write fails or the response carrying the new cookie is lost | membership active (or the organization created), `accepted_at` set, **no** entry for that organization in the session | `resolve()` finds no entry ⇒ mismatch ⇒ fail closed for **that** organization only: `request.membership` and `request.organization` are unset, `organization_required` redirects to the picker, and `can()` denies every code for it. Other entries stay valid and the user stays signed in | fresh authentication, which rebuilds the whole mapping from the database |
+| The membership transaction rolls back | nothing written | unchanged | retry the flow |
+| The entry was written, then the membership was revoked or converted | entry stale | mismatch ⇒ the same fail-closed state for that tenant | fresh authentication |
+
+Nothing repairs that missing entry. A retried acceptance fails the state check
+(`invitation_consumed`) and writes no entry; a switch writes
+`current_organization_id` only, so an organization whose entry is missing may be
+listed by the picker (membership rows decide that list) yet still fails closed
+when selected. Reauthentication is the only way back, which is the point: the
+mapping is trusted only because it was rebuilt from rows read at that moment, so a
+lost session write costs one sign-in and never becomes an authorization bypass.
+The no-cross-tenant guarantee survives the failure too: every other entry is
+untouched, and the missing one belongs to a tenant this session cannot use until
+it is re-established.
 
 *Evaluation.* The middleware (and `resolve()`, §12) compares
 `session["authorization_versions"].get(str(M.organization_id))` with
@@ -2030,10 +2076,11 @@ locked (`select_for_update`):
    (reactivate an inactive row with the invitation's role; an already-active row
    is idempotent success). An `external` row of either state raises
    `membership_external` and consumes nothing (§9.6);
-7. **Write.** Only after 1–6: create or reactivate the membership with
-   `membership_type="internal"` as a literal and the revalidated role, add the
-   session entry for this organization only (§9.5, operation B), and set
-   `accepted_at` — all in the same transaction.
+7. **Write.** Only after 1–6: in the transaction, create or reactivate the
+   membership with `membership_type="internal"` as a literal, with the revalidated
+   role, and set `accepted_at`; then, in the same response but **after** that
+   commit, add the session entry for this organization only (§9.5, operation B).
+   The session write is not part of the transaction (§9.5, persistence boundary).
 
 A failure in steps 1–6 raises a typed error and writes nothing: no membership is
 created, no existing membership is modified, `accepted_at` stays `NULL` so the
@@ -2051,22 +2098,38 @@ content, and each leaves the invitation and every membership unchanged.
 
 **Recorded, not invented.** The contract needs no schema change: `invited_by`,
 `organization`, `role` and `expires_at` already carry what steps 3–5 read, and the
-role is resolved rather than trusted. One policy question is left open because the
-approved decisions do not answer it:
+role is resolved rather than trusted. What follows is the normative contract, and
+then the one product question the approved decisions do not answer:
 
-**OPEN-8 — what should happen when the inviter loses the authority to grant before
-acceptance?** This design chooses **refusal**: the invitation is preserved and the
-operator either has the invitation reissued by a currently authorized actor or
-revokes it. The alternative is to treat the invitation as an
-organization-owned offer and re-authorize it at acceptance against whoever
-*currently* administers the organization — which needs an explicit product
-decision, because it changes who the granting actor is and how that is recorded.
-Refusal is the interim rule and what every planned test asserts; the invitee is
-never substituted as the authorizing actor under either policy. A deleted inviter
-is the same question, since `invited_by` is `SET_NULL` and a `NULL` inviter
-currently fails closed. *Blocks:* nothing in Phase 3's transition service; the
-decision is due before Phase 7 enables external memberships, together with
-OPEN-3 and OPEN-7, and it does not gate the migration plan.
+**The normative contract is refusal, and it is not ambiguous.** When the persisted
+inviter has lost the authority to grant before acceptance, `Invitation.accept`
+**refuses**: `inviter_not_permitted` when the inviter no longer holds
+`organization.manage_members` through an active internal membership, and
+`role_not_grantable` when the invitation's role now contains a permission the
+inviter does not hold. Nothing is created or modified, `accepted_at` stays `NULL`,
+and the invitation remains actionable by a currently authorized actor or
+revocable through `revoked_at`. This follows directly from the rule that the
+persisted inviter is the grant authority: an authority that has lapsed cannot
+lend itself out. It is required behaviour, not an interim default, and every
+planned test asserts it (§5.6, §5.7 of the migration plan).
+
+The invitee is **never** the grant authority under any policy. Their
+authentication proves identity only; no code path re-authorizes an invitation
+against the invitee's permissions, and no refusal falls back to them. A deleted
+inviter is the same case, because `invited_by` is `SET_NULL` and a `NULL` inviter
+fails closed (`inviter_missing`).
+
+**OPEN-8 records a future product question, not a gap in this contract.** The
+alternative — treating the invitation as an organization-owned offer and
+re-authorizing it at acceptance against whoever *currently* administers the
+organization — changes who the granting actor is and how that is recorded. No
+approved requirement answers it, so it is neither implemented nor available as an
+implementation choice: adopting it would need an explicit product decision and a
+design revision restating this section and AC-22. Until then refusal is the only
+permitted behaviour, and it is what the tests assert. *Blocks:* nothing. Refusal
+is required from the first implementation of `Invitation.accept` and no phase
+waits on this question; a future decision would be recorded before Phase 7
+enables external memberships, never during it.
 
 Acceptance remains an approved creation path under AC-25: it writes `internal`
 only, it is never a transition writer, and it grants the invitee no
@@ -2682,23 +2745,32 @@ team_perms(ctx, T):
     ... active TeamMembership rows ...
 
 can(ctx, code, *, project=None, team=None, obj=None):
-    # 1. Valid context and a catalog entry, or deny.
-    if ctx is None or not ctx.M.is_active: return False
+    # 1. A valid context and a catalog entry, or deny. Anything that is not a
+    #    Context — None, a dict, a request, an object without M/O/org_perms — is
+    #    rejected before an attribute is read, so a caller's bug cannot become
+    #    an exception or an accidental allow.
+    if not isinstance(ctx, Context): return False
+    if not ctx.M.is_active: return False
     perm = CATALOG.get(code)
     if perm is None: return False
     # 2. A supplied object must belong to the active organization.
     if obj is not None and getattr(obj, "organization_id", None) != ctx.O.pk:
         return False
-    # 3. Scope objects are proved to be in this tenant BEFORE any permission set
-    #    is consulted, so ctx.org_perms can never satisfy a scoped code across a
-    #    tenant boundary (F-E).
+    # 3. Exactly one scope object, of the code's own scope: proved to be in this
+    #    tenant and proved to own the supplied object, all BEFORE any permission
+    #    set is consulted, so ctx.org_perms can never satisfy a scoped code
+    #    across a tenant boundary or against a different scope object (F-E).
     if perm.scope == "project":
         if project is None or project.organization_id != ctx.O.pk: return False
+        if team is not None: return False                 # wrong scope argument
         if obj is not None and getattr(obj, "project_id", None) != project.pk:
             return False
         return perm in ctx.org_perms or perm in project_perms(ctx, project)
     if perm.scope == "team":
         if team is None or team.organization_id != ctx.O.pk: return False
+        if project is not None: return False              # wrong scope argument
+        if obj is not None and getattr(obj, "team_id", None) != team.pk:
+            return False
         return perm in ctx.org_perms or perm in team_perms(ctx, team)
     if perm.scope == "organization":
         if project is not None or team is not None: return False   # wrong scope object
@@ -2717,19 +2789,33 @@ scope and tenant checks first:
 
 | Input | Result |
 |---|---|
-| missing or non-`Context` `ctx`, or inactive `ctx.M` | `False` |
+| `ctx` is `None` or not a `Context`, or `ctx.M` is inactive | `False`, before any attribute of an invalid context is used |
 | unknown `code`, or a catalog entry with an unknown scope | `False` |
 | project-scoped code with `project is None` | `False` |
+| project-scoped code with a `team` argument supplied | `False` — the scope arguments are exclusive |
 | project-scoped code whose project is in another organization | `False`, before `ctx.org_perms` is read |
-| team-scoped code with `team is None`, or a team in another organization | `False`, before `ctx.org_perms` is read |
+| team-scoped code with `team is None` | `False` |
+| team-scoped code with a `project` argument supplied | `False` — the scope arguments are exclusive |
+| team-scoped code whose team is in another organization | `False`, before `ctx.org_perms` is read |
 | `obj` supplied whose `organization_id` differs from `ctx.O.pk` | `False` |
-| `obj` supplied that is not a child of the supplied scope object | `False` |
-| `project` or `team` supplied for an organization-scoped code | `False` |
+| `obj` supplied whose `project_id` differs from `project.pk` | `False`, before `ctx.org_perms` is read |
+| `obj` supplied whose `team_id` differs from `team.pk` | `False`, before `ctx.org_perms` is read |
+| `project` and/or `team` supplied for an organization-scoped code | `False` |
 
 `ctx.org_perms` may still satisfy a project- or team-scoped code — an organization
 administrator holds those capabilities without a `ProjectMembership` — but only
 **after** the supplied object has been proved to be in `ctx.O`. The grant widens
 *what* the actor may do inside the tenant, never *which* tenant.
+
+The `obj` comparison is what makes the previous paragraph true in practice. An
+organization administrator in Organization A who holds
+`organization.access_all_teams`, and who calls a team-scoped check with their own
+`team` plus an `obj` from a Team they are not checking, is denied by the
+`obj.team_id != team.pk` test **before** `ctx.org_perms` is consulted. Without
+that test the organization grant would satisfy the code and the object would be
+accepted on the strength of an unrelated team's scope — inside one tenant, which
+is exactly the escalation a tenant check cannot catch. The same applies to
+`obj.project_id` versus the supplied `project`.
 
 **The same boundary in every helper.** `admitted()` rejects a foreign project or
 team before any membership query; `project_perms()` and `team_perms()` return
@@ -2739,6 +2825,24 @@ team before any membership query; `project_perms()` and `team_perms()` return
 `has_permission()` stays the eight-step entry point that performs the tenant check
 before calling any of them (steps 4–6 above). `can()` must not be the only place a
 tenant check happens, and it must not depend on one happening somewhere else.
+
+**Direct regression scenarios for `can()`** (Phase 6 tests, migration plan §8.5).
+Each calls `can()` itself rather than a view or service, so a passing view test
+cannot hide a defect in the predicate:
+
+1. An organization administrator of A holding `organization.access_all_teams`
+   calls a team-scoped code with their own `team` and an `obj` whose `team_id` is
+   another Team's — including another Team **in the same organization** — and is
+   denied, with the denial happening before `ctx.org_perms` is read. Repeated for
+   `project`/`obj.project_id`.
+2. The same administrator with a `team` from Organization B, and with an `obj`
+   from Organization B, is denied; with their own `team` and no `obj` the
+   organization grant still admits, so the test distinguishes the scope-object
+   proof from the organization capability.
+3. A project-scoped call that also supplies `team`, and a team-scoped call that
+   also supplies `project`, are denied; an organization-scoped call that supplies
+   either is denied; `ctx=None`, a plain `object()` and a dict are denied without
+   raising.
 
 Complexity: one membership query per request, one role-permission join, at most
 one admission query and one role query per distinct project/team touched.
@@ -3093,17 +3197,21 @@ blocks the role seed migration on it any more.
   answer must be one predicate used by every role-granting path
   (`add_or_invite_member`, invitation creation, `convert_membership_type`), not a
   second code path.
-- **OPEN-8 — What happens when an inviter loses the authority to grant before
-  the invitation is accepted?** §9.7 chooses **refusal**: the invitee's
-  authentication is identity only, the persisted inviter's current authority is
-  revalidated at acceptance, and a failed revalidation leaves the invitation and
-  every membership unchanged. The alternative — an organization-owned invitation
-  re-authorized against whoever currently administers the organization — is a
-  product policy change that alters who the granting actor is and how that is
-  recorded. A deleted inviter (`invited_by` is `SET_NULL`) is the same question
-  and currently fails closed. *Blocks:* nothing in the Phase 3 transition service;
-  the decision is due before Phase 7 enables external memberships, with OPEN-3 and
-  OPEN-7, and neither answer substitutes the invitee as the authorizing actor.
+- **OPEN-8 — Should invitations become organization-owned offers in the future?**
+  This is not a gap in the current contract. §9.7 **requires** refusal when the
+  persisted inviter's authority has lapsed at acceptance
+  (`inviter_not_permitted`, `role_not_grantable`, nothing written, invitation
+  preserved), and the invitee's authentication is identity only, never grant
+  authority. What remains undecided is only whether DeskFlow should later
+  re-authorize an invitation against whoever currently administers the
+  organization, which changes the granting actor and its audit record; the
+  approved requirements do not answer that, so it is neither implemented nor
+  permitted as a variation. A deleted inviter (`invited_by` is `SET_NULL`) fails
+  closed under the same rule. *Blocks:* nothing — refusal is required from the
+  first implementation of `Invitation.accept` and no phase waits on this
+  question; adopting the alternative needs an explicit product decision and a
+  design revision restating §9.7 and AC-22, recorded before Phase 7 enables
+  external memberships rather than during it.
 
 **Revision 4 resolved the organization-role ownership ambiguity; revision 5
 replaced it.** Revision 4 allowed a supplied organization role to be either
@@ -3181,8 +3289,23 @@ fact. The earlier text treated a comment's parent as possibly absent, carried a
 of those states is representable, so they are removed rather than decided. No
 approved product rule and no Phase 23.4 decision changes.
 
+**Revision 11 makes three contract corrections and adds no OPEN item.** `can()`
+now rejects a non-`Context` context, a `project`/`team` argument outside the
+code's own scope, and an `obj` whose `project_id`/`team_id` is not the supplied
+scope object's, all before `ctx.org_perms` is read, so an organization
+administrator cannot act on an object belonging to another Team (§12); refusal
+when the persisted inviter loses authority is stated as the normative
+implementation contract, leaving OPEN-8 as the future organization-owned
+invitation policy alone (§9.7, §16); and the session write is stated as ordered
+after the membership commit rather than atomic with it, with the lost-write
+behaviour defined as fail-closed pending reauthentication (§9.5). No approved
+product rule and no Phase 23.4 decision changes.
+
 None of these blocks starting the migration plan; OPEN-7 must be answered before
-Phase 3 ships the transition service, and OPEN-8 with OPEN-3 before Phase 7 —
-invitation policy and publishing respectively. OPEN-2 no longer needs an answer:
-the default project lead cannot publish, and organizations extend that by cloning
-the role (§7.2).
+Phase 3 ships the transition service, and OPEN-3 before Phase 7 enables
+publishing. OPEN-8 is not a prerequisite for any phase: refusal is the required
+contract from the first implementation of `Invitation.accept`, and only a future
+organization-owned invitation policy remains undecided, which would be a design
+revision recorded before Phase 7 rather than during it. OPEN-2 no longer needs an
+answer: the default project lead cannot publish, and organizations extend that by
+cloning the role (§7.2).

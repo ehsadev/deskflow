@@ -6,7 +6,18 @@
 plan last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3),
 independently reviewed in Phase 23.5 and corrected in Phase 23.5.1, Phase 23.5.2
 and Phase 23.5.3.
-**Document revision:** 10 — Phase 23.5.3 correction (states the `Comment` parent
+**Document revision:** 11 — Phase 23.5.4 contract correction (adds the direct
+`can()` regressions for wrong-scope arguments and for an object that is not a
+child of the supplied scope object, including an organization administrator
+supplying an object from another Team, and reconciles them with design §12;
+states refusal when the persisted inviter loses authority as the required
+implementation contract rather than an open question, leaving OPEN-8 as a future
+organization-owned invitation policy; and states that the membership commit and
+the session write are ordered rather than atomic, with the lost-write case
+failing closed until reauthentication). Revision 10 remains in force and is
+summarized next.)
+
+**Document revision 10** — Phase 23.5.3 correction (states the `Comment` parent
 contract that the existing schema already enforces — exactly one of `task`/`ticket`
 via `comment_has_exactly_one_target`, with `organization_id` matching that parent —
 and aligns the notification reference contract, the legacy-FK rule, the backfill
@@ -772,6 +783,18 @@ path (`apps/organizations/models.py:271`). The contract after Phase 3 is exact:
 | internal, active | idempotent success: the row is not modified, no session entry is written (no authorization state changed), and the invitation is consumed |
 | **external** (active or inactive) | **refuse** with the typed error `membership_external`; the membership, its `organization_role` and its `authorization_version` are unchanged, and the invitation is **not** consumed (`accepted_at` stays `NULL`, so it remains actionable or can be revoked) |
 
+**The membership commit and the session write are separate writes.** The
+transaction behind the `none` and `internal, inactive` rows commits the
+membership, its role and `accepted_at`; the session entry is written afterwards by
+`SessionMiddleware.process_response`, so it is ordered after the commit but never
+atomic with it. If the membership commits and the session write or the response
+carrying the new cookie is lost, the next request fails closed for that
+organization only (`organization_required` redirects, the resolver denies), other
+tenants stay usable, the invitation stays consumed, a retried acceptance is
+refused as `invitation_consumed`, and only a fresh authentication rebuilds the
+mapping. Nothing in this plan may add, refresh or repair an entry to recover from
+that state (design §9.5).
+
 **Who authorizes the grant.** The invitee's authentication proves identity only.
 At creation the actor is the inviter, checked for `organization.manage_members`
 and `require_grantable` against the proposed role. At acceptance the inviter is
@@ -784,9 +807,14 @@ error (`inviter_missing`, `inviter_inactive`, `inviter_not_member`,
 `role_not_assignable` / `role_not_grantable`; either way no membership is created
 or modified and `accepted_at` stays `NULL`. The invitee's own permissions are
 never consulted, no fallback to them exists, and no lesser, alternative or
-default role is substituted. The full lifecycle is design §9.7; the one policy
-question it leaves open is OPEN-8 (refusal when the inviter lost authority),
-which is recorded there rather than decided here.
+default role is substituted. The full lifecycle is design §9.7. Refusal when
+the persisted inviter has lost the authority to grant is the **required**
+contract, not an interim rule and not an ambiguity: it follows from the inviter
+being the grant authority, every case below asserts it, and no implementation may
+substitute the invitee or re-authorize the invitation against a current
+administrator. OPEN-8 records only the future product question of an
+organization-owned invitation policy (design §9.7, §16); it changes nothing in
+this phase, blocks no phase and authorizes no variation of the behaviour below.
 
 Refusal rather than conversion is deliberate. Acceptance is reachable with an
 invitation token by a user who holds no organization authority, so converting
@@ -1016,7 +1044,10 @@ invitation acceptance.
   the same user in another.
 - An external member's `project_lead` assignment is rejected by the allowlist.
 
-Invitation authorization lifecycle (design §9.7) — planned, none implemented:
+Invitation authorization lifecycle (design §9.7) — planned, none implemented.
+Refusal is the required contract: every case below asserts a typed refusal that
+writes nothing, and no test may accept an organization-owned re-authorization
+path (OPEN-8 records only that future policy question).
 
 - Inviter loses `organization.manage_members` between creation and acceptance:
   acceptance raises `inviter_not_permitted`, creates or modifies no membership,
@@ -1058,6 +1089,13 @@ Session authorization-version operations (design §9.5) — planned:
   invitation acceptance, organization creation, switching or notification-driven
   switching to rebuild it is a defect, and the existing-key case raises
   `authorization_version_conflict` instead of overwriting the entry.
+- The membership transaction and the session write are not atomic. With the
+  membership committed and the entry absent from the session (a failed session
+  save or a lost response), the next request fails closed for that organization
+  only, other tenants stay usable, the invitation stays consumed, a retried
+  acceptance is refused as `invitation_consumed`, and no flow writes the missing
+  entry: reauthentication is the only recovery, and the membership is not rolled
+  back.
 
 ### 5.8 Acceptance criteria
 
@@ -1480,6 +1518,19 @@ queryset **and** on the detail path, because they are separate code:
   organization-scoped code denies. `admitted()`, `project_perms()` and
   `team_perms()` are asserted to return `False`/`EMPTY` for a foreign scope object
   before any membership row is read.
+- The child-of-scope test is asserted for both scopes and specifically for an
+  organization administrator: a caller holding
+  `organization.access_all_teams` who passes their own `team` and an `obj` whose
+  `team_id` is another Team's — in the same organization as well as in another —
+  is denied, and the same call with their own `team` and no `obj` is allowed, so
+  the test fails if the `obj.team_id` check is ever dropped from the
+  `ctx.org_perms` disjunction. The project form (`obj.project_id` against the
+  supplied `project`) is asserted the same way.
+- Scope arguments are exclusive: a project-scoped code with a `team` argument and
+  a team-scoped code with a `project` argument are denied, and a missing or
+  non-`Context` `ctx` (`None`, a dict, a plain object) is denied without raising,
+  because the predicate is reached from views, DRF permission classes and template
+  context builders that cannot be trusted to pass a well-formed context.
 
 ### 8.6 Acceptance criteria
 
