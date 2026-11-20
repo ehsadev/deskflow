@@ -29,6 +29,7 @@ from apps.access.services import (
     TEMPLATE_NOT_ASSIGNABLE,
     WRONG_ORGANIZATION,
     WRONG_SCOPE,
+    RoleAssignmentTransactionRequired,
     resolve_assignable_role,
     usable_role,
 )
@@ -454,12 +455,17 @@ class RoleAssignabilityTests(TestCase):
     def instance(self, key: str) -> Role:
         return Role.objects.get(organization=self.organization, key=key)
 
+    def resolve(self, role, *, organization, scope_type):
+        """Call the write form inside the caller-owned transaction it requires."""
+        with transaction.atomic():
+            return resolve_assignable_role(
+                role, organization=organization, scope_type=scope_type
+            )
+
     def assert_rejected(self, role, *, organization, scope_type, code):
         """The write form raises with ``code``; the read form returns False."""
         with self.assertRaises(ValidationError) as caught:
-            resolve_assignable_role(
-                role, organization=organization, scope_type=scope_type
-            )
+            self.resolve(role, organization=organization, scope_type=scope_type)
         self.assertEqual(caught.exception.error_list[0].code, code)
         self.assertFalse(
             usable_role(role, organization=organization, scope_type=scope_type)
@@ -473,7 +479,7 @@ class RoleAssignabilityTests(TestCase):
             ("team_member", "team"),
         ):
             role = self.instance(key)
-            resolved = resolve_assignable_role(
+            resolved = self.resolve(
                 role, organization=self.organization, scope_type=scope
             )
             self.assertEqual(resolved.pk, role.pk)
@@ -490,7 +496,7 @@ class RoleAssignabilityTests(TestCase):
             is_system=False,
         )
         self.assertEqual(
-            resolve_assignable_role(
+            self.resolve(
                 custom, organization=self.organization, scope_type="project"
             ).pk,
             custom.pk,
@@ -500,7 +506,7 @@ class RoleAssignabilityTests(TestCase):
         role = self.instance("observer")
         for value in (role.pk, str(role.pk)):
             self.assertEqual(
-                resolve_assignable_role(
+                self.resolve(
                     value, organization=self.organization, scope_type="project"
                 ).pk,
                 role.pk,
@@ -641,6 +647,70 @@ class RoleAssignabilityTests(TestCase):
             usable_role(
                 self.instance("owner"), organization=None, scope_type="organization"
             )
+        )
+
+
+class RoleAssignmentLockingTests(TransactionTestCase):
+    """Design §5.2: the write form locks its row inside a caller transaction.
+
+    ``TransactionTestCase`` is required here: ``TestCase`` wraps every test in an
+    atomic block, which would hide the autocommit refusal this class proves.
+    """
+
+    serialized_rollback = True
+
+    def setUp(self):
+        self.owner = make_user("locking-owner@example.com")
+        self.organization = make_org("Locking", self.owner)
+
+    def role(self, key: str = "owner") -> Role:
+        return Role.objects.get(organization=self.organization, key=key)
+
+    def test_the_write_form_refuses_autocommit(self):
+        self.assertFalse(connection.in_atomic_block)
+        with self.assertRaises(RoleAssignmentTransactionRequired):
+            resolve_assignable_role(
+                self.role(), organization=self.organization, scope_type="organization"
+            )
+
+    def test_the_transaction_guard_precedes_argument_validation(self):
+        # A misplaced call is a caller defect, never reported as role_missing.
+        with self.assertRaises(RoleAssignmentTransactionRequired):
+            resolve_assignable_role(
+                None, organization=self.organization, scope_type="organization"
+            )
+
+    def test_the_write_form_works_inside_a_caller_transaction(self):
+        role = self.role()
+        with transaction.atomic():
+            self.assertTrue(connection.in_atomic_block)
+            resolved = resolve_assignable_role(
+                role, organization=self.organization, scope_type="organization"
+            )
+            # The lock is still held here, where the caller writes the assignment.
+            self.assertTrue(connection.in_atomic_block)
+            self.assertEqual(resolved.pk, role.pk)
+
+    def test_a_stale_role_is_reread_under_the_lock(self):
+        role = self.role("project_lead")
+        Role.objects.filter(pk=role.pk).update(is_active=False)
+        self.assertTrue(role.is_active)  # the in-memory row is stale
+        with self.assertRaises(ValidationError) as caught:
+            with transaction.atomic():
+                resolve_assignable_role(
+                    role, organization=self.organization, scope_type="project"
+                )
+        self.assertEqual(caught.exception.error_list[0].code, INACTIVE_ROLE)
+
+    def test_the_read_form_is_lock_free_outside_a_transaction(self):
+        role = self.role("observer")
+        self.assertFalse(connection.in_atomic_block)
+        self.assertTrue(
+            usable_role(role, organization=self.organization, scope_type="project")
+        )
+        Role.objects.filter(pk=role.pk).update(is_active=False)
+        self.assertFalse(
+            usable_role(role, organization=self.organization, scope_type="project")
         )
 
 
@@ -1168,6 +1238,76 @@ class MigrationBehaviourTests(TransactionTestCase):
 
         self.assertTrue(Role.objects.filter(pk=custom.pk).exists())
         self.assertEqual(Role.objects.filter(organization=organization).count(), 1)
+
+    def test_reverse_provisioning_preserves_a_deactivated_instance(self):
+        """Deactivation is a tenant edit, so the instance is no longer ours."""
+        owner = make_user("migration-inactive-instance@example.com")
+        organization = create_organization(
+            name="Inactive instance", description="", owner=owner
+        )
+        preset = next(p for p in SYSTEM_ROLE_PRESETS if p.key == "team_member")
+        instance = Role.objects.get(organization=organization, key=preset.key)
+        links_before = set(
+            RolePermission.objects.filter(role=instance).values_list(
+                "permission_id", flat=True
+            )
+        )
+        self.assertEqual(links_before, set(preset.permission_codes))
+        Role.objects.filter(pk=instance.pk).update(is_active=False)
+
+        self._migrate_to(("access", "0004_seed_system_roles"))
+
+        kept = Role.objects.get(pk=instance.pk)
+        self.assertFalse(kept.is_active)
+        self.assertTrue(kept.is_system)
+        self.assertEqual(kept.key, preset.key)
+        self.assertEqual(kept.name, preset.name)
+        self.assertEqual(kept.description, preset.description)
+        self.assertEqual(kept.scope_type, preset.scope_type)
+        self.assertEqual(kept.organization_id, organization.pk)
+        self.assertEqual(
+            set(
+                RolePermission.objects.filter(role=kept).values_list(
+                    "permission_id", flat=True
+                )
+            ),
+            links_before,
+        )
+        # Only the seven untouched instances were removed.
+        self.assertEqual(Role.objects.filter(organization=organization).count(), 1)
+
+    def test_reverse_system_roles_preserves_a_deactivated_template(self):
+        self._migrate_to(("access", "0004_seed_system_roles"))
+        state = ("access", "0004_seed_system_roles")
+        historical = self._historical(state)
+        Role = historical.get_model("access", "Role")
+        RolePermission = historical.get_model("access", "RolePermission")
+        preset = next(p for p in SYSTEM_ROLE_PRESETS if p.key == "admin")
+        admin_template = Role.objects.get(key=preset.key, organization__isnull=True)
+        links_before = set(
+            RolePermission.objects.filter(role=admin_template).values_list(
+                "permission_id", flat=True
+            )
+        )
+        self.assertEqual(links_before, set(preset.permission_codes))
+        Role.objects.filter(pk=admin_template.pk).update(is_active=False)
+
+        seed = import_module("apps.access.migrations.0004_seed_system_roles")
+        seed.unseed_system_roles(historical, None)
+
+        kept = Role.objects.get(pk=admin_template.pk)
+        self.assertFalse(kept.is_active)
+        self.assertEqual(kept.name, preset.name)
+        self.assertEqual(kept.scope_type, preset.scope_type)
+        self.assertEqual(set(Role.objects.values_list("key", flat=True)), {preset.key})
+        self.assertEqual(
+            set(
+                RolePermission.objects.filter(role=kept).values_list(
+                    "permission_id", flat=True
+                )
+            ),
+            links_before,
+        )
 
     # -- provisioning -------------------------------------------------------
     def test_reverse_provisioning_removes_only_instances(self):

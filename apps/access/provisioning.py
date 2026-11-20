@@ -70,6 +70,11 @@ def role_matches_preset(
     """
     if not role.is_system:
         return False
+    # Deactivation is a tenant modification: provisioning writes every instance
+    # and template active, so an inactive row is no longer the copy the
+    # migration wrote and must survive a rollback.
+    if not role.is_active:
+        return False
     if (
         role.key != preset.key
         or role.name != preset.name

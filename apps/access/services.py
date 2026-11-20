@@ -5,9 +5,12 @@ predicates of design §5.2, so "which roles may be granted here" is written once
 and shared by every later write and read path:
 
 ``resolve_assignable_role(role, *, organization, scope_type)``
-    Write-time form. Resolves a ``Role`` or a role id, locks the row inside the
-    caller's transaction, and raises ``ValidationError`` carrying a fixed reason
-    code when the role may not be assigned here.
+    Write-time form. Requires a caller-owned transaction, resolves a ``Role`` or
+    a role id, locks the row with ``SELECT … FOR UPDATE``, and raises
+    ``ValidationError`` carrying a fixed reason code when the role may not be
+    assigned here. A caller outside a transaction is refused with
+    :class:`RoleAssignmentTransactionRequired` instead of receiving an unlocked
+    read: the lock is the guarantee, so a call that cannot hold it is a bug.
 
 ``usable_role(role, *, organization, scope_type)``
     Read-time form. The same rule as a boolean: it never raises, so a role that
@@ -22,7 +25,7 @@ from __future__ import annotations
 from typing import Any, Final
 
 from django.core.exceptions import ValidationError
-from django.db import connections
+from django.db import connections, router
 
 from .models import REACH, Role, RolePermission
 from .provisioning import provision_organization_roles as _provision
@@ -51,15 +54,44 @@ _MESSAGES: Final[dict[str, str]] = {
 }
 
 
+class RoleAssignmentTransactionRequired(RuntimeError):
+    """Raised when ``resolve_assignable_role`` is called outside a transaction.
+
+    The write-time predicate locks the role row so a concurrent tenant edit —
+    deactivation, a permission change, a scope change — cannot land between the
+    check and the assignment the caller writes next. Only the caller's
+    transaction can hold that lock until its commit. Opening an implicit
+    transaction here would commit before the caller wrote anything, leaving the
+    lock decorative, so the contract is refused rather than degraded. This is a
+    caller defect, never a request outcome: it is not caught to skip the lock.
+    """
+
+
+_TRANSACTION_REQUIRED = (
+    "resolve_assignable_role requires a caller-owned transaction: the role row "
+    "is locked with SELECT ... FOR UPDATE and the caller must write the "
+    "assignment before that transaction commits."
+)
+
+
 def _load_role(role: Any, *, lock: bool) -> Role | None:
     """Resolve ``role`` (a ``Role`` or an id) to a current row, or ``None``.
 
     The row is re-read by primary key, so a stale instance can never pass a
-    check its database row would fail. ``SELECT ... FOR UPDATE`` needs a
-    transaction to hold the lock, so the row is locked when the caller is inside
-    one and read plainly otherwise; a caller outside a transaction owns no lock
-    to begin with.
+    check its database row would fail. ``lock=True`` is the write-time form: it
+    takes ``SELECT … FOR UPDATE`` on the alias that would carry the assignment
+    write and refuses to run outside a transaction, because a lock released
+    immediately protects nothing. The guard runs first, before the argument is
+    resolved, so a misplaced call is never reported as a validation failure.
     """
+    if lock:
+        alias = router.db_for_write(Role)
+        if not connections[alias].in_atomic_block:
+            raise RoleAssignmentTransactionRequired(_TRANSACTION_REQUIRED)
+        queryset = Role.objects.using(alias).select_for_update()
+    else:
+        queryset = Role.objects.all()
+
     if role is None:
         return None
     if isinstance(role, Role):
@@ -71,9 +103,6 @@ def _load_role(role: Any, *, lock: bool) -> Role | None:
     if primary_key is None:
         return None
 
-    queryset = Role.objects.all()
-    if lock and connections[queryset.db].in_atomic_block:
-        queryset = queryset.select_for_update()
     try:
         return queryset.filter(pk=primary_key).first()
     except (TypeError, ValueError, ValidationError):
@@ -120,6 +149,10 @@ def resolve_assignable_role(
     a seeded organization instance is assignable inside its tenant, while a
     global template, another tenant's role, a role of the wrong scope and a
     deactivated role are all rejected.
+
+    Must be called inside the transaction that writes the assignment, so the row
+    lock lasts until that write commits; outside one it raises
+    :class:`RoleAssignmentTransactionRequired`.
     """
     resolved = _load_role(role, lock=True)
     failure = _assignability_failure(
