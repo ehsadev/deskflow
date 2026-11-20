@@ -11,13 +11,15 @@ from __future__ import annotations
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
+from apps.access.legacy import legacy_role_value
 from apps.access.services import resolve_assignable_role
 
-from .models import TEAM_LEGACY_ROLE_BY_KEY, Team, TeamMembership
+from .models import Team, TeamMembership
 
 
-def _legacy_value(role) -> str:
-    return TEAM_LEGACY_ROLE_BY_KEY.get(role.key, role.key)
+def _legacy_value(role) -> str | None:
+    """The documented compatibility value, never the role key (plan §5.4)."""
+    return legacy_role_value(role, scope_type="team")
 
 
 def _require_internal_membership(*, team: Team, user):

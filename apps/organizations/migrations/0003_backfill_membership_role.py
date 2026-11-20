@@ -151,8 +151,56 @@ def forwards(apps, schema_editor):
 
 
 def backwards(apps, schema_editor):
+    """Restore the pre-Phase-3 strings, or refuse before changing any row.
+
+    Only a role with a documented legacy value can be expressed by the
+    pre-Phase-3 schema. A custom role (including one with a 64-character key)
+    and an external membership (which holds no role at all) cannot, so this
+    checks every row first and then raises with the affected ids and the remedy.
+    Nothing is written before that decision, and no value is truncated or
+    substituted: guessing here would either lose the role or grant a legacy
+    privilege the custom role never had.
+    """
     Membership = apps.get_model("organizations", "Membership")
     alias = schema_editor.connection.alias
+
+    problems: list[str] = []
+    roleless = Membership.objects.using(alias).filter(organization_role__isnull=True)
+    roleless_count = roleless.count()
+    if roleless_count:
+        samples = ", ".join(
+            str(pk) for pk in roleless.order_by("pk").values_list("pk", flat=True)[:10]
+        )
+        problems.append(
+            f"{roleless_count} row(s) hold no organization role at all (e.g. {samples}); "
+            "the pre-Phase-3 schema requires one, so convert those external "
+            "memberships back to internal first"
+        )
+
+    unsupported = (
+        Membership.objects.using(alias)
+        .exclude(organization_role__isnull=True)
+        .exclude(organization_role__key__in=list(MEMBERSHIP_LEGACY_VALUES))
+    )
+    unsupported_count = unsupported.count()
+    if unsupported_count:
+        samples = ", ".join(
+            f"id={pk} key={key!r}"
+            for pk, key in unsupported.order_by("pk").values_list(
+                "pk", "organization_role__key"
+            )[:10]
+        )
+        problems.append(
+            f"{unsupported_count} row(s) hold a role with no legacy value "
+            f"(e.g. {samples}); reassign them to a seeded organization role first"
+        )
+
+    if problems:
+        raise BackfillError(
+            "Phase 3 cannot be reversed safely: "
+            + "; ".join(problems)
+            + ". No row was changed."
+        )
 
     rows = (
         Membership.objects.using(alias)
@@ -161,15 +209,8 @@ def backwards(apps, schema_editor):
         .values_list("pk", "organization_role__key")
     )
     for membership_id, key in rows.iterator(chunk_size=CHUNK):
-        legacy = MEMBERSHIP_LEGACY_VALUES.get(key)
-        if legacy is None:
-            raise BackfillError(
-                "organizations.Membership "
-                f"id={membership_id} references a role key={key!r} that has no "
-                "legacy value; refusing to guess."
-            )
         Membership.objects.using(alias).filter(pk=membership_id).update(
-            legacy_role=legacy
+            legacy_role=MEMBERSHIP_LEGACY_VALUES[key]
         )
 
 

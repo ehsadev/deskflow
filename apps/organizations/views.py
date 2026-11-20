@@ -8,6 +8,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
+from apps.access.models import Role as AccessRole
 from apps.core.http import safe_redirect_target
 
 from .forms import InvitationForm, MembershipRoleForm, OrganizationForm
@@ -81,6 +82,14 @@ def organization_detail(request: HttpRequest, slug: str) -> HttpResponse:
         "organization": organization,
         "memberships": memberships,
         "invitation_form": InvitationForm(),
+        # Rendered by the member role selector: the same set `MembershipRoleForm`
+        # accepts (key as the value), so a custom role is visible and selected
+        # correctly instead of silently reading as a legacy value it is not.
+        "organization_roles": AccessRole.objects.filter(
+            organization=organization,
+            scope_type="organization",
+            is_active=True,
+        ).order_by("name"),
         "can_manage": membership.can_manage_members,
         "pending_invitations": organization.invitations.pending().filter(
             expires_at__gt=timezone.now()

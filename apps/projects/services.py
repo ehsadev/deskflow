@@ -11,17 +11,19 @@ from __future__ import annotations
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
+from apps.access.legacy import legacy_role_value
 from apps.access.services import (
     external_permission_allowlist,
     permission_codes_for_role,
     resolve_assignable_role,
 )
 
-from .models import PROJECT_LEGACY_ROLE_BY_KEY, Project, ProjectMembership
+from .models import Project, ProjectMembership
 
 
-def _legacy_value(role) -> str:
-    return PROJECT_LEGACY_ROLE_BY_KEY.get(role.key, role.key)
+def _legacy_value(role) -> str | None:
+    """The documented compatibility value, never the role key (plan §5.4)."""
+    return legacy_role_value(role, scope_type="project")
 
 
 @transaction.atomic

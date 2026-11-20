@@ -123,8 +123,34 @@ def forwards(apps, schema_editor):
 
 
 def backwards(apps, schema_editor):
+    """Restore the pre-Phase-3 strings, or refuse before changing any row.
+
+    Same rule as the other two apps: a custom role has no ``manager``/``member``
+    equivalent, so the reverse reports the affected ids and the remedy rather
+    than guessing. The whole check runs before the first write.
+    """
     TeamMembership = apps.get_model("teams", "TeamMembership")
     alias = schema_editor.connection.alias
+
+    unsupported = (
+        TeamMembership.objects.using(alias)
+        .filter(role__isnull=False)
+        .exclude(role__key__in=list(TEAM_LEGACY_VALUES))
+    )
+    unsupported_count = unsupported.count()
+    if unsupported_count:
+        samples = ", ".join(
+            f"id={pk} key={key!r}"
+            for pk, key in unsupported.order_by("pk").values_list("pk", "role__key")[
+                :10
+            ]
+        )
+        raise BackfillError(
+            "Phase 3 cannot be reversed safely: "
+            f"{unsupported_count} teams.TeamMembership row(s) hold a role with no "
+            f"legacy value (e.g. {samples}); reassign them to a seeded team role "
+            "first. No row was changed."
+        )
 
     rows = (
         TeamMembership.objects.using(alias)
@@ -133,15 +159,8 @@ def backwards(apps, schema_editor):
         .values_list("pk", "role__key")
     )
     for membership_id, key in rows.iterator(chunk_size=CHUNK):
-        legacy = TEAM_LEGACY_VALUES.get(key)
-        if legacy is None:
-            raise BackfillError(
-                "teams.TeamMembership "
-                f"id={membership_id} references a role key={key!r} with no legacy "
-                "value; refusing to guess."
-            )
         TeamMembership.objects.using(alias).filter(pk=membership_id).update(
-            legacy_role=legacy
+            legacy_role=TEAM_LEGACY_VALUES[key]
         )
 
 

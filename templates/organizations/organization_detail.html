@@ -35,13 +35,13 @@
               {% if not item.is_active %}<span class="badge">removed</span>{% endif %}
             </td>
             <td>
-              {% if can_manage and item.is_active %}
+              {% if can_manage and item.is_active and item.membership_type == "internal" %}
                 <form method="post" action="{% url 'organizations:update_member_role' organization.slug item.pk %}" class="actions">
                   {% csrf_token %}
                   <select name="role" class="input" style="width:auto">
-                    <option value="member" {% if item.legacy_role == "member" %}selected{% endif %}>Member</option>
-                    <option value="admin" {% if item.legacy_role == "admin" %}selected{% endif %}>Administrator</option>
-                    <option value="owner" {% if item.legacy_role == "owner" %}selected{% endif %}>Owner</option>
+                    {% for role_option in organization_roles %}
+                      <option value="{{ role_option.key }}" {% if item.organization_role_id == role_option.pk %}selected{% endif %}>{{ role_option.name }}</option>
+                    {% endfor %}
                   </select>
                   <button type="submit" class="btn btn-sm">Save</button>
                 </form>

@@ -8,15 +8,16 @@ from __future__ import annotations
 
 from django.utils import timezone
 
+from apps.access.legacy import legacy_role_value
 from apps.access.models import Role as AccessRole
 from apps.accounts.models import User
 from apps.organizations.models import Membership, Organization
 from apps.organizations.roles import Role
 from apps.organizations.services import create_organization
-from apps.projects.models import PROJECT_LEGACY_ROLE_BY_KEY, Project, ProjectMembership
+from apps.projects.models import Project, ProjectMembership
 from apps.tasks.models import Task
 from apps.tasks.services import create_task
-from apps.teams.models import TEAM_LEGACY_ROLE_BY_KEY, Team, TeamMembership
+from apps.teams.models import Team, TeamMembership
 from apps.tickets.models import Ticket
 from apps.tickets.services import create_ticket
 
@@ -43,11 +44,12 @@ def add_member(
     organization: Organization, user: User, role: str = Role.MEMBER
 ) -> Membership:
     """Create an internal membership directly (no service validation)."""
+    role_instance = organization_role(organization, role)
     return Membership.objects.create(
         organization=organization,
         user=user,
-        organization_role=organization_role(organization, role),
-        legacy_role=role,
+        organization_role=role_instance,
+        legacy_role=legacy_role_value(role_instance, scope_type="organization"),
         is_active=True,
     )
 
@@ -56,11 +58,12 @@ def add_project_member(
     project: Project, user: User, role: str = "project_contributor"
 ) -> ProjectMembership:
     """Create a project assignment directly, bypassing the service on purpose."""
+    role_instance = organization_role(project.organization, role)
     return ProjectMembership.objects.create(
         project=project,
         user=user,
-        role=organization_role(project.organization, role),
-        legacy_role=PROJECT_LEGACY_ROLE_BY_KEY.get(role, role),
+        role=role_instance,
+        legacy_role=legacy_role_value(role_instance, scope_type="project"),
         is_active=True,
     )
 
@@ -69,11 +72,12 @@ def add_team_member(
     team: Team, user: User, role: str = "team_member"
 ) -> TeamMembership:
     """Create a team assignment directly, bypassing the service on purpose."""
+    role_instance = organization_role(team.organization, role)
     return TeamMembership.objects.create(
         team=team,
         user=user,
-        role=organization_role(team.organization, role),
-        legacy_role=TEAM_LEGACY_ROLE_BY_KEY.get(role, role),
+        role=role_instance,
+        legacy_role=legacy_role_value(role_instance, scope_type="team"),
         is_active=True,
     )
 

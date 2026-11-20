@@ -184,6 +184,15 @@ legacy string columns stay in place as compatibility columns
 (`apps/organizations/services.py`, `apps/projects/services.py`,
 `apps/teams/services.py`).
 
+Those columns hold a documented legacy value or `NULL` — never a role key
+(`apps/access/legacy.py`). A seeded preset of the right scope keeps the value the
+pre-Phase-3 schema used (`owner`/`admin`/`member`, `lead`, `manager`); a custom
+role, the read-only `observer` preset and an external membership store `NULL`, and
+every legacy rank reader denies it rather than guessing a permission set. A
+`CHECK` per table enforces that, `legacy_role` is read-only in the admin, and the
+reverse migrations refuse — with the affected ids and the remedy, before writing
+anything — a custom role or external membership the old schema cannot represent.
+
 Removing a member, or converting them to `external`, revokes their project and
 team assignments (`is_active=False`) instead of deleting them, and
 `convert_membership_type` writes a `MembershipTransition` audit row in the same

@@ -17,6 +17,7 @@ class MembershipInline(admin.TabularInline):
         "organization_role",
         "membership_type",
         "authorization_version",
+        "legacy_role",
     )
 
 
@@ -52,6 +53,10 @@ class MembershipAdmin(admin.ModelAdmin):
         "membership_type",
         "organization_role",
         "authorization_version",
+        # Derived from the role by the services and the dual-write hook, never
+        # authored: a hand-typed compatibility value could claim a legacy
+        # privilege the assigned role does not have (migration plan §5.4).
+        "legacy_role",
     )
 
 

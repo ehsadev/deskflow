@@ -4,6 +4,8 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
+from apps.access.legacy import TEAM_LEGACY_ROLE_BY_KEY as LEGACY_TEAM_ROLE_BY_KEY
+from apps.access.legacy import legacy_role_value
 from apps.core.identifiers import uuid7
 from apps.core.models import TimeStampedModel
 
@@ -13,12 +15,10 @@ class TeamRole(models.TextChoices):
     MEMBER = "member", "Member"
 
 
-#: The Phase 3 backfill mapping (migration plan §5.1), kept here in reverse so a
-#: write through the service keeps the compatibility column semantically valid.
-TEAM_LEGACY_ROLE_BY_KEY: dict[str, str] = {
-    "team_manager": TeamRole.MANAGER,
-    "team_member": TeamRole.MEMBER,
-}
+#: The Phase 3 backfill mapping (migration plan §5.1), re-exported from the one
+#: authoritative projection so a write keeps the compatibility column valid.
+#: See `apps.access.legacy`: a custom role has no entry and projects to ``NULL``.
+TEAM_LEGACY_ROLE_BY_KEY: dict[str, str] = LEGACY_TEAM_ROLE_BY_KEY
 
 
 class Team(TimeStampedModel):
@@ -94,6 +94,13 @@ class TeamMembership(TimeStampedModel):
             models.UniqueConstraint(
                 fields=["team", "user"], name="unique_team_membership"
             ),
+            # The compatibility column may hold a documented legacy value or
+            # nothing at all — never a role key (migration plan §5.4).
+            models.CheckConstraint(
+                condition=models.Q(legacy_role__isnull=True)
+                | models.Q(legacy_role__in=["manager", "member"]),
+                name="team_membership_legacy_role_representable",
+            ),
         ]
 
     def __str__(self) -> str:
@@ -143,12 +150,18 @@ class TeamMembership(TimeStampedModel):
             raise ValidationError({"role": "A deactivated role cannot be assigned."})
 
     def save(self, *args, **kwargs) -> None:
-        """Keep the legacy string in step only during a rolling restart."""
+        """Keep the compatibility column in step only during a rolling restart.
+
+        Like the project assignment: the projection, never the key, and ``None``
+        clears a stale privileged value rather than leaving the old role behind.
+        """
         from django.conf import settings as django_settings
 
-        if django_settings.ACCESS_ROLE_DUAL_WRITE and self.role_id:
-            self.legacy_role = TEAM_LEGACY_ROLE_BY_KEY.get(self.role.key, self.role.key)
-            update_fields = kwargs.get("update_fields")
-            if update_fields is not None and "legacy_role" not in update_fields:
-                kwargs["update_fields"] = [*update_fields, "legacy_role"]
+        if django_settings.ACCESS_ROLE_DUAL_WRITE:
+            projection = legacy_role_value(self.role, scope_type="team")
+            if projection != self.legacy_role:
+                self.legacy_role = projection
+                update_fields = kwargs.get("update_fields")
+                if update_fields is not None and "legacy_role" not in update_fields:
+                    kwargs["update_fields"] = [*update_fields, "legacy_role"]
         super().save(*args, **kwargs)

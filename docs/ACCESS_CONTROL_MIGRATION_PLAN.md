@@ -298,14 +298,14 @@ declares, so `access` has no Phase 8 migration at all:
 
 | App | Migration | Removes | Owning model |
 |---|---|---|---|
-| `organizations` | `0005_drop_membership_legacy_role` | `Membership.legacy_role` | `apps/organizations/models.py` |
-| `projects` | `0005_drop_membership_legacy_role` | `ProjectMembership.legacy_role` | `apps/projects/models.py` |
-| `projects` | `0006_drop_project_team` | `Project.team` | `apps/projects/models.py` |
-| `teams` | `0003_drop_membership_legacy_role` | `TeamMembership.legacy_role` | `apps/teams/models.py` |
+| `organizations` | `0006_drop_membership_legacy_role` | `Membership.legacy_role` | `apps/organizations/models.py` |
+| `projects` | `0006_drop_membership_legacy_role` | `ProjectMembership.legacy_role` | `apps/projects/models.py` |
+| `projects` | `0007_drop_project_team` | `Project.team` | `apps/projects/models.py` |
+| `teams` | `0004_drop_membership_legacy_role` | `TeamMembership.legacy_role` | `apps/teams/models.py` |
 
 Each is separate so it can be applied, reviewed and reversed on its own, and each
-depends on its app's highest Phase 3–5 migration (`organizations/0004`,
-`projects/0004`, `teams/0002`). The numbers assume the migration history at the
+depends on its app's highest Phase 3–5 migration (`organizations/0005`,
+`projects/0005`, `teams/0003` — the compatibility `CHECK` of §5.4). The numbers assume the migration history at the
 baseline revision, where every one of these apps has exactly `0001_initial` plus
 the migrations this plan adds; if another change lands first, the numbers shift
 and the dependencies follow the real graph — `makemigrations --check` is the
@@ -734,16 +734,70 @@ All three assignment models also call `resolve_assignable_role` with their own
 role, a wrong-scope role and a deactivated role are refused on every path, not
 only on the conversion path.
 
-### 5.4 Dual-write during the transition window
+### 5.4 Compatibility contract for the legacy columns
 
-Only needed if deployments cannot take a short write pause. When
-`ACCESS_ROLE_DUAL_WRITE=True`, `Membership.save()` writes
-`legacy_role = organization_role.key` and the two assignment models write
-`legacy_role = role.key` alongside the FK. This keeps any older process that is
-still running during a rolling restart correct. Default `False`.
+`legacy_role` on all three membership models is a **projection of the assigned
+role for a pre-Phase-3 reader**, never the role's identity. It is needed for two
+reasons only: an older process still serving writes during a rolling restart, and
+the reverse migration.
 
-`RunPython` reverse of the backfill restores `legacy_role` from the FK's `key`,
-so Phase 3 is reversible even after Phase 6.
+**It is never `role.key`.** `Role.key` is a slug of up to 64 characters, is
+chosen by the tenant, and need not be a legacy value. Copying it into the
+16-character compatibility column either truncates a key, fails the write, or —
+the dangerous case — lets an old reader treat an arbitrary custom key as a
+privileged legacy role. `key` and `is_system` also differ from the legacy values
+for project and team roles (`project_lead` ≠ `lead`, `team_manager` ≠ `manager`),
+so a custom project role keyed `lead` or a custom team role keyed `manager` would
+have been read as authority by code that trusted the column.
+
+One function, `apps.access.legacy.legacy_role_value(role, *, scope_type)`, owns
+the rule and every writer uses its result verbatim:
+
+| Assigned role | `legacy_role` | Legacy reader |
+|---|---|---|
+| Seeded `owner` / `admin` / `member` (organization) | `owner` / `admin` / `member` | Same answer as before Phase 3 |
+| Seeded `project_lead` / `project_contributor` | `lead` / `member` | Same answer as before Phase 3 |
+| Seeded `team_manager` / `team_member` | `manager` / `member` | Same answer as before Phase 3 |
+| Seeded `observer` | `NULL` | Denies; read-only is not a legacy `member` |
+| Any custom role, short or long key | `NULL` | Denies |
+| A global template, or a role of another scope | `NULL` | Denies (and is not assignable anyway) |
+| External membership (no organization role) | `NULL` | Denies |
+
+`NULL` is the fail-closed answer: `ROLE_RANK.get(value, 0)` ranks it `0`, so every
+`role_at_least` check denies, and an equality check (`value == "lead"`) is false.
+`is_system` and `key` can only *remove* a legacy representation here, never add
+one, so role identity grants nothing — permissions continue to come from
+`RolePermission`, and the permission-based services (`require_permission`,
+`require_grantable`, the assignment services) are unaffected by the projection.
+
+A custom role therefore *works* under the new paths and is *denied* by the old
+rank readers until Phase 6 replaces them. That asymmetry is the intended
+behaviour: the compatibility column cannot express a custom permission set, so an
+old reader must not guess one. `Membership.can_manage_members`, `is_owner`, and
+the `role_at_least` call sites are the affected readers.
+
+Writers:
+
+- the services always write the projection, whatever the flag is set to;
+- `ACCESS_ROLE_DUAL_WRITE=True` additionally makes `save()` on the three models
+  recompute it, for a code path that does not go through a service (a rolling
+  restart's older process, or staff tooling). It clears a stale privileged value
+  when a member is demoted to an unrepresentable role. Default `False`;
+- `legacy_role` is read-only in the admin, so nothing but the services and that
+  hook can author it;
+- a `CHECK` on each table (`membership_`, `project_membership_`,
+  `team_membership_legacy_role_representable`) makes "a documented legacy value
+  or `NULL`" a database fact, so no future writer can reintroduce the defect.
+
+`Invitation.role` stays a 16-character string in this phase and is mapped at
+acceptance. It therefore cannot carry a custom role: `add_or_invite_member`
+refuses that case with `role_not_invitable` instead of failing on the column,
+while the direct-add path stores the custom role with `legacy_role = NULL`.
+
+`RunPython` reverse of the backfill restores `legacy_role` from the assigned role
+for every role with a documented legacy value, so Phase 3 remains reversible
+after Phase 6 **as long as no custom role (or external membership) is assigned**.
+That precondition is enforced, not assumed: see §5.9.
 
 ### 5.5 Revocation propagation (AC-15)
 
@@ -1212,6 +1266,24 @@ pass.
 closed and no longer needed. If `legacy_role` were dropped, recovery is a
 restore, not a reverse migration.
 
+**Precondition, enforced by the reverse migration.** The pre-Phase-3 schema can
+only express the documented legacy values, so the reverse succeeds only while
+every membership carries a role with a legacy counterpart. Each backfill's
+reverse checks every row *before writing anything* and raises `BackfillError`
+with the affected table, row ids, role keys and the remedy when it finds:
+
+- a custom role on an organization membership, project assignment or team
+  assignment (including a 64-character key), or
+- an external membership, which holds no organization role and that the
+  NOT NULL pre-Phase-3 column cannot represent.
+
+Nothing is truncated, nothing is mapped to `owner`/`admin`/`member` on a guess,
+and no row, role or permission is changed; the refusal leaves the schema at the
+Phase 3 shape, one migration short of the destructive rename. The operator
+reassigns those rows to seeded roles (or converts the external memberships back),
+then re-runs the reverse. This is an honest limit: a state that the old schema
+cannot represent is refused, not simulated.
+
 ### 5.10 Implementation record (Phase 3)
 
 Status: `COMPLETE` for §5.1–§5.9. Phases 4–8 are untouched: no `Task.team`, no
@@ -1229,9 +1301,32 @@ notification suppression was written. The middleware does not compare
 | `organizations/0004_organization_role_enforce` | keeps the invariant enforced while the columns stay nullable |
 | `projects/0004_membership_role_fk` | `role` FK plus `is_active`; reverse restores `lead`/`member` |
 | `teams/0002_membership_role_fk` | `role` FK plus `is_active`; reverse restores `manager`/`member` |
+| `organizations/0005_legacy_role_representable` | `CHECK`: `legacy_role` is a documented legacy value or `NULL` (§5.4) |
+| `projects/0005_legacy_role_representable` | same, `lead`/`member` |
+| `teams/0003_legacy_role_representable` | same, `manager`/`member` |
 
 Every mapping table is closed: an unrecognised legacy value raises
-`BackfillError` naming the table, row and value, and nothing is defaulted.
+`BackfillError` naming the table, row and value, and nothing is defaulted. Each
+reverse checks its whole table first and refuses with the affected ids and the
+remedy before writing (§5.9).
+
+**Compatibility correction (custom roles).** The first implementation copied
+`role.key` into `legacy_role`, which is a 16-character column: a custom role with
+a key longer than 16 characters raised `DataError` on every assignment path, and a
+custom project role keyed `lead` or a custom team role keyed `manager` would have
+been read as authority by the legacy rank readers. §5.4 is now the implemented
+contract and closes both: one projection
+(`apps.access.legacy.legacy_role_value`) writes a documented legacy value for a
+seeded preset of the right scope and `NULL` for everything else, the three
+`CHECK`s above make that a database fact, `legacy_role` is read-only in the admin,
+and the reverse migrations refuse, before any write, a state the pre-Phase-3
+schema cannot represent. `add_or_invite_member` refuses a custom role on the
+invitation path with `role_not_invitable` (its column is still a 16-character
+legacy string) while the direct-add path stores the role normally. The member
+role selector in `organizations/organization_detail.html` now renders the tenant's
+organization-scope roles — the same set `MembershipRoleForm` accepts — instead of
+the three legacy strings, so a custom-role member is neither mislabelled nor
+silently demoted by re-saving the form.
 
 **Rehearsal on a disposable clone (the primary database was never migrated).**
 `pg_dump -Fc` of the primary (121,054 bytes, verified with `pg_restore --list`)
@@ -1272,8 +1367,15 @@ database still reports its 26 applied migrations and unchanged row counts.
   `apps.notifications.audience.NOTIFICATION_CONTRACT_VERSION` all read as
   disabled, and only the internal → external direction is gated.
 
-**Tests.** `tests/test_access_phase3.py` (75 tests) covers the mapping tables and
-a real forward/reverse/forward pass, assignability on all three scopes,
+**Tests.** `tests/test_legacy_role_compat.py` (32 tests) covers the projection
+rule itself (every seeded preset, the template, a wrong scope, an impostor key),
+short and 64-character custom keys on organization, project and team membership
+through both the service and the model `save()` path, dual write on and off, the
+``NULL``-denying legacy readers, the invitation refusal, the assignability checks,
+the three `CHECK` constraints, and forward → refused reverse → unchanged data for
+every scope and for an external membership. `tests/test_access_phase3.py`
+(75 tests) covers the mapping tables and a real forward/reverse/forward pass,
+assignability on all three scopes,
 revocation propagation and non-restoration, every transition rejection with its
 rollback, invitation authority (the persisted inviter is the authority, no
 substitution, no consumption on refusal), the session contract, and the gate.
@@ -2309,12 +2411,12 @@ rollback.
 
 | Removal | Migration | Precondition |
 |---|---|---|
-| `Membership.legacy_role` | `organizations/0005_drop_membership_legacy_role` | `ACCESS_ROLE_DUAL_WRITE=False` for one full cycle; no code reads `legacy_role` |
-| `ProjectMembership.legacy_role` | `projects/0005_drop_membership_legacy_role` | same cycle; `projects/0004` applied |
-| `TeamMembership.legacy_role` | `teams/0003_drop_membership_legacy_role` | same cycle; `teams/0002` applied |
+| `Membership.legacy_role` | `organizations/0006_drop_membership_legacy_role` | `ACCESS_ROLE_DUAL_WRITE=False` for one full cycle; no code reads `legacy_role` |
+| `ProjectMembership.legacy_role` | `projects/0006_drop_membership_legacy_role` | same cycle; `projects/0005` applied |
+| `TeamMembership.legacy_role` | `teams/0004_drop_membership_legacy_role` | same cycle; `teams/0003` applied |
 | Old CHECK constraints `membership_role_valid`, `team_membership_role_valid` | same | already dropped for membership in Phase 3; teams in Phase 3 |
 | `ROLE_RANK`, `role_at_least`, `roles_at_least`, `role_required` | code only | no call sites remain |
-| `Project.team` | `projects/0006_drop_project_team` | `ProjectTeam` backfill verified; no code reads `Project.team`; template updated |
+| `Project.team` | `projects/0007_drop_project_team` | `ProjectTeam` backfill verified; no code reads `Project.team`; template updated |
 | `Membership.can_manage_members` | code + template | no template uses it |
 | `TaskTeamBackfillLog` | `tasks/0007_drop_backfill_log` | reconciliation complete; `tasks/0006` applied |
 | `Invitation.role` string | optional later migration | Phase 3 mapping stable for one cycle |
@@ -2323,8 +2425,8 @@ Each removal is a separate migration, in the app that owns the field, so a parti
 failure leaves a reviewable state. **No `DROP` is combined with a behaviour
 change.** A migration in `access` cannot drop a column declared by
 `organizations`, `projects` or `teams`, so `access` carries no Phase 8 migration;
-the four removals depend on their own app's latest migration (`organizations/0004`,
-`projects/0004`, `teams/0002`), keep the expand-contract order within that app, and
+the four removals depend on their own app's latest migration (`organizations/0005`,
+`projects/0005`, `teams/0003`), keep the expand-contract order within that app, and
 must leave `makemigrations --check` reporting no pending change after each step.
 
 ### 10.2 Admin review (AC-13)

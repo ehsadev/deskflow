@@ -169,6 +169,14 @@ class Membership(TimeStampedModel):
                 ),
                 name="membership_role_matches_type",
             ),
+            # The compatibility column may hold a documented legacy value or
+            # nothing at all — never a role key (migration plan §5.4). Without
+            # this, a custom key could enter the column an old reader trusts.
+            models.CheckConstraint(
+                condition=models.Q(legacy_role__isnull=True)
+                | models.Q(legacy_role__in=["owner", "admin", "member"]),
+                name="membership_legacy_role_representable",
+            ),
         ]
         indexes = [
             models.Index(
@@ -183,17 +191,20 @@ class Membership(TimeStampedModel):
     def role(self) -> str | None:
         """Deprecated compatibility alias for the legacy string column.
 
-        Phase 3 keeps the existing authorization paths working unchanged; Phase 6
-        replaces them with resolved permissions and Phase 8 removes the column.
+        The value is the documented legacy projection, not the role's key
+        (`apps.access.legacy`): a custom role, the ``observer`` preset and an
+        external membership all read ``None`` here, so every legacy reader denies
+        them. Phase 6 replaces these readers with resolved permissions and Phase
+        8 removes the column.
         """
         return self.legacy_role
 
     def get_role_display(self) -> str:
-        """Label for the compatibility role value, or the role name."""
-        if self.legacy_role:
-            return self.get_legacy_role_display()
+        """The role's name, or the legacy label while the role is unresolved."""
         if self.organization_role_id:
             return self.organization_role.name
+        if self.legacy_role:
+            return self.get_legacy_role_display()
         return "No organization role"
 
     @property
@@ -249,17 +260,25 @@ class Membership(TimeStampedModel):
                 )
 
     def save(self, *args, **kwargs) -> None:
-        """Keep the legacy string in step during a rolling restart.
+        """Keep the compatibility column in step during a rolling restart.
 
         Only when ``ACCESS_ROLE_DUAL_WRITE`` is on, so the default path issues no
-        extra query. The services write the compatibility value explicitly either
-        way; this exists for an older process still serving writes.
+        extra query. The services write the projection explicitly either way;
+        this exists for an older process still serving writes. The value is the
+        documented legacy projection, never ``role.key``, and ``None`` clears a
+        stale privileged value so a demotion cannot leave ``owner`` behind.
         """
-        if settings.ACCESS_ROLE_DUAL_WRITE and self.organization_role_id:
-            self.legacy_role = self.organization_role.key
-            update_fields = kwargs.get("update_fields")
-            if update_fields is not None and "legacy_role" not in update_fields:
-                kwargs["update_fields"] = [*update_fields, "legacy_role"]
+        if settings.ACCESS_ROLE_DUAL_WRITE:
+            from apps.access.legacy import legacy_role_value
+
+            projection = legacy_role_value(
+                self.organization_role, scope_type="organization"
+            )
+            if projection != self.legacy_role:
+                self.legacy_role = projection
+                update_fields = kwargs.get("update_fields")
+                if update_fields is not None and "legacy_role" not in update_fields:
+                    kwargs["update_fields"] = [*update_fields, "legacy_role"]
         super().save(*args, **kwargs)
 
 
@@ -621,13 +640,21 @@ class Invitation(TimeStampedModel):
                     code="membership_external",
                 )
 
+            # The compatibility value is the documented projection, never the
+            # role key: an invitation may only carry a legacy-representable role
+            # (its own column still stores one), so this is `owner`/`admin`/
+            # `member` or `None`, and never a 64-character key.
+            from apps.access.legacy import legacy_role_value
+
+            compat_value = legacy_role_value(role, scope_type="organization")
+
             authorization_changed = False
             if existing is None:
                 membership = Membership.objects.create(
                     organization=organization,
                     user=account,
                     organization_role=role,
-                    legacy_role=role.key,
+                    legacy_role=compat_value,
                     membership_type=MembershipType.INTERNAL,
                     is_active=True,
                 )
@@ -635,7 +662,7 @@ class Invitation(TimeStampedModel):
             elif not existing.is_active:
                 existing.is_active = True
                 existing.organization_role = role
-                existing.legacy_role = role.key
+                existing.legacy_role = compat_value
                 existing.membership_type = MembershipType.INTERNAL
                 existing.save(
                     update_fields=[

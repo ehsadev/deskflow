@@ -135,8 +135,36 @@ def forwards(apps, schema_editor):
 
 
 def backwards(apps, schema_editor):
+    """Restore the pre-Phase-3 strings, or refuse before changing any row.
+
+    A custom role cannot be expressed as ``lead``/``member``, so the reverse
+    stops with the affected ids and the remedy instead of truncating a key or
+    choosing a legacy value the role never had. The check runs before the first
+    write, so a refusal leaves every row — and every role and permission — as it
+    was.
+    """
     ProjectMembership = apps.get_model("projects", "ProjectMembership")
     alias = schema_editor.connection.alias
+
+    unsupported = (
+        ProjectMembership.objects.using(alias)
+        .filter(role__isnull=False)
+        .exclude(role__key__in=list(PROJECT_LEGACY_VALUES))
+    )
+    unsupported_count = unsupported.count()
+    if unsupported_count:
+        samples = ", ".join(
+            f"id={pk} key={key!r}"
+            for pk, key in unsupported.order_by("pk").values_list("pk", "role__key")[
+                :10
+            ]
+        )
+        raise BackfillError(
+            "Phase 3 cannot be reversed safely: "
+            f"{unsupported_count} projects.ProjectMembership row(s) hold a role "
+            f"with no legacy value (e.g. {samples}); reassign them to a seeded "
+            "project role first. No row was changed."
+        )
 
     rows = (
         ProjectMembership.objects.using(alias)
@@ -145,15 +173,8 @@ def backwards(apps, schema_editor):
         .values_list("pk", "role__key")
     )
     for membership_id, key in rows.iterator(chunk_size=CHUNK):
-        legacy = PROJECT_LEGACY_VALUES.get(key)
-        if legacy is None:
-            raise BackfillError(
-                "projects.ProjectMembership "
-                f"id={membership_id} references a role key={key!r} with no legacy "
-                "value; refusing to guess."
-            )
         ProjectMembership.objects.using(alias).filter(pk=membership_id).update(
-            legacy_role=legacy
+            legacy_role=PROJECT_LEGACY_VALUES[key]
         )
 
 

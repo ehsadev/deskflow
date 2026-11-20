@@ -8,6 +8,7 @@ from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
 
+from apps.access.legacy import legacy_role_value
 from apps.access.services import (
     provision_organization_roles,
     require_grantable,
@@ -66,7 +67,7 @@ def create_organization(
         organization=organization,
         user=account,
         organization_role=owner_role,
-        legacy_role=owner_role.key,
+        legacy_role=legacy_role_value(owner_role, scope_type="organization"),
         membership_type=MembershipType.INTERNAL,
         is_active=True,
     )
@@ -114,6 +115,11 @@ def add_or_invite_member(
         role_instance_for_key(organization=locked_organization, key=role),
         organization=locked_organization,
     )
+    # The compatibility value written by both paths below (migration plan §5.4).
+    # It is the documented legacy projection, never the role key: a custom role
+    # yields ``None``, so a direct add stores no legacy role and the invitation
+    # path (which still stores a legacy string) refuses it explicitly.
+    compat_value = legacy_role_value(granted_role, scope_type="organization")
 
     # An expired invitation no longer holds the address. Revoke it explicitly
     # before the duplicate check: the partial unique index cannot test expiry
@@ -142,7 +148,7 @@ def add_or_invite_member(
             organization=locked_organization,
             user=user,
             organization_role=granted_role,
-            legacy_role=granted_role.key,
+            legacy_role=compat_value,
             membership_type=MembershipType.INTERNAL,
             is_active=True,
         )
@@ -152,6 +158,16 @@ def add_or_invite_member(
     # it: whoever registered first would otherwise receive access intended for
     # the mailbox owner. Send the claim through the same invitation token as an
     # unknown address, so membership requires proof of the mailbox.
+    if compat_value is None:
+        # `Invitation.role` is still a 16-character legacy column with a
+        # `member`/`admin` CHECK (migration plan §5.1), and it is mapped to a
+        # role instance at acceptance. A custom role has no such value, so it is
+        # refused here with a reason instead of failing on the column later.
+        raise ValidationError(
+            "Only a seeded organization role can be offered by invitation in this "
+            "phase. Add an existing account directly to grant a custom role.",
+            code="role_not_invitable",
+        )
     if (
         Invitation.objects.pending()
         .filter(organization=locked_organization, email=email)
@@ -267,7 +283,9 @@ def set_membership_role(*, membership: Membership, role, actor: User) -> Members
         if not remaining_owner:
             raise ValidationError("An organization must keep at least one owner.")
     locked.organization_role = granted
-    locked.legacy_role = granted.key
+    # The projection, not the key: a custom role has no legacy representation
+    # and every legacy reader must deny it (migration plan §5.4).
+    locked.legacy_role = legacy_role_value(granted, scope_type="organization")
     locked.save(update_fields=["organization_role", "legacy_role", "updated_at"])
     return locked
 
@@ -365,7 +383,11 @@ def convert_membership_type(
 
     locked.membership_type = new_type
     locked.organization_role = granted_role
-    locked.legacy_role = granted_role.key if granted_role is not None else None
+    locked.legacy_role = (
+        legacy_role_value(granted_role, scope_type="organization")
+        if granted_role is not None
+        else None
+    )
     # Database-side increment: two concurrent conversions cannot write the same
     # value, and the counter commits with the transition row.
     locked.authorization_version = F("authorization_version") + 1
