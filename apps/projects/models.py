@@ -101,6 +101,56 @@ class Project(TimeStampedModel):
             )
 
 
+class ProjectTeam(TimeStampedModel):
+    """A Team's participation in a Project.
+
+    ``Project.team`` is retained, read-only, while the migration is in flight;
+    this join is the durable relationship and lets one project involve more
+    than one team.
+    """
+
+    id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
+    project = models.ForeignKey(
+        Project,
+        on_delete=models.CASCADE,
+        related_name="team_links",
+    )
+    team = models.ForeignKey(
+        "teams.Team",
+        on_delete=models.CASCADE,
+        related_name="project_links",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project", "team"], name="unique_project_team"
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["team", "project"], name="projectteam_team_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.team} on {self.project}"
+
+    def clean(self) -> None:
+        """The pair must not cross organizations.
+
+        The invariant spans two tables, so PostgreSQL cannot express it as a
+        CHECK constraint; ``clean()`` and the service that creates the link
+        own it.
+        """
+        from django.core.exceptions import ValidationError
+
+        if not (self.project_id and self.team_id):
+            return
+        if self.team.organization_id != self.project.organization_id:
+            raise ValidationError(
+                {"team": "The team must belong to the same organization."}
+            )
+
+
 class ProjectMembership(TimeStampedModel):
     id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     project = models.ForeignKey(
