@@ -8,6 +8,7 @@ history. Database-backed classes run on PostgreSQL, as the requirement states.
 from __future__ import annotations
 
 from importlib import import_module
+from uuid import uuid4
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
@@ -17,12 +18,23 @@ from django.test import TestCase, TransactionTestCase
 
 from apps.access.catalog import PERMISSION_CODES, PERMISSIONS
 from apps.access.models import Permission, Role, RolePermission
-from apps.access.presets import SYSTEM_ROLE_KEYS
+from apps.access.presets import SYSTEM_ROLE_KEYS, SYSTEM_ROLE_PRESETS
 from apps.access.provisioning import (
     related_reference_counts,
-    remove_organization_role_instances,
+    remove_provisioned_role_instances,
 )
-from apps.access.services import provision_organization_roles as runtime_provision
+from apps.access.services import (
+    INACTIVE_ROLE,
+    ROLE_MISSING,
+    TEMPLATE_NOT_ASSIGNABLE,
+    WRONG_ORGANIZATION,
+    WRONG_SCOPE,
+    resolve_assignable_role,
+    usable_role,
+)
+from apps.access.services import (
+    provision_organization_roles as runtime_provision,
+)
 from apps.organizations.models import Organization
 from apps.organizations.services import create_organization
 
@@ -430,6 +442,208 @@ class UsableInTests(TestCase):
         self.assertEqual(Role.objects.usable_in(self.org_a).count(), 8)
 
 
+class RoleAssignabilityTests(TestCase):
+    """Design §5.2/§5.4 — one predicate, five ordered checks, fail closed."""
+
+    def setUp(self):
+        self.owner = make_user("assign-owner@example.com")
+        self.other_owner = make_user("assign-other@example.com")
+        self.organization = make_org("Assignable", self.owner)
+        self.other_organization = make_org("Foreign", self.other_owner)
+
+    def instance(self, key: str) -> Role:
+        return Role.objects.get(organization=self.organization, key=key)
+
+    def assert_rejected(self, role, *, organization, scope_type, code):
+        """The write form raises with ``code``; the read form returns False."""
+        with self.assertRaises(ValidationError) as caught:
+            resolve_assignable_role(
+                role, organization=organization, scope_type=scope_type
+            )
+        self.assertEqual(caught.exception.error_list[0].code, code)
+        self.assertFalse(
+            usable_role(role, organization=organization, scope_type=scope_type)
+        )
+
+    def test_seeded_instance_is_assignable_at_its_own_scope(self):
+        for key, scope in (
+            ("owner", "organization"),
+            ("member", "organization"),
+            ("project_lead", "project"),
+            ("team_member", "team"),
+        ):
+            role = self.instance(key)
+            resolved = resolve_assignable_role(
+                role, organization=self.organization, scope_type=scope
+            )
+            self.assertEqual(resolved.pk, role.pk)
+            self.assertTrue(
+                usable_role(role, organization=self.organization, scope_type=scope)
+            )
+
+    def test_a_custom_role_of_the_same_tenant_is_assignable(self):
+        custom = Role.objects.create(
+            organization=self.organization,
+            key="release_manager",
+            name="Release manager",
+            scope_type="project",
+            is_system=False,
+        )
+        self.assertEqual(
+            resolve_assignable_role(
+                custom, organization=self.organization, scope_type="project"
+            ).pk,
+            custom.pk,
+        )
+
+    def test_a_role_id_is_accepted(self):
+        role = self.instance("observer")
+        for value in (role.pk, str(role.pk)):
+            self.assertEqual(
+                resolve_assignable_role(
+                    value, organization=self.organization, scope_type="project"
+                ).pk,
+                role.pk,
+            )
+
+    def test_identity_and_permission_rows_are_not_authority(self):
+        # A custom role with a seeded-looking key grants nothing it lacks, and
+        # the predicate must not read key, name, is_system or a rank.
+        custom = Role.objects.create(
+            organization=self.organization,
+            key="owner_clone",
+            name="Owner",
+            scope_type="organization",
+            is_system=False,
+        )
+        self.assertFalse(RolePermission.objects.filter(role=custom).exists())
+        self.assertTrue(
+            usable_role(
+                custom, organization=self.organization, scope_type="organization"
+            )
+        )
+        # An instance with every permission removed is still a valid assignment
+        # target: assignability is not a permission question.
+        stripped = self.instance("admin")
+        RolePermission.objects.filter(role=stripped).delete()
+        self.assertTrue(
+            usable_role(
+                stripped, organization=self.organization, scope_type="organization"
+            )
+        )
+
+    def test_missing_role_is_rejected(self):
+        unsaved = Role(key="unsaved", name="Unsaved", scope_type="organization")
+        for value in (None, "", "   ", uuid4(), "not-a-uuid", unsaved):
+            self.assert_rejected(
+                value,
+                organization=self.organization,
+                scope_type="organization",
+                code=ROLE_MISSING,
+            )
+
+    def test_a_global_template_is_rejected_for_every_scope(self):
+        for key in SYSTEM_ROLE_KEYS:
+            role = template(key)
+            for scope in ("organization", "project", "team"):
+                self.assert_rejected(
+                    role,
+                    organization=self.organization,
+                    scope_type=scope,
+                    code=TEMPLATE_NOT_ASSIGNABLE,
+                )
+
+    def test_a_template_is_rejected_before_any_tenant_comparison(self):
+        self.assert_rejected(
+            template("owner"),
+            organization=None,
+            scope_type="organization",
+            code=TEMPLATE_NOT_ASSIGNABLE,
+        )
+        self.assert_rejected(
+            template("team_member"),
+            organization=self.other_organization,
+            scope_type="banana",
+            code=TEMPLATE_NOT_ASSIGNABLE,
+        )
+
+    def test_a_foreign_tenant_role_is_rejected(self):
+        foreign = Role.objects.get(
+            organization=self.other_organization, key="project_lead"
+        )
+        self.assert_rejected(
+            foreign,
+            organization=self.organization,
+            scope_type="project",
+            code=WRONG_ORGANIZATION,
+        )
+        self.assert_rejected(
+            self.instance("owner"),
+            organization=None,
+            scope_type="organization",
+            code=WRONG_ORGANIZATION,
+        )
+        self.assert_rejected(
+            self.instance("owner"),
+            organization=Organization(name="Unsaved"),
+            scope_type="organization",
+            code=WRONG_ORGANIZATION,
+        )
+
+    def test_a_role_of_the_wrong_scope_is_rejected(self):
+        for key, scope in (
+            ("owner", "project"),
+            ("owner", "team"),
+            ("project_lead", "organization"),
+            ("project_lead", "team"),
+            ("team_manager", "organization"),
+            ("team_manager", "project"),
+        ):
+            self.assert_rejected(
+                self.instance(key),
+                organization=self.organization,
+                scope_type=scope,
+                code=WRONG_SCOPE,
+            )
+        self.assert_rejected(
+            self.instance("owner"),
+            organization=self.organization,
+            scope_type="banana",
+            code=WRONG_SCOPE,
+        )
+
+    def test_a_deactivated_role_is_rejected(self):
+        role = self.instance("project_contributor")
+        Role.objects.filter(pk=role.pk).update(is_active=False)
+        self.assert_rejected(
+            role,
+            organization=self.organization,
+            scope_type="project",
+            code=INACTIVE_ROLE,
+        )
+
+    def test_the_read_form_rereads_the_row_and_never_raises(self):
+        role = self.instance("observer")
+        Role.objects.filter(pk=role.pk).update(is_active=False)
+        self.assertTrue(role.is_active)  # the in-memory row is stale
+        self.assertFalse(
+            usable_role(role, organization=self.organization, scope_type="project")
+        )
+
+    def test_the_read_form_fails_closed(self):
+        for value in (None, "", "   ", uuid4(), "garbage"):
+            self.assertFalse(
+                usable_role(
+                    value, organization=self.organization, scope_type="organization"
+                )
+            )
+        self.assertFalse(
+            usable_role(
+                self.instance("owner"), organization=None, scope_type="organization"
+            )
+        )
+
+
 class SystemRoleTemplateTests(TestCase):
     def test_exactly_eight_templates_exist(self):
         self.assertEqual(Role.objects.templates().count(), 8)
@@ -608,10 +822,11 @@ class OrganizationProvisioningTests(TestCase):
     def test_reverse_provisioning_removes_only_this_organizations_instances(self):
         other_owner = make_user("provision-other@example.com")
         other = make_org("Untouched", other_owner)
-        removed = remove_organization_role_instances(
+        removed = remove_provisioned_role_instances(
             organization=self.organization,
-            keys=SYSTEM_ROLE_KEYS,
+            presets=SYSTEM_ROLE_PRESETS,
             role_model=Role,
+            role_permission_model=RolePermission,
         )
         self.assertEqual(removed, 8)
         self.assertFalse(Role.objects.filter(organization=self.organization).exists())
@@ -636,10 +851,11 @@ class OrganizationProvisioningTests(TestCase):
             ),
             self.assertRaises(provisioning.RoleInstanceReferenced),
         ):
-            remove_organization_role_instances(
+            remove_provisioned_role_instances(
                 organization=self.organization,
-                keys=SYSTEM_ROLE_KEYS,
+                presets=SYSTEM_ROLE_PRESETS,
                 role_model=Role,
+                role_permission_model=RolePermission,
             )
         # Nothing was deleted because the check runs before the first delete.
         self.assertEqual(Role.objects.filter(organization=self.organization).count(), 8)
@@ -786,6 +1002,9 @@ class MigrationBehaviourTests(TransactionTestCase):
         state = ("access", "0004_seed_system_roles")
         historical = self._historical(state)
         Permission = historical.get_model("access", "Permission")
+        roles = import_module("apps.access.migrations.0004_seed_system_roles")
+        # Reverse order: the templates and their links go before the catalog.
+        roles.unseed_system_roles(historical, None)
         Permission.objects.create(
             code="custom.unrelated",
             description="Not part of the catalog",
@@ -796,6 +1015,46 @@ class MigrationBehaviourTests(TransactionTestCase):
         seed.unseed_permissions(historical, None)
         self.assertTrue(Permission.objects.filter(code="custom.unrelated").exists())
         self.assertEqual(Permission.objects.count(), 1)
+
+    def test_reverse_permission_seed_preserves_linked_catalog_rows(self):
+        """Reversing the catalog alone must never cascade tenant links away."""
+        self._migrate_to(("access", "0004_seed_system_roles"))
+        state = ("access", "0004_seed_system_roles")
+        historical = self._historical(state)
+        Permission = historical.get_model("access", "Permission")
+        RolePermission = historical.get_model("access", "RolePermission")
+        links_before = RolePermission.objects.count()
+        linked_codes = set(
+            RolePermission.objects.values_list("permission_id", flat=True)
+        )
+        self.assertGreater(links_before, 0)
+        # Two catalog codes are held by no preset, so they are not linked.
+        self.assertLess(len(linked_codes), len(PERMISSIONS))
+
+        seed = import_module("apps.access.migrations.0003_seed_permissions")
+        seed.unseed_permissions(historical, None)
+
+        # Every linked catalog row survives, and not one link was cascaded.
+        self.assertEqual(
+            set(Permission.objects.values_list("code", flat=True)), linked_codes
+        )
+        self.assertEqual(RolePermission.objects.count(), links_before)
+
+    def test_reverse_permission_seed_preserves_a_redefined_catalog_code(self):
+        self._migrate_to(("access", "0004_seed_system_roles"))
+        state = ("access", "0004_seed_system_roles")
+        historical = self._historical(state)
+        Permission = historical.get_model("access", "Permission")
+        roles = import_module("apps.access.migrations.0004_seed_system_roles")
+        roles.unseed_system_roles(historical, None)
+        Permission.objects.filter(code="team.view").update(
+            description="Locally redefined"
+        )
+        seed = import_module("apps.access.migrations.0003_seed_permissions")
+        seed.unseed_permissions(historical, None)
+        self.assertEqual(
+            set(Permission.objects.values_list("code", flat=True)), {"team.view"}
+        )
 
     def test_reverse_system_roles_keeps_unrelated_roles(self):
         self._migrate_to(("access", "0004_seed_system_roles"))
@@ -814,6 +1073,101 @@ class MigrationBehaviourTests(TransactionTestCase):
         self.assertEqual(
             set(Role.objects.values_list("key", flat=True)), {"custom_template"}
         )
+
+    def test_seed_system_roles_does_not_overwrite_a_preexisting_template(self):
+        self._migrate_to(("access", "0003_seed_permissions"))
+        state = ("access", "0003_seed_permissions")
+        historical = self._historical(state)
+        Role = historical.get_model("access", "Role")
+        RolePermission = historical.get_model("access", "RolePermission")
+
+        preexisting = Role.objects.create(
+            organization=None,
+            key="owner",
+            name="Tenant-owned definition",
+            description="Not the preset",
+            scope_type="organization",
+            is_system=True,
+        )
+        RolePermission.objects.create(
+            role=preexisting, permission_id="organization.view"
+        )
+
+        seed = import_module("apps.access.migrations.0004_seed_system_roles")
+        seed.seed_system_roles(historical, None)
+
+        kept = Role.objects.get(pk=preexisting.pk)
+        self.assertEqual(kept.name, "Tenant-owned definition")
+        self.assertEqual(
+            set(
+                RolePermission.objects.filter(role=kept).values_list(
+                    "permission_id", flat=True
+                )
+            ),
+            {"organization.view"},
+        )
+        # The seven it did create carry the full preset definition.
+        self.assertEqual(Role.objects.filter(organization__isnull=True).count(), 8)
+        observer = Role.objects.get(key="observer", organization__isnull=True)
+        self.assertEqual(observer.name, "Observer")
+        self.assertEqual(
+            set(
+                RolePermission.objects.filter(role=observer).values_list(
+                    "permission_id", flat=True
+                )
+            ),
+            set(EXPECTED_PRESETS["observer"][1]),
+        )
+
+    def test_reverse_system_roles_preserves_a_template_it_did_not_write(self):
+        self._migrate_to(("access", "0004_seed_system_roles"))
+        state = ("access", "0004_seed_system_roles")
+        historical = self._historical(state)
+        Role = historical.get_model("access", "Role")
+        RolePermission = historical.get_model("access", "RolePermission")
+
+        kept = Role.objects.get(key="team_member", organization__isnull=True)
+        Role.objects.filter(pk=kept.pk).update(name="Tenant-owned team role")
+
+        seed = import_module("apps.access.migrations.0004_seed_system_roles")
+        seed.unseed_system_roles(historical, None)
+
+        self.assertEqual(
+            set(Role.objects.values_list("key", flat=True)), {"team_member"}
+        )
+        self.assertTrue(RolePermission.objects.filter(role=kept).exists())
+
+    def test_reverse_provisioning_preserves_a_tenant_edited_instance(self):
+        owner = make_user("migration-edited@example.com")
+        organization = create_organization(name="Edited", description="", owner=owner)
+        edited = Role.objects.get(organization=organization, key="observer")
+        Role.objects.filter(pk=edited.pk).update(name="Client observer")
+
+        self._migrate_to(("access", "0004_seed_system_roles"))
+
+        self.assertTrue(Role.objects.filter(pk=edited.pk).exists())
+        self.assertEqual(Role.objects.filter(organization=organization).count(), 1)
+
+    def test_reverse_provisioning_preserves_a_custom_role_with_a_seeded_key(self):
+        owner = make_user("migration-custom-key@example.com")
+        organization = create_organization(
+            name="Custom key", description="", owner=owner
+        )
+        Role.objects.filter(organization=organization, key="team_member").delete()
+        custom = Role.objects.create(
+            organization=organization,
+            key="team_member",
+            name="Team member (tenant)",
+            description="Tenant-defined",
+            scope_type="team",
+            is_system=False,
+        )
+        RolePermission.objects.create(role=custom, permission_id="team.view")
+
+        self._migrate_to(("access", "0004_seed_system_roles"))
+
+        self.assertTrue(Role.objects.filter(pk=custom.pk).exists())
+        self.assertEqual(Role.objects.filter(organization=organization).count(), 1)
 
     # -- provisioning -------------------------------------------------------
     def test_reverse_provisioning_removes_only_instances(self):

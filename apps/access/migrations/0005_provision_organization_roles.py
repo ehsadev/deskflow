@@ -3,10 +3,10 @@
 
 from django.db import migrations
 
-from apps.access.presets import SYSTEM_ROLE_KEYS
+from apps.access.presets import SYSTEM_ROLE_PRESETS
 from apps.access.provisioning import (
     provision_organization_roles,
-    remove_organization_role_instances,
+    remove_provisioned_role_instances,
 )
 
 
@@ -31,16 +31,23 @@ def provision_for_existing_organizations(apps, schema_editor):
 def remove_provisioned_instances(apps, schema_editor):
     """Remove only the instances this migration created.
 
-    Refuses rather than cascading when an instance is referenced elsewhere.
+    An organization role whose key merely matches a seeded one is preserved:
+    removal requires the row to still equal the preset (``is_system=True``, the
+    same definition and the same permission rows), so a pre-existing or
+    tenant-edited role is never deleted. Each organization's instances are
+    checked for outside references before anything is deleted; a reference
+    refuses the rollback instead of cascading.
     """
     Organization = apps.get_model("organizations", "Organization")
     Role = apps.get_model("access", "Role")
+    RolePermission = apps.get_model("access", "RolePermission")
 
     for organization in Organization.objects.order_by("pk").iterator():
-        remove_organization_role_instances(
+        remove_provisioned_role_instances(
             organization=organization,
-            keys=SYSTEM_ROLE_KEYS,
+            presets=SYSTEM_ROLE_PRESETS,
             role_model=Role,
+            role_permission_model=RolePermission,
         )
 
 
