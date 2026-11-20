@@ -201,3 +201,18 @@ PERMISSIONS: Final[tuple[PermissionRecord, ...]] = (
 
 # Convenience lookup used by the seed migrations and by tests.
 PERMISSION_CODES: Final[tuple[str, ...]] = tuple(code for code, *_ in PERMISSIONS)
+
+#: The maximum permission set an external (client) membership may receive.
+#: It is exactly the seeded ``observer`` preset: the four ``*.view`` codes and
+#: nothing else (design §7.2, §9.3). A project role assigned to an external
+#: member must be a subset of this set, so ``project_lead``,
+#: ``project_contributor`` and any custom role that carries a write, publish or
+#: roster permission are refused (migration plan §5.3).
+EXTERNAL_PERMISSION_ALLOWLIST: Final[frozenset[str]] = frozenset(
+    {
+        "project.view",
+        "task.view",
+        "comment.view",
+        "activity.view",
+    }
+)

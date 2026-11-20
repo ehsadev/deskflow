@@ -17,11 +17,13 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.access.services import role_instance_for_key
 from apps.accounts.models import User
 from apps.activity.services import add_comment
 from apps.notifications.models import Notification
 from apps.organizations.models import Membership, Organization
-from apps.projects.models import Project, ProjectMembership, ProjectRole
+from apps.projects.models import Project
+from apps.projects.services import add_project_member
 from apps.tasks.models import Task
 from apps.tasks.services import (
     assign_task,
@@ -143,10 +145,14 @@ class ProjectViewSet(OrganizationScopedViewSet):
             project = serializer.save(
                 organization=self.get_organization(), created_by=self.request.user
             )
-            ProjectMembership.objects.create(
+            add_project_member(
                 project=project,
                 user=self.request.user,
-                role=ProjectRole.LEAD,
+                # A tenant-owned instance; a key is not assignable.
+                role=role_instance_for_key(
+                    organization=self.get_organization(), key="project_lead"
+                ),
+                actor=self.request.user,
             )
 
 

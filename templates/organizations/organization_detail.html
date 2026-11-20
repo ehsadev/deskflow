@@ -39,9 +39,9 @@
                 <form method="post" action="{% url 'organizations:update_member_role' organization.slug item.pk %}" class="actions">
                   {% csrf_token %}
                   <select name="role" class="input" style="width:auto">
-                    <option value="member" {% if item.role == "member" %}selected{% endif %}>Member</option>
-                    <option value="admin" {% if item.role == "admin" %}selected{% endif %}>Administrator</option>
-                    <option value="owner" {% if item.role == "owner" %}selected{% endif %}>Owner</option>
+                    <option value="member" {% if item.legacy_role == "member" %}selected{% endif %}>Member</option>
+                    <option value="admin" {% if item.legacy_role == "admin" %}selected{% endif %}>Administrator</option>
+                    <option value="owner" {% if item.legacy_role == "owner" %}selected{% endif %}>Owner</option>
                   </select>
                   <button type="submit" class="btn btn-sm">Save</button>
                 </form>

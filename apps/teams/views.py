@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from django.contrib import messages
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError
 from django.db.models import Count
 from django.http import HttpRequest, HttpResponse
@@ -12,7 +12,8 @@ from apps.organizations.permissions import organization_required, require_role
 from apps.organizations.roles import Role, role_at_least
 
 from .forms import TeamForm, TeamMemberForm, TeamMembershipRoleForm
-from .models import Team, TeamMembership, TeamRole
+from .models import Team, TeamMembership
+from .services import add_team_member, set_team_member_role
 
 
 def can_manage_team(request: HttpRequest, team: Team) -> bool:
@@ -28,7 +29,8 @@ def can_manage_team(request: HttpRequest, team: Team) -> bool:
     return TeamMembership.objects.filter(
         team=team,
         user=request.user,
-        role=TeamRole.MANAGER,
+        role__key="team_manager",
+        is_active=True,
     ).exists()
 
 
@@ -76,8 +78,22 @@ def _get_team(request: HttpRequest, pk) -> Team:
 
 @organization_required
 def team_detail(request: HttpRequest, pk) -> HttpResponse:
+    from apps.access.models import Role
+
     team = _get_team(request, pk)
-    memberships = team.memberships.select_related("user").order_by("user__email")
+    memberships = (
+        team.memberships.select_related("user", "role")
+        .filter(is_active=True)
+        .order_by("user__email")
+    )
+    role_options = [
+        (role.key, role.name)
+        for role in Role.objects.filter(
+            organization=request.organization,
+            scope_type="team",
+            is_active=True,
+        ).order_by("name")
+    ]
     return render(
         request,
         "teams/team_detail.html",
@@ -86,6 +102,7 @@ def team_detail(request: HttpRequest, pk) -> HttpResponse:
             "memberships": memberships,
             "member_form": TeamMemberForm(team=team),
             "can_manage": can_manage_team(request, team),
+            "role_options": role_options,
         },
     )
 
@@ -97,16 +114,15 @@ def team_add_member(request: HttpRequest, pk) -> HttpResponse:
     require_team_manager(request, team)
     form = TeamMemberForm(request.POST, team=team)
     if form.is_valid():
-        membership = TeamMembership(
-            team=team,
-            user=form.cleaned_data["user"],
-            role=form.cleaned_data["role"],
-        )
         try:
-            membership.full_clean()
-            membership.save()
-        except Exception as exc:  # ValidationError from clean()
-            messages.error(request, "; ".join(getattr(exc, "messages", [str(exc)])))
+            add_team_member(
+                team=team,
+                user=form.cleaned_data["user"],
+                role=form.cleaned_data["role"],
+                actor=request.user,
+            )
+        except ValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
         else:
             messages.success(request, "Team member added.")
     else:
@@ -120,10 +136,18 @@ def team_update_member(request: HttpRequest, pk, membership_id) -> HttpResponse:
     team = _get_team(request, pk)
     require_team_manager(request, team)
     membership = get_object_or_404(TeamMembership, pk=membership_id, team=team)
-    form = TeamMembershipRoleForm(request.POST, instance=membership)
+    form = TeamMembershipRoleForm(request.POST, team=team)
     if form.is_valid():
-        form.save()
-        messages.success(request, "Team role updated.")
+        try:
+            set_team_member_role(
+                membership=membership,
+                role=form.cleaned_data["role"],
+                actor=request.user,
+            )
+        except ValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+        else:
+            messages.success(request, "Team role updated.")
     else:
         messages.error(request, "Invalid team role.")
     return redirect("teams:detail", pk=team.pk)

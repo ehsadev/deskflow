@@ -13,9 +13,9 @@ from django.urls import reverse
 
 from apps.organizations.middleware import SESSION_KEY
 from apps.organizations.roles import Role
-from apps.teams.models import Team, TeamMembership, TeamRole
+from apps.teams.models import Team, TeamMembership
 
-from .factories import add_member, make_org, make_user
+from .factories import add_member, add_team_member, make_org, make_user
 
 
 class TeamManagementTestCase(TestCase):
@@ -41,9 +41,7 @@ class TeamManagementTestCase(TestCase):
         self.other_team = Team.objects.create(
             organization=self.organization, name="Support", created_by=self.owner
         )
-        TeamMembership.objects.create(
-            team=self.team, user=self.manager, role=TeamRole.MANAGER
-        )
+        add_team_member(self.team, self.manager, role="team_manager")
 
     def login(self, user, organization=None):
         self.client.force_login(user)
@@ -63,20 +61,18 @@ class TeamManagerEndpointTests(TeamManagementTestCase):
         self.login(self.manager)
 
         response = self.client.post(
-            self.add_url(), {"user": str(self.candidate.pk), "role": TeamRole.MEMBER}
+            self.add_url(), {"user": str(self.candidate.pk), "role": "team_member"}
         )
 
         self.assertEqual(response.status_code, 302)
         self.assertTrue(
             TeamMembership.objects.filter(
-                team=self.team, user=self.candidate, role=TeamRole.MEMBER
+                team=self.team, user=self.candidate, role__key="team_member"
             ).exists()
         )
 
     def test_team_manager_can_change_a_role_in_their_own_team(self):
-        created = TeamMembership.objects.create(
-            team=self.team, user=self.candidate, role=TeamRole.MEMBER
-        )
+        created = add_team_member(self.team, self.candidate)
         self.login(self.manager)
 
         response = self.client.post(
@@ -84,17 +80,15 @@ class TeamManagerEndpointTests(TeamManagementTestCase):
                 "teams:update_member",
                 kwargs={"pk": self.team.pk, "membership_id": created.pk},
             ),
-            {"role": TeamRole.MANAGER},
+            {"role": "team_manager"},
         )
 
         self.assertEqual(response.status_code, 302)
         created.refresh_from_db()
-        self.assertEqual(created.role, TeamRole.MANAGER)
+        self.assertEqual(created.role.key, "team_manager")
 
     def test_team_manager_can_remove_a_member_from_their_own_team(self):
-        created = TeamMembership.objects.create(
-            team=self.team, user=self.candidate, role=TeamRole.MEMBER
-        )
+        created = add_team_member(self.team, self.candidate)
         self.login(self.manager)
 
         response = self.client.post(
@@ -112,7 +106,7 @@ class TeamManagerEndpointTests(TeamManagementTestCase):
 
         response = self.client.post(
             self.add_url(self.other_team),
-            {"user": str(self.candidate.pk), "role": TeamRole.MEMBER},
+            {"user": str(self.candidate.pk), "role": "team_member"},
         )
 
         self.assertEqual(response.status_code, 403)
@@ -122,7 +116,7 @@ class TeamManagerEndpointTests(TeamManagementTestCase):
         self.login(self.member)
 
         response = self.client.post(
-            self.add_url(), {"user": str(self.candidate.pk), "role": TeamRole.MEMBER}
+            self.add_url(), {"user": str(self.candidate.pk), "role": "team_member"}
         )
 
         self.assertEqual(response.status_code, 403)
@@ -135,7 +129,7 @@ class TeamManagerEndpointTests(TeamManagementTestCase):
 
         response = self.client.post(
             self.add_url(self.other_team),
-            {"user": str(self.candidate.pk), "role": TeamRole.MEMBER},
+            {"user": str(self.candidate.pk), "role": "team_member"},
         )
 
         self.assertEqual(response.status_code, 302)
@@ -164,7 +158,7 @@ class TeamManagementIsolationTests(TeamManagementTestCase):
 
         response = self.client.post(
             self.add_url(),
-            {"user": str(outsider.pk), "role": TeamRole.MEMBER},
+            {"user": str(outsider.pk), "role": "team_member"},
         )
 
         self.assertEqual(response.status_code, 404)
@@ -176,14 +170,12 @@ class TeamManagementIsolationTests(TeamManagementTestCase):
             organization=other_org, name="Elsewhere", created_by=outsider
         )
         # Same user is a team manager in their own organization only.
-        TeamMembership.objects.create(
-            team=outsider_team, user=outsider, role=TeamRole.MANAGER
-        )
+        add_team_member(outsider_team, outsider, role="team_manager")
         self.login(outsider, other_org)
 
         response = self.client.post(
             self.add_url(),
-            {"user": str(outsider.pk), "role": TeamRole.MEMBER},
+            {"user": str(outsider.pk), "role": "team_member"},
         )
 
         self.assertEqual(response.status_code, 404)

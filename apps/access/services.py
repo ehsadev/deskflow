@@ -16,17 +16,34 @@ and shared by every later write and read path:
     Read-time form. The same rule as a boolean: it never raises, so a role that
     fails simply grants nothing.
 
-The authorization resolver, ``require_grantable`` and the grant helpers belong
-to later phases and are deliberately absent.
+Phase 3 adds the two predicates the membership services need and nothing more:
+
+``organization_permission_codes(*, user, organization)``
+    The permission codes an actor currently holds at organization scope, read
+    from their active internal membership and its organization role. Fail-closed:
+    no membership, an inactive or external membership, no role, or a deactivated
+    role all yield the empty set.
+
+``require_permission(actor, code, *, organization)``
+    ``organization.manage_members`` and its siblings. Raises ``PermissionDenied``.
+
+``require_grantable(actor, role, *, organization)``
+    Design §7.4 rule 3: every permission in the role must already be in the
+    actor's organization permission set. Never inspects the role's ``key``,
+    ``name``, ``is_system`` or a rank.
+
+The authorization resolver, the read-time ``can()`` predicate and the query
+policies belong to Phase 6 and remain absent.
 """
 
 from __future__ import annotations
 
 from typing import Any, Final
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connections, router
 
+from .catalog import EXTERNAL_PERMISSION_ALLOWLIST
 from .models import REACH, Role, RolePermission
 from .provisioning import provision_organization_roles as _provision
 
@@ -190,3 +207,132 @@ def provision_organization_roles(*, organization) -> list[Role]:
         role_model=Role,
         role_permission_model=RolePermission,
     )
+
+
+#: Fixed refusal code for a grant the actor's own permission set cannot cover.
+GRANT_NOT_PERMITTED: Final = "grant_not_permitted"
+
+
+def role_instance_for_key(*, organization: Any, key: str | None) -> Role | None:
+    """Resolve an organization-owned role instance by its key, or ``None``.
+
+    Tenant-scoped and template-free by construction: the filter names a concrete
+    organization, so a global System Role template can never be returned. The
+    caller still passes the result through :func:`resolve_assignable_role`, which
+    repeats every check and locks the row.
+    """
+    if organization is None or organization.pk is None or not key:
+        return None
+    return Role.objects.filter(organization_id=organization.pk, key=key).first()
+
+
+def permission_codes_for_role(role: Role | None) -> frozenset[str]:
+    """The permission codes a role grants, or the empty set."""
+    if role is None or role.pk is None:
+        return frozenset()
+    return frozenset(
+        RolePermission.objects.filter(role_id=role.pk).values_list(
+            "permission_id", flat=True
+        )
+    )
+
+
+def organization_permission_codes(*, user: Any, organization: Any) -> frozenset[str]:
+    """Codes ``user`` holds at organization scope, fail-closed.
+
+    Reads the active internal membership and its organization role. An inactive
+    organization, an inactive or external membership, a membership with no role
+    (the shape a conversion leaves behind) and a deactivated role all grant
+    nothing. No role rank or key is consulted.
+    """
+    from apps.organizations.models import Membership
+
+    if user is None or not getattr(user, "is_authenticated", False):
+        return frozenset()
+    if organization is None or organization.pk is None:
+        return frozenset()
+    if not getattr(organization, "is_active", True):
+        return frozenset()
+    membership = (
+        Membership.objects.filter(
+            user=user,
+            organization_id=organization.pk,
+            is_active=True,
+            membership_type="internal",
+        )
+        .select_related("organization_role")
+        .first()
+    )
+    if membership is None:
+        return frozenset()
+    role = membership.organization_role
+    if role is None or not role.is_active:
+        return frozenset()
+    if role.organization_id != organization.pk or role.scope_type != "organization":
+        return frozenset()
+    return permission_codes_for_role(role)
+
+
+def _active_internal_membership(*, user: Any, organization: Any):
+    """The actor's active internal membership in ``organization``, or ``None``."""
+    from apps.organizations.models import Membership
+
+    if user is None or not getattr(user, "is_authenticated", False):
+        return None
+    if organization is None or organization.pk is None:
+        return None
+    return Membership.objects.filter(
+        user=user,
+        organization_id=organization.pk,
+        is_active=True,
+        membership_type="internal",
+    ).first()
+
+
+def require_permission(actor: Any, code: str, *, organization: Any):
+    """Require ``code`` in ``organization``; raise ``PermissionDenied`` otherwise.
+
+    Returns the actor's membership for chaining. An external member can never
+    pass, because an external membership holds no organization role at all.
+    """
+    membership = _active_internal_membership(user=actor, organization=organization)
+    if membership is None:
+        raise PermissionDenied("You are not an active member of this organization.")
+    if not getattr(organization, "is_active", True):
+        raise PermissionDenied("This organization is inactive.")
+    if code not in organization_permission_codes(user=actor, organization=organization):
+        raise PermissionDenied("Your role does not allow this action.")
+    return membership
+
+
+def require_grantable(actor: Any, role: Any, *, organization: Any) -> Role:
+    """Return ``role`` if ``actor`` may hand it out, else raise.
+
+    The role first passes :func:`resolve_assignable_role` (resolves, not a
+    template, same tenant, organization scope, active) and then design §7.4
+    rule 3: every permission in it must already be one the actor holds at
+    organization scope. Nothing here reads the role's key, name, ``is_system``
+    or a rank, so a custom clone of a seeded role is granting-equivalent.
+
+    Must be called inside the transaction that writes the grant, exactly like
+    :func:`resolve_assignable_role`.
+    """
+    resolved = resolve_assignable_role(
+        role, organization=organization, scope_type="organization"
+    )
+    actor_codes = organization_permission_codes(user=actor, organization=organization)
+    if not permission_codes_for_role(resolved) <= actor_codes:
+        raise ValidationError(
+            "You cannot grant a role that reaches beyond your own permissions.",
+            code=GRANT_NOT_PERMITTED,
+        )
+    return resolved
+
+
+def external_permission_allowlist() -> frozenset[str]:
+    """The maximum permission set an external membership may hold.
+
+    Phase 3 ships the constant; the resolver's read-time use of it arrives with
+    Phase 6 enforcement.
+    """
+    return EXTERNAL_PERMISSION_ALLOWLIST

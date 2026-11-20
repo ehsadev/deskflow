@@ -42,14 +42,24 @@ class ProjectForm(forms.ModelForm):
 
 
 class ProjectMemberForm(forms.Form):
+    """Add one person to a project with one of the tenant's project roles.
+
+    The choices are the project's organization's own role instances, so a global
+    template or another tenant's role is not even offerable; the submitted value
+    is the role key, which the service re-resolves and validates inside its
+    transaction.
+    """
+
     user = forms.ModelChoiceField(queryset=None)
-    role = forms.ChoiceField(
-        choices=[("member", "Member"), ("lead", "Lead")],
-        initial="member",
+    role = forms.ModelChoiceField(
+        queryset=None,
+        to_field_name="key",
+        initial="project_contributor",
         widget=forms.Select(attrs={"class": "input"}),
     )
 
     def __init__(self, *args, project, **kwargs):
+        from apps.access.models import Role
         from apps.accounts.models import User
 
         self.project = project
@@ -59,3 +69,8 @@ class ProjectMemberForm(forms.Form):
             memberships__is_active=True,
         ).exclude(project_memberships__project=project)
         self.fields["user"].widget.attrs["class"] = "input"
+        self.fields["role"].queryset = Role.objects.filter(
+            organization=project.organization,
+            scope_type="project",
+            is_active=True,
+        ).order_by("name")

@@ -4,7 +4,7 @@ import threading
 
 from django.core.exceptions import ValidationError
 from django.db import connection
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
@@ -18,6 +18,7 @@ from apps.organizations.services import (
 )
 
 from .factories import add_member, make_org, make_user
+from .testbase import SerializedRollbackTestCase
 
 
 class RoleTests(TestCase):
@@ -267,7 +268,7 @@ class InvitationTests(TestCase):
         self.assertEqual(response.status_code, 403)
 
 
-class InvitationConcurrencyTests(TransactionTestCase):
+class InvitationConcurrencyTests(SerializedRollbackTestCase):
     """Two simultaneous invites must not create two live invitations."""
 
     def test_concurrent_invitations_leave_exactly_one_live_invitation(self):

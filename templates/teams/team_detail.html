@@ -27,8 +27,9 @@
                 <form method="post" action="{% url 'teams:update_member' team.pk item.pk %}" class="actions">
                   {% csrf_token %}
                   <select name="role" class="input" style="width:auto">
-                    <option value="member" {% if item.role == "member" %}selected{% endif %}>Member</option>
-                    <option value="manager" {% if item.role == "manager" %}selected{% endif %}>Manager</option>
+                    {% for value, label in role_options %}
+                      <option value="{{ value }}" {% if item.role.key == value %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
                   </select>
                   <button type="submit" class="btn btn-sm">Save</button>
                 </form>

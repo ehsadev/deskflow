@@ -3,7 +3,7 @@
 > **Single source of truth.** If this file and any other document disagree, this
 > file is correct. Update it at the end of every phase.
 
-**Last updated:** 2026-11-16
+**Last updated:** 2026-11-20
 **Version:** 0.1.0
 **Current phase:** 00–17, 19 and 20 complete; 18 has every application-level item
 complete with deployment verification still outstanding (see `ROADMAP.md`)
@@ -28,7 +28,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **498 tests, OK** in 470.822 s (PostgreSQL 17) |
+| Test suite | `manage.py test tests` | **742 tests, OK** in 1,073.787 s (PostgreSQL 17) |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
@@ -39,6 +39,7 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | Production static | `manage.py collectstatic --noinput`; production `Client` | 161 files copied/post-processed; homepage references hashed `app.<hash>.css` and `home.<hash>.css`; HSTS header present |
 | Health endpoints | `Client` requests | `/healthz/live/` 200 without DB access; `/healthz/` 200 with DB; both `Cache-Control: no-store` |
 | Backup/restore rehearsal | `scripts/backup_db.sh`; restore into disposable PostgreSQL 17 DB | 133,978-byte dump verified with `pg_restore --list`; restore about 1 s; migrations/check clean; counts matched; health/homepage 200; rehearsal DB and dump removed |
+| Access-control phase 3 rehearsal | `pg_dump`, restore into `deskflow_phase3_rehearsal`, `migrate` forward / reverse / forward | 121,054-byte dump verified with `pg_restore --list`; 26 → 39 → 33 → 39 applied migrations; role keys, `is_active` and Role-instance counts matched at every step; the primary database still reports 26 applied migrations and unchanged row counts |
 | ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
 
 ## Technology actually in use
@@ -174,6 +175,30 @@ aggregates, task/ticket/notification-delivery reports with filters and
 pagination, and five internal help pages. All are read-only (`GET` only), and
 query counts are asserted exactly at two data volumes.
 
+### Access control migration (phases 1–3) — `TESTED`
+`apps/access` carries the permission catalog, eight system Role templates and one
+provisioned Role instance per organization. Phase 3 adds
+`Membership.membership_type`, `Membership.organization_role` and the
+`ProjectMembership`/`TeamMembership` role foreign keys; `legacy_role` and the
+legacy string columns stay in place as compatibility columns
+(`apps/organizations/services.py`, `apps/projects/services.py`,
+`apps/teams/services.py`).
+
+Removing a member, or converting them to `external`, revokes their project and
+team assignments (`is_active=False`) instead of deleting them, and
+`convert_membership_type` writes a `MembershipTransition` audit row in the same
+transaction; it is the only writer of an existing membership's type. Accepting an
+invitation re-authorizes against the persisted inviter, and the session's
+`authorization_versions` entry is registered only inside the membership
+transaction and assigned after commit.
+
+The external-membership gate ships closed: `EXTERNAL_MEMBERSHIP_ROLLOUT` accepts
+only `"enabled"`, and even then `apps.notifications.audience`'
+`NOTIFICATION_CONTRACT_VERSION` must equal 1. Phases 4–8 of
+`ACCESS_CONTROL_MIGRATION_PLAN.md` (task team, visibility and publication,
+resolver enforcement, cleanup) are not implemented, and the middleware does not
+compare `authorization_version` yet.
+
 ## Partially implemented
 
 | Feature | State | What is missing |
@@ -184,6 +209,9 @@ query counts are asserted exactly at two data volumes.
 
 ## Missing / not started
 
+- Access control migration phases 4–8: `Task.team`, visibility and publication
+  columns, the resolver enforcement switch, and dropping the compatibility
+  columns.
 - Token/JWT API authentication.
 - OpenAPI schema generation.
 - Load testing and timing measurement.

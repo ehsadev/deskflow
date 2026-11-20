@@ -14,7 +14,7 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.loader import MigrationLoader
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase
 
 from apps.access.catalog import PERMISSION_CODES, PERMISSIONS
 from apps.access.models import Permission, Role, RolePermission
@@ -40,6 +40,7 @@ from apps.organizations.models import Organization
 from apps.organizations.services import create_organization
 
 from .factories import make_org, make_user
+from .testbase import SerializedRollbackTestCase
 
 # --- Expected presets, transcribed from design §7.1–7.3 ----------------------
 # Kept literal on purpose: the assertion must fail if presets.py drifts from the
@@ -650,7 +651,7 @@ class RoleAssignabilityTests(TestCase):
         )
 
 
-class RoleAssignmentLockingTests(TransactionTestCase):
+class RoleAssignmentLockingTests(SerializedRollbackTestCase):
     """Design §5.2: the write form locks its row inside a caller transaction.
 
     ``TransactionTestCase`` is required here: ``TestCase`` wraps every test in an
@@ -695,11 +696,10 @@ class RoleAssignmentLockingTests(TransactionTestCase):
         role = self.role("project_lead")
         Role.objects.filter(pk=role.pk).update(is_active=False)
         self.assertTrue(role.is_active)  # the in-memory row is stale
-        with self.assertRaises(ValidationError) as caught:
-            with transaction.atomic():
-                resolve_assignable_role(
-                    role, organization=self.organization, scope_type="project"
-                )
+        with self.assertRaises(ValidationError) as caught, transaction.atomic():
+            resolve_assignable_role(
+                role, organization=self.organization, scope_type="project"
+            )
         self.assertEqual(caught.exception.error_list[0].code, INACTIVE_ROLE)
 
     def test_the_read_form_is_lock_free_outside_a_transaction(self):
@@ -890,23 +890,57 @@ class OrganizationProvisioningTests(TestCase):
         self.assertEqual(RolePermission.objects.count(), links_before)
 
     def test_reverse_provisioning_removes_only_this_organizations_instances(self):
+        from apps.access.provisioning import provision_organization_roles
+
         other_owner = make_user("provision-other@example.com")
         other = make_org("Untouched", other_owner)
+        # An organization with no membership: from Phase 3 a role referenced by
+        # a membership is protected, so the removable set is one nobody holds.
+        empty = Organization.objects.create(name="No members")
+        provision_organization_roles(
+            organization=empty,
+            role_model=Role,
+            role_permission_model=RolePermission,
+        )
         removed = remove_provisioned_role_instances(
-            organization=self.organization,
+            organization=empty,
             presets=SYSTEM_ROLE_PRESETS,
             role_model=Role,
             role_permission_model=RolePermission,
         )
         self.assertEqual(removed, 8)
-        self.assertFalse(Role.objects.filter(organization=self.organization).exists())
+        self.assertFalse(Role.objects.filter(organization=empty).exists())
         self.assertEqual(Role.objects.filter(organization=other).count(), 8)
+        self.assertEqual(Role.objects.filter(organization=self.organization).count(), 8)
         self.assertEqual(Role.objects.templates().count(), 8)
 
+    def test_reverse_provisioning_refuses_a_role_a_membership_holds(self):
+        """Phase 3: the membership FK is PROTECT, so the reverse refuses."""
+        from apps.access import provisioning
+
+        with self.assertRaises(provisioning.RoleInstanceReferenced):
+            remove_provisioned_role_instances(
+                organization=self.organization,
+                presets=SYSTEM_ROLE_PRESETS,
+                role_model=Role,
+                role_permission_model=RolePermission,
+            )
+        # Nothing was deleted: the check runs before the first delete.
+        self.assertEqual(Role.objects.filter(organization=self.organization).count(), 8)
+
     def test_a_roles_own_permission_links_do_not_count_as_references(self):
+        """Only other tables' references count; the role's own links never do.
+
+        From Phase 3 the organization membership is such a reference, so the
+        role is no longer removable — the count is exactly the membership, with
+        no ``access.RolePermission`` entry in it.
+        """
         role = Role.objects.get(organization=self.organization, key="owner")
         self.assertGreater(RolePermission.objects.filter(role=role).count(), 0)
-        self.assertEqual(related_reference_counts(role), {})
+        self.assertEqual(
+            related_reference_counts(role),
+            {"organizations.Membership.organization_role": 1},
+        )
 
     def test_reverse_provisioning_fails_safely_when_an_instance_is_referenced(self):
         from unittest.mock import patch
@@ -1010,7 +1044,7 @@ class MigrationGraphTests(TestCase):
         self.assertIn(("organizations", "0001_initial"), stage_c.dependencies)
 
 
-class MigrationBehaviourTests(TransactionTestCase):
+class MigrationBehaviourTests(SerializedRollbackTestCase):
     """Runs the access migrations forwards and backwards on PostgreSQL.
 
     The schema is restored to the newest graph in ``tearDown`` so the rest of
@@ -1033,6 +1067,42 @@ class MigrationBehaviourTests(TransactionTestCase):
         executor = MigrationExecutor(connection)
         executor.loader.build_graph()
         executor.migrate(executor.loader.graph.leaf_nodes())
+
+    def _unwind_phase3(self):
+        """Reverse the Phase 3 migrations that reference ``access.Role`` first.
+
+        Phase 3 makes ``migrate access …`` impossible on its own: the membership
+        and assignment FKs are ``PROTECT``, so the documented rollback order
+        (migration plan §5.9) is organizations/projects/teams back to their
+        pre-Phase-3 state, then access. This helper is what those tests use.
+        """
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(
+            [
+                ("teams", "0001_initial"),
+                ("projects", "0001_initial"),
+                ("organizations", "0001_initial"),
+            ]
+        )
+
+    def _provisioned_organization(self, name):
+        """An organization with its role instances and **no membership**.
+
+        Phase 3 protects every role a membership holds, and removal is
+        all-or-nothing for the organization, so an organization created through
+        ``create_organization`` can never have its instances removed. These
+        reverse-provisioning tests use a tenant with no members on purpose.
+        """
+        from apps.access.provisioning import provision_organization_roles
+
+        organization = Organization.objects.create(name=name)
+        provision_organization_roles(
+            organization=organization,
+            role_model=Role,
+            role_permission_model=RolePermission,
+        )
+        return organization
 
     def _historical(self, node):
         loader = MigrationLoader(connection)
@@ -1208,21 +1278,26 @@ class MigrationBehaviourTests(TransactionTestCase):
         self.assertTrue(RolePermission.objects.filter(role=kept).exists())
 
     def test_reverse_provisioning_preserves_a_tenant_edited_instance(self):
-        owner = make_user("migration-edited@example.com")
-        organization = create_organization(name="Edited", description="", owner=owner)
+        organization = self._provisioned_organization("Edited")
         edited = Role.objects.get(organization=organization, key="observer")
         Role.objects.filter(pk=edited.pk).update(name="Client observer")
 
-        self._migrate_to(("access", "0004_seed_system_roles"))
+        # The reverse function itself, not a schema rollback: the owner's
+        # membership references its role, so `migrate access` alone cannot run
+        # after Phase 3 (the documented §5.9 order handles that elsewhere).
+        removed = remove_provisioned_role_instances(
+            organization=organization,
+            presets=SYSTEM_ROLE_PRESETS,
+            role_model=Role,
+            role_permission_model=RolePermission,
+        )
 
+        self.assertEqual(removed, 7)
         self.assertTrue(Role.objects.filter(pk=edited.pk).exists())
         self.assertEqual(Role.objects.filter(organization=organization).count(), 1)
 
     def test_reverse_provisioning_preserves_a_custom_role_with_a_seeded_key(self):
-        owner = make_user("migration-custom-key@example.com")
-        organization = create_organization(
-            name="Custom key", description="", owner=owner
-        )
+        organization = self._provisioned_organization("Custom key")
         Role.objects.filter(organization=organization, key="team_member").delete()
         custom = Role.objects.create(
             organization=organization,
@@ -1234,17 +1309,20 @@ class MigrationBehaviourTests(TransactionTestCase):
         )
         RolePermission.objects.create(role=custom, permission_id="team.view")
 
-        self._migrate_to(("access", "0004_seed_system_roles"))
+        removed = remove_provisioned_role_instances(
+            organization=organization,
+            presets=SYSTEM_ROLE_PRESETS,
+            role_model=Role,
+            role_permission_model=RolePermission,
+        )
 
+        self.assertEqual(removed, 7)
         self.assertTrue(Role.objects.filter(pk=custom.pk).exists())
         self.assertEqual(Role.objects.filter(organization=organization).count(), 1)
 
     def test_reverse_provisioning_preserves_a_deactivated_instance(self):
         """Deactivation is a tenant edit, so the instance is no longer ours."""
-        owner = make_user("migration-inactive-instance@example.com")
-        organization = create_organization(
-            name="Inactive instance", description="", owner=owner
-        )
+        organization = self._provisioned_organization("Inactive instance")
         preset = next(p for p in SYSTEM_ROLE_PRESETS if p.key == "team_member")
         instance = Role.objects.get(organization=organization, key=preset.key)
         links_before = set(
@@ -1255,7 +1333,13 @@ class MigrationBehaviourTests(TransactionTestCase):
         self.assertEqual(links_before, set(preset.permission_codes))
         Role.objects.filter(pk=instance.pk).update(is_active=False)
 
-        self._migrate_to(("access", "0004_seed_system_roles"))
+        removed = remove_provisioned_role_instances(
+            organization=organization,
+            presets=SYSTEM_ROLE_PRESETS,
+            role_model=Role,
+            role_permission_model=RolePermission,
+        )
+        self.assertEqual(removed, 7)
 
         kept = Role.objects.get(pk=instance.pk)
         self.assertFalse(kept.is_active)
@@ -1315,6 +1399,8 @@ class MigrationBehaviourTests(TransactionTestCase):
         organization = create_organization(name="Migrated", description="", owner=owner)
         self.assertEqual(Role.objects.filter(organization=organization).count(), 8)
 
+        # Phase 3 FKs are PROTECT, so the dependent apps come back first.
+        self._unwind_phase3()
         self._migrate_to(("access", "0004_seed_system_roles"))
 
         self.assertFalse(Role.objects.filter(organization=organization).exists())
@@ -1325,7 +1411,15 @@ class MigrationBehaviourTests(TransactionTestCase):
         )
 
     def test_reverse_provisioning_fails_safely_when_an_instance_is_referenced(self):
-        from unittest.mock import patch
+        """Real reference, no patch: the organization owner holds its role.
+
+        At this point in the graph the historical ``access`` state predates
+        ``organizations/0002``, so ``related_reference_counts`` cannot see the
+        membership relation and PostgreSQL's ``PROTECT`` constraint is what
+        refuses the delete. Either way the reverse fails closed and the applied
+        state is unchanged; the important property is that nothing is deleted.
+        """
+        from django.db import IntegrityError
 
         from apps.access import provisioning
 
@@ -1334,14 +1428,7 @@ class MigrationBehaviourTests(TransactionTestCase):
             name="Referenced", description="", owner=owner
         )
 
-        with (
-            patch.object(
-                provisioning,
-                "related_reference_counts",
-                return_value={"membership.organization_role": 1},
-            ),
-            self.assertRaises(provisioning.RoleInstanceReferenced),
-        ):
+        with self.assertRaises((provisioning.RoleInstanceReferenced, IntegrityError)):
             self._migrate_to(("access", "0004_seed_system_roles"))
 
         self.assertEqual(Role.objects.filter(organization=organization).count(), 8)
@@ -1352,6 +1439,7 @@ class MigrationBehaviourTests(TransactionTestCase):
         """Reversing to stage A drops the FK without deleting organizations."""
         owner = make_user("migration-stage-a@example.com")
         organization = create_organization(name="Stage A", description="", owner=owner)
+        self._unwind_phase3()
         self._migrate_to(("access", "0001_initial"))
         self.assertNotIn(("access", "0002_role_organization"), self._applied())
         self.assertTrue(Organization.objects.filter(pk=organization.pk).exists())

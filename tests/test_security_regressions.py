@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from django.core.exceptions import ValidationError
 from django.db import connections
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
@@ -21,6 +21,7 @@ from apps.projects.models import Project
 from apps.teams.models import Team
 
 from .factories import add_member, make_org, make_project, make_task, make_user
+from .testbase import SerializedRollbackTestCase
 
 
 class UnverifiedMembershipTests(TestCase):
@@ -185,7 +186,7 @@ class UnverifiedMembershipTests(TestCase):
         )
 
 
-class ConcurrentInvitationAcceptanceTests(TransactionTestCase):
+class ConcurrentInvitationAcceptanceTests(SerializedRollbackTestCase):
     """Concurrent acceptance consumes the invitation exactly once."""
 
     def test_two_acceptances_create_one_membership(self):
@@ -485,7 +486,9 @@ class OrganizationCreationInvariantTests(TestCase):
             create_organization(name="Shadow", description="", owner=user)
 
         self.assertFalse(Organization.objects.filter(name="Shadow").exists())
-        self.assertFalse(Membership.objects.filter(user=user, role=Role.OWNER).exists())
+        self.assertFalse(
+            Membership.objects.filter(user=user, legacy_role=Role.OWNER).exists()
+        )
 
     def test_verified_owner_still_creates_an_organization(self):
         user = make_user("verified@example.com")
@@ -494,7 +497,10 @@ class OrganizationCreationInvariantTests(TestCase):
 
         self.assertTrue(
             Membership.objects.filter(
-                organization=organization, user=user, role=Role.OWNER, is_active=True
+                organization=organization,
+                user=user,
+                legacy_role=Role.OWNER,
+                is_active=True,
             ).exists()
         )
 

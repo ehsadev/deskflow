@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 from django.contrib import messages
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Count, Q
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
+from apps.access.services import role_instance_for_key
 from apps.organizations.permissions import organization_required, require_role
 from apps.organizations.roles import Role
 
 from .forms import ProjectForm, ProjectMemberForm
-from .models import Project, ProjectMembership, ProjectStatus
+from .models import Project, ProjectStatus
+from .services import add_project_member
 
 
 @organization_required
@@ -55,8 +58,15 @@ def project_create(request: HttpRequest) -> HttpResponse:
                 project.organization = request.organization
                 project.created_by = request.user
                 project.save()
-                ProjectMembership.objects.create(
-                    project=project, user=request.user, role="lead"
+                add_project_member(
+                    project=project,
+                    user=request.user,
+                    # The service takes a tenant-owned Role instance, never a key:
+                    # only the instance is assignable (migration plan §5.1).
+                    role=role_instance_for_key(
+                        organization=request.organization, key="project_lead"
+                    ),
+                    actor=request.user,
                 )
             messages.success(request, f"Project “{project.name}” created.")
             return redirect("projects:detail", pk=project.pk)
@@ -115,12 +125,17 @@ def project_add_member(request: HttpRequest, pk) -> HttpResponse:
     project = _get_project(request, pk)
     form = ProjectMemberForm(request.POST, project=project)
     if form.is_valid():
-        ProjectMembership.objects.get_or_create(
-            project=project,
-            user=form.cleaned_data["user"],
-            defaults={"role": form.cleaned_data["role"]},
-        )
-        messages.success(request, "Project member added.")
+        try:
+            add_project_member(
+                project=project,
+                user=form.cleaned_data["user"],
+                role=form.cleaned_data["role"],
+                actor=request.user,
+            )
+        except ValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+        else:
+            messages.success(request, "Project member added.")
     else:
-        messages.error(request, "Choose a valid organization member.")
+        messages.error(request, "Choose a valid organization member and role.")
     return redirect("projects:detail", pk=project.pk)

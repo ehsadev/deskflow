@@ -4,6 +4,7 @@ from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.urls import reverse
 
+from apps.access.services import role_instance_for_key
 from apps.organizations.middleware import SESSION_KEY
 from apps.organizations.roles import Role
 from apps.projects.models import Project
@@ -24,7 +25,13 @@ class TeamMembershipTests(TestCase):
         member = make_user("member@example.com")
         add_member(self.organization, member)
 
-        membership = TeamMembership(team=self.team, user=member)
+        membership = TeamMembership(
+            team=self.team,
+            user=member,
+            role=role_instance_for_key(
+                organization=self.organization, key="team_member"
+            ),
+        )
         membership.full_clean()
         membership.save()
         self.assertTrue(
@@ -33,7 +40,13 @@ class TeamMembershipTests(TestCase):
 
     def test_outsider_cannot_join_team(self):
         outsider = make_user("outsider@example.com")
-        membership = TeamMembership(team=self.team, user=outsider)
+        membership = TeamMembership(
+            team=self.team,
+            user=outsider,
+            role=role_instance_for_key(
+                organization=self.organization, key="team_member"
+            ),
+        )
         with self.assertRaises(ValidationError):
             membership.full_clean()
 

@@ -1212,6 +1212,77 @@ pass.
 closed and no longer needed. If `legacy_role` were dropped, recovery is a
 restore, not a reverse migration.
 
+### 5.10 Implementation record (Phase 3)
+
+Status: `COMPLETE` for §5.1–§5.9. Phases 4–8 are untouched: no `Task.team`, no
+visibility or publication columns, no resolver switch, no legacy column dropped,
+`EXTERNAL_MEMBERSHIP_ROLLOUT` still reads `"disabled"`, and no Phase 7
+notification suppression was written. The middleware does not compare
+`authorization_version` yet; only the write-side session contract exists.
+
+**Migrations.**
+
+| Migration | Shape |
+|---|---|
+| `organizations/0002_membership_organization_role_expand` | adds `membership_type`, `organization_role` (FK, `PROTECT`), `authorization_version`; makes `role`/`legacy_role` nullable; adds `membership_role_matches_type` |
+| `organizations/0003_backfill_membership_role` | maps `owner`/`admin`/`member` to the tenant's own instance, sets `membership_type="internal"`, asserts zero templates and zero unresolved rows |
+| `organizations/0004_organization_role_enforce` | keeps the invariant enforced while the columns stay nullable |
+| `projects/0004_membership_role_fk` | `role` FK plus `is_active`; reverse restores `lead`/`member` |
+| `teams/0002_membership_role_fk` | `role` FK plus `is_active`; reverse restores `manager`/`member` |
+
+Every mapping table is closed: an unrecognised legacy value raises
+`BackfillError` naming the table, row and value, and nothing is defaulted.
+
+**Rehearsal on a disposable clone (the primary database was never migrated).**
+`pg_dump -Fc` of the primary (121,054 bytes, verified with `pg_restore --list`)
+restored into `deskflow_phase3_rehearsal`. Forward: 26 → 39 applied migrations;
+`owner` → the `owner` instance, project `lead` → `project_lead`, team `manager`
+→ `team_manager`; 8 organization instances and 8 templates; every membership
+`internal` with `authorization_version = 0` and no transitions. Reverse (`teams
+0001`, `projects 0003`, `organizations 0001`, `access 0004`): the legacy strings
+are back (`owner`, `lead`, `manager`), 0 instances, 8 templates, 33 applied.
+Forward again: identical to the first forward pass, 39 applied. The primary
+database still reports its 26 applied migrations and unchanged row counts.
+
+**Decisions worth knowing.**
+
+- Existing rank and owner authorization still reads `legacy_role`, so the list
+  views keep the query counts `tests.test_query_counts` asserts. Phase 6 replaces
+  those checks.
+- `require_grantable` (design §7.4) is organization scope only, so it guards the
+  membership, invitation and transition paths. Project and team assignment use
+  `resolve_assignable_role` plus the membership-type and external-allowlist
+  checks instead of borrowing it.
+- `Membership.organization_role` stays nullable at the schema level; the
+  `membership_role_matches_type` CHECK carries the invariant, because an external
+  membership must be able to hold no role.
+- Project and team assignments are revoked with `is_active=False`, never deleted.
+  Removing a team membership itself is still a hard delete, which
+  `tests.test_team_permissions` asserts.
+- `convert_membership_type` is the only writer of an existing membership's type,
+  and the only writer of a non-`internal` value. It records revoked ids as
+  strings so the JSON audit row reads the same after a dump and restore.
+- `apps/organizations/session.py` implements the write side of design §9.5:
+  outside a transaction it raises `AuthorizationVersionTransactionRequired`; a
+  conflicting existing entry raises `AuthorizationVersionConflict` and rolls the
+  membership write back; the entry is assigned in `on_commit` on the alias that
+  carries the membership write. Nothing reads the session value yet.
+- `EXTERNAL_MEMBERSHIP_ROLLOUT` accepts only `"enabled"`. A boolean, a
+  non-canonical string, or a missing, non-integer or mismatched
+  `apps.notifications.audience.NOTIFICATION_CONTRACT_VERSION` all read as
+  disabled, and only the internal → external direction is gated.
+
+**Tests.** `tests/test_access_phase3.py` (75 tests) covers the mapping tables and
+a real forward/reverse/forward pass, assignability on all three scopes,
+revocation propagation and non-restoration, every transition rejection with its
+rollback, invitation authority (the persisted inviter is the authority, no
+substitution, no consumption on refusal), the session contract, and the gate.
+`tests/testbase.py` adds `SerializedRollbackTestCase`, which flushes before the
+serialized restore: a `serialized_rollback` class that starts on a populated
+database otherwise re-inserts `django_content_type` rows and fails with a
+duplicate key, which is what broke combined runs of `tests.test_access` and
+`tests.test_organizations`.
+
 ---
 
 ## 6. Phase 4 — `Task.team`, backfill, reconciliation

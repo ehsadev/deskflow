@@ -338,3 +338,10 @@ NOTIFICATION_DISPATCH_BATCH_SIZE = env.int(
 #   enforce — resolver decisions are authoritative
 ACCESS_CONTROL_MODE = env.str("ACCESS_CONTROL_MODE", default="legacy")
 ACCESS_ROLE_DUAL_WRITE = env.bool("ACCESS_ROLE_DUAL_WRITE", default=False)
+
+# External membership rollout gate (design §9.6, migration plan §9.7).
+# Phase 3 ships this **disabled**: the only enabling value is the literal
+# "enabled", and even then the notification contract version must match. It is
+# set only after the External Membership Readiness Gate (migration plan §9.8) is
+# satisfied and approved for that environment; no admin screen or API exposes it.
+EXTERNAL_MEMBERSHIP_ROLLOUT = env.str("EXTERNAL_MEMBERSHIP_ROLLOUT", default="disabled")

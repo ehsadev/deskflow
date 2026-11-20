@@ -35,38 +35,33 @@ class InvitationForm(forms.Form):
         return self.cleaned_data["email"].strip().lower()
 
 
-class MembershipRoleForm(forms.ModelForm):
-    class Meta:
-        model = Membership
-        fields = ("role",)
-        widgets = {"role": forms.Select(attrs={"class": "input"})}
+class MembershipRoleForm(forms.Form):
+    """Choose one of the organization's role instances.
 
-    def __init__(self, *args, acting_membership: Membership, **kwargs):
+    ``membership_type`` is deliberately absent: a type is not a form field and
+    changes only through ``convert_membership_type``. The submitted value is the
+    role key, resolved against this organization inside the transaction that
+    writes the change, so a template cannot offer a template or a foreign role.
+    """
+
+    organization_role = forms.ModelChoiceField(
+        queryset=None,  # set in __init__
+        to_field_name="key",
+        label="Role",
+        widget=forms.Select(attrs={"class": "input"}),
+    )
+
+    def __init__(self, *args, organization, acting_membership: Membership, **kwargs):
+        from apps.access.models import Role as AccessRole
+
+        self.organization = organization
         self.acting_membership = acting_membership
         super().__init__(*args, **kwargs)
-        # Only an owner may mint another owner.
-        if acting_membership.role != Role.OWNER:
-            self.fields["role"].choices = [
-                (value, label)
-                for value, label in self.fields["role"].choices
-                if value != Role.OWNER
-            ]
-
-    def clean_role(self) -> str:
-        role = self.cleaned_data["role"]
-        if role == Role.OWNER and self.acting_membership.role != Role.OWNER:
-            raise forms.ValidationError("Only an owner can grant the owner role.")
-        if (
-            self.instance.pk
-            and self.instance.role == Role.OWNER
-            and role != Role.OWNER
-            and self.instance.organization.memberships.filter(
-                role=Role.OWNER, is_active=True
-            ).count()
-            <= 1
-        ):
-            raise forms.ValidationError("An organization must keep at least one owner.")
-        return role
+        self.fields["organization_role"].queryset = AccessRole.objects.filter(
+            organization=organization,
+            scope_type="organization",
+            is_active=True,
+        ).order_by("name")
 
 
 class InvitationRoleForm(forms.ModelForm):

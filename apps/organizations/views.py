@@ -15,7 +15,12 @@ from .middleware import SESSION_KEY
 from .models import Invitation, Membership, Organization
 from .permissions import require_role
 from .roles import Role
-from .services import add_or_invite_member, create_organization, remove_member
+from .services import (
+    add_or_invite_member,
+    create_organization,
+    remove_member,
+    set_membership_role,
+)
 
 
 @login_required
@@ -46,6 +51,7 @@ def organization_create(request: HttpRequest) -> HttpResponse:
                 name=form.cleaned_data["name"],
                 description=form.cleaned_data["description"],
                 owner=request.user,
+                session=request.session,
             )
             request.session[SESSION_KEY] = str(organization.pk)
             messages.success(request, f"Organization “{organization.name}” created.")
@@ -151,15 +157,28 @@ def update_member_role(request: HttpRequest, slug: str, membership_id) -> HttpRe
         Role.ADMIN,
     )
     target = get_object_or_404(Membership, pk=membership_id, organization=organization)
-    if target.role == Role.OWNER and acting.role != Role.OWNER:
+    if target.legacy_role == Role.OWNER and acting.legacy_role != Role.OWNER:
         raise PermissionDenied("Only an owner can change an owner's role.")
 
-    form = MembershipRoleForm(request.POST, instance=target, acting_membership=acting)
+    form = MembershipRoleForm(
+        request.POST, organization=organization, acting_membership=acting
+    )
     if form.is_valid():
-        form.save()
-        messages.success(request, "Role updated.")
+        try:
+            set_membership_role(
+                membership=target,
+                role=form.cleaned_data["organization_role"],
+                actor=request.user,
+            )
+        except ValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+        else:
+            messages.success(request, "Role updated.")
     else:
-        messages.error(request, "; ".join(form.errors.get("role", ["Invalid role."])))
+        messages.error(
+            request,
+            "; ".join(form.errors.get("organization_role", ["Invalid role."])),
+        )
     return redirect("organizations:detail", slug=organization.slug)
 
 
@@ -175,11 +194,21 @@ def remove_member_view(request: HttpRequest, slug: str, membership_id) -> HttpRe
     )
     target = get_object_or_404(Membership, pk=membership_id, organization=organization)
     try:
-        remove_member(membership=target, acting_membership=acting)
+        affected = remove_member(membership=target, acting_membership=acting)
     except ValidationError as exc:
         messages.error(request, "; ".join(exc.messages))
     else:
-        messages.success(request, "Member removed.")
+        announced = []
+        if affected["projects"]:
+            announced.append(f"{len(affected['projects'])} project")
+        if affected["teams"]:
+            announced.append(f"{len(affected['teams'])} team")
+        suffix = (
+            " Access to " + " and ".join(announced) + " assignment(s) was revoked."
+            if announced
+            else ""
+        )
+        messages.success(request, f"Member removed.{suffix}")
     return redirect("organizations:detail", slug=organization.slug)
 
 
@@ -200,7 +229,7 @@ def accept_invitation(request: HttpRequest, token) -> HttpResponse:
         return redirect("accounts:verify_pending")
 
     try:
-        membership = invitation.accept(request.user)
+        membership = invitation.accept(request.user, session=request.session)
     except ValidationError as exc:
         messages.error(request, "; ".join(exc.messages))
         return redirect("core:home")

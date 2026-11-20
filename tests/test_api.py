@@ -7,7 +7,7 @@ from django.urls import reverse
 
 from apps.activity.models import Activity
 from apps.notifications.models import EventType, Notification
-from apps.projects.models import Project, ProjectMembership, ProjectRole, ProjectStatus
+from apps.projects.models import Project, ProjectMembership, ProjectStatus
 from apps.tasks.models import Task, TaskStatus
 
 from .factories import (
@@ -243,7 +243,7 @@ class ApiProjectCreationTests(TestCase):
         project = Project.objects.get(organization=organization, name="API project")
         memberships = ProjectMembership.objects.filter(project=project, user=owner)
         self.assertEqual(memberships.count(), 1)
-        self.assertEqual(memberships.get().role, ProjectRole.LEAD)
+        self.assertEqual(memberships.get().role.key, "project_lead")
 
     def test_membership_failure_rolls_back_the_project(self):
         owner = make_user("owner@example.com")
@@ -252,7 +252,7 @@ class ApiProjectCreationTests(TestCase):
         self.client.raise_request_exception = False
 
         with mock.patch(
-            "apps.api.views.ProjectMembership.objects.create",
+            "apps.api.views.add_project_member",
             side_effect=RuntimeError("membership write failed"),
         ):
             response = self.client.post(

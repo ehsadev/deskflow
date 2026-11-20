@@ -24,7 +24,9 @@ class StaleOwnerVerificationTests(TestCase):
             create_organization(name="Stale", description="", owner=stale)
 
         self.assertFalse(Organization.objects.filter(name="Stale").exists())
-        self.assertFalse(Membership.objects.filter(user=user, role=Role.OWNER).exists())
+        self.assertFalse(
+            Membership.objects.filter(user=user, legacy_role=Role.OWNER).exists()
+        )
 
     def test_stale_verified_owner_cannot_create_after_revocation(self):
         user = make_user("owner@example.com")
@@ -35,4 +37,6 @@ class StaleOwnerVerificationTests(TestCase):
             create_organization(name="Revoked", description="", owner=stale)
 
         self.assertFalse(Organization.objects.filter(name="Revoked").exists())
-        self.assertFalse(Membership.objects.filter(user=user, role=Role.OWNER).exists())
+        self.assertFalse(
+            Membership.objects.filter(user=user, legacy_role=Role.OWNER).exists()
+        )

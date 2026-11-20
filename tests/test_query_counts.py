@@ -19,10 +19,11 @@ from apps.activity.models import ActivityVerb
 from apps.activity.services import record_activity
 from apps.notifications.models import EventType, Notification
 from apps.organizations.middleware import SESSION_KEY
-from apps.teams.models import Team, TeamMembership
+from apps.teams.models import Team
 
 from .factories import (
     add_member,
+    add_team_member,
     make_org,
     make_project,
     make_task,
@@ -79,7 +80,7 @@ def build_organization(
         team = Team.objects.create(
             organization=organization, name=f"Team {index}", created_by=owner
         )
-        TeamMembership.objects.create(team=team, user=coworkers[index % len(coworkers)])
+        add_team_member(team, coworkers[index % len(coworkers)])
 
     for p_index in range(projects):
         project = make_project(organization, owner, name=f"Project {tag}-{p_index}")

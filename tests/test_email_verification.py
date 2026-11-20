@@ -224,6 +224,9 @@ class InvitationAfterVerificationTests(TestCase):
             organization=organization,
             email="new@example.com",
             role="member",
+            # Design §9.7: the persisted inviter is the grant authority, so an
+            # invitation without one is not acceptable.
+            invited_by=owner,
         )
 
         self.client.post(

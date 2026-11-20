@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from django import forms
 
-from .models import Team, TeamMembership, TeamRole
+from .models import Team
 
 
 class TeamForm(forms.ModelForm):
@@ -29,17 +29,21 @@ class TeamForm(forms.ModelForm):
 
 
 class TeamMemberForm(forms.Form):
+    """Add an internal member to a team with one of the tenant's team roles."""
+
     user = forms.ModelChoiceField(
         queryset=None,  # set in __init__
         widget=forms.Select(attrs={"class": "input"}),
     )
-    role = forms.ChoiceField(
-        choices=TeamRole.choices,
-        initial=TeamRole.MEMBER,
+    role = forms.ModelChoiceField(
+        queryset=None,
+        to_field_name="key",
+        initial="team_member",
         widget=forms.Select(attrs={"class": "input"}),
     )
 
     def __init__(self, *args, team: Team, **kwargs):
+        from apps.access.models import Role
         from apps.accounts.models import User
 
         self.team = team
@@ -49,10 +53,28 @@ class TeamMemberForm(forms.Form):
             memberships__is_active=True,
         ).exclude(team_memberships__team=team)
         self.fields["user"].label_from_instance = lambda user: user.email
+        self.fields["role"].queryset = Role.objects.filter(
+            organization=team.organization,
+            scope_type="team",
+            is_active=True,
+        ).order_by("name")
 
 
-class TeamMembershipRoleForm(forms.ModelForm):
-    class Meta:
-        model = TeamMembership
-        fields = ("role",)
-        widgets = {"role": forms.Select(attrs={"class": "input"})}
+class TeamMembershipRoleForm(forms.Form):
+    """Change one team assignment's role among the tenant's team roles."""
+
+    role = forms.ModelChoiceField(
+        queryset=None,
+        to_field_name="key",
+        widget=forms.Select(attrs={"class": "input"}),
+    )
+
+    def __init__(self, *args, team: Team, **kwargs):
+        from apps.access.models import Role
+
+        super().__init__(*args, **kwargs)
+        self.fields["role"].queryset = Role.objects.filter(
+            organization=team.organization,
+            scope_type="team",
+            is_active=True,
+        ).order_by("name")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
+from apps.access.models import Role as AccessRole
 from apps.accounts.models import User
 from apps.activity.models import Comment
 from apps.notifications.models import Notification
@@ -26,12 +27,38 @@ class OrganizationSerializer(serializers.ModelSerializer):
         read_only_fields = ("id", "slug", "created_at")
 
 
+class RoleBriefSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AccessRole
+        fields = ("id", "key", "name", "scope_type")
+        read_only_fields = fields
+
+
 class MembershipSerializer(serializers.ModelSerializer):
+    """Membership as the API exposes it.
+
+    ``role`` stays the deprecated string alias for compatibility (migration plan
+    §11); ``organization_role`` is the additive read-only brief. Both
+    ``membership_type`` and ``organization_role`` are read-only: a type is not a
+    writable field on any surface and changes only through
+    ``convert_membership_type``.
+    """
+
     user = UserBriefSerializer(read_only=True)
+    role = serializers.CharField(source="legacy_role", read_only=True)
+    organization_role = RoleBriefSerializer(read_only=True)
 
     class Meta:
         model = Membership
-        fields = ("id", "user", "role", "is_active", "created_at")
+        fields = (
+            "id",
+            "user",
+            "role",
+            "organization_role",
+            "membership_type",
+            "is_active",
+            "created_at",
+        )
         read_only_fields = fields
 
 

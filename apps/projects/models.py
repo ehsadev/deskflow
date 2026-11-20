@@ -32,6 +32,14 @@ class ProjectRole(models.TextChoices):
     MEMBER = "member", "Member"
 
 
+#: The Phase 3 backfill mapping (migration plan §5.1), kept here in reverse so a
+#: write through the service keeps the compatibility column semantically valid.
+PROJECT_LEGACY_ROLE_BY_KEY: dict[str, str] = {
+    "project_lead": ProjectRole.LEAD,
+    "project_contributor": ProjectRole.MEMBER,
+}
+
+
 class Project(TimeStampedModel):
     id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
@@ -151,7 +159,23 @@ class ProjectTeam(TimeStampedModel):
             )
 
 
+class ProjectMembershipQuerySet(models.QuerySet["ProjectMembership"]):
+    def active(self) -> ProjectMembershipQuerySet:
+        return self.filter(is_active=True)
+
+
 class ProjectMembership(TimeStampedModel):
+    """A person's admission to one project, carried by a project-scoped role.
+
+    The row is the only way into a project. ``role`` is an organization-owned
+    ``access.Role`` of scope ``project``; a global template, another tenant's
+    role, a wrong-scope role and a deactivated role are refused by
+    ``apps.projects.services`` and by ``clean()``.
+
+    ``is_active`` replaces deletion so revocation is auditable: a revoked row
+    stays and is never silently reactivated by a membership change.
+    """
+
     id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name="memberships"
@@ -161,9 +185,20 @@ class ProjectMembership(TimeStampedModel):
         on_delete=models.CASCADE,
         related_name="project_memberships",
     )
-    role = models.CharField(
-        max_length=16, choices=ProjectRole.choices, default=ProjectRole.MEMBER
+    # Compatibility window (migration plan §5.3): the legacy string survives
+    # until Phase 8, nullable because it is no longer the source of record.
+    legacy_role = models.CharField(
+        max_length=16, choices=ProjectRole.choices, null=True, blank=True
     )
+    role = models.ForeignKey(
+        "access.Role",
+        on_delete=models.PROTECT,
+        related_name="project_memberships",
+        help_text="An active, project-scoped role owned by the project's organization.",
+    )
+    is_active = models.BooleanField(default=True)
+
+    objects = ProjectMembershipQuerySet.as_manager()
 
     class Meta:
         ordering = ["user__email"]
@@ -175,3 +210,45 @@ class ProjectMembership(TimeStampedModel):
 
     def __str__(self) -> str:
         return f"{self.user} on {self.project}"
+
+    def get_role_display(self) -> str:
+        """The role's name, for templates and messages."""
+        if self.role_id:
+            return self.role.name
+        return self.get_legacy_role_display() if self.legacy_role else "No role"
+
+    def clean(self) -> None:
+        """Structural invariants; the service adds the external allowlist.
+
+        The cross-table checks (tenant ownership, exact scope, activity) cannot
+        be a database constraint, so they live here and in the assigning
+        service, and the Phase 6 resolver re-checks them at read time.
+        """
+        from django.core.exceptions import ValidationError
+
+        if not (self.project_id and self.role_id):
+            return
+        role = self.role
+        if role.organization_id is None:
+            raise ValidationError(
+                {"role": "A System Role template is never assignable."}
+            )
+        if role.organization_id != self.project.organization_id:
+            raise ValidationError({"role": "The role belongs to another organization."})
+        if role.scope_type != "project":
+            raise ValidationError({"role": "The role is not project-scoped."})
+        if not role.is_active:
+            raise ValidationError({"role": "A deactivated role cannot be assigned."})
+
+    def save(self, *args, **kwargs) -> None:
+        """Keep the legacy string in step only during a rolling restart."""
+        from django.conf import settings as django_settings
+
+        if django_settings.ACCESS_ROLE_DUAL_WRITE and self.role_id:
+            self.legacy_role = PROJECT_LEGACY_ROLE_BY_KEY.get(
+                self.role.key, self.role.key
+            )
+            update_fields = kwargs.get("update_fields")
+            if update_fields is not None and "legacy_role" not in update_fields:
+                kwargs["update_fields"] = [*update_fields, "legacy_role"]
+        super().save(*args, **kwargs)

@@ -37,9 +37,25 @@ logger = logging.getLogger(__name__)
 
 
 class DeskFlowLoginView(LoginView):
+    """Sign-in, and the only place the authorization-version map is rebuilt.
+
+    ``login()`` has already rotated the session key when ``form_valid`` runs, so
+    the map is written into the re-established session rather than merged into
+    one that was never re-authenticated (design §9.5).
+    """
+
     template_name = "accounts/login.html"
     authentication_form = EmailAuthenticationForm
     redirect_authenticated_user = True
+
+    def form_valid(self, form):
+        from apps.organizations.session import (
+            establish_authorization_versions,
+        )
+
+        response = super().form_valid(form)
+        establish_authorization_versions(self.request.session, form.get_user())
+        return response
 
 
 class DeskFlowLogoutView(LogoutView):

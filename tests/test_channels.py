@@ -16,7 +16,7 @@ from datetime import timedelta
 from unittest import mock
 
 from django.db import connection, transaction
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -69,6 +69,7 @@ from apps.notifications.services import notify
 from apps.notifications.webhooks import apply_delivery_status
 
 from .factories import make_org, make_user
+from .testbase import SerializedRollbackTestCase
 
 TELEGRAM_SETTINGS = {
     "TELEGRAM_ENABLED": True,
@@ -1224,7 +1225,7 @@ def _activity_snapshot() -> list[tuple]:
         return cursor.fetchall()
 
 
-class DeliveryStatusLockingTests(TransactionTestCase):
+class DeliveryStatusLockingTests(SerializedRollbackTestCase):
     """The receipt read and write must hold a row lock.
 
     A concurrent webhook runs on a second connection. Instead of assuming a
