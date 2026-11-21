@@ -24,6 +24,7 @@ class ActivityVerb(models.TextChoices):
     UPDATED = "updated", "Updated"
     STATUS_CHANGED = "status_changed", "Status changed"
     ASSIGNED = "assigned", "Assigned"
+    TEAM_ASSIGNED = "team_assigned", "Team assigned"
     COMMENTED = "commented", "Commented"
     MEMBER_ADDED = "member_added", "Member added"
     MEMBER_REMOVED = "member_removed", "Member removed"

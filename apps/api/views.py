@@ -163,7 +163,7 @@ class TaskViewSet(OrganizationScopedViewSet):
     def get_queryset(self):
         qs = (
             Task.objects.filter(organization=self.get_organization())
-            .select_related("project", "assignee")
+            .select_related("project", "team", "assignee")
             .order_by("-created_at")
         )
         params = self.request.query_params
@@ -184,6 +184,7 @@ class TaskViewSet(OrganizationScopedViewSet):
         task = create_task(
             organization=self.get_organization(),
             project=data["project"],
+            team=data["team"],
             title=data["title"],
             description=data.get("description", ""),
             priority=data.get("priority", "medium"),
@@ -254,14 +255,19 @@ class TaskViewSet(OrganizationScopedViewSet):
         assignee_id = request.data.get("assignee_id")
         assignee = None
         if assignee_id is not None:
-            # Mirrors the HTML assignment rule: inactive memberships and other
-            # organizations are indistinguishable from an unknown user (404).
-            assignee = get_object_or_404(
-                User,
-                pk=assignee_id,
+            # Mirrors the HTML assignment rule: inactive memberships, people
+            # outside the responsible team and other organizations are
+            # indistinguishable from an unknown user (404).
+            people = User.objects.filter(
                 memberships__organization=self.get_organization(),
                 memberships__is_active=True,
             )
+            if task.team_id:
+                people = people.filter(
+                    team_memberships__team_id=task.team_id,
+                    team_memberships__is_active=True,
+                )
+            assignee = get_object_or_404(people.distinct(), pk=assignee_id)
         task = assign_task(task=task, assignee=assignee, actor=request.user)
         return Response(self.get_serializer(task).data)
 

@@ -3,7 +3,7 @@
 > **Single source of truth.** If this file and any other document disagree, this
 > file is correct. Update it at the end of every phase.
 
-**Last updated:** 2026-11-20
+**Last updated:** 2026-11-21
 **Version:** 0.1.0
 **Current phase:** 00–17, 19 and 20 complete; 18 has every application-level item
 complete with deployment verification still outstanding (see `ROADMAP.md`)
@@ -28,18 +28,19 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **742 tests, OK** in 1,073.787 s (PostgreSQL 17) |
+| Test suite | `manage.py test tests` | **865 tests, OK** in 1,241.479 s (PostgreSQL 17) |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
-| Formatting | `ruff format --check .` | 195 files already formatted |
-| Lint | `ruff check .` | 129 advisory findings on Ruff defaults (RUF012 83, UP037 20, RUF100 13, F401 6, I001 4, BLE001/SIM102/SIM117 3); CI blocks only E9/F63/F7/F82 |
+| Formatting | `ruff format --check .` | 257 files already formatted |
+| Lint | `ruff check .` | 135 advisory findings on Ruff defaults (RUF012 128, SIM117 3, BLE001 2, SIM102 2); the 7 over the previous 128 are RUF012 on the new models' `Meta` lists and the new migrations' `operations`, the same pattern every existing model and migration has; CI blocks only E9/F63/F7/F82 |
 | CI workflow | `.github/workflows/ci.yml` | PostgreSQL 17 service, `contents: read`, checks, `check --deploy`, static collection, migration drift, full suite, Ruff format + blocking subset. Not yet executed by GitHub; each step run locally |
 | Production config validation | `manage.py check --deploy` with CI-style env | Clean. Fail-fast tests cover wildcard hosts, short/low-entropy/prefixed secrets, non-HTTPS site/CSRF origins, console/locmem mail, missing SMTP host, and placeholder sender |
 | Production static | `manage.py collectstatic --noinput`; production `Client` | 161 files copied/post-processed; homepage references hashed `app.<hash>.css` and `home.<hash>.css`; HSTS header present |
 | Health endpoints | `Client` requests | `/healthz/live/` 200 without DB access; `/healthz/` 200 with DB; both `Cache-Control: no-store` |
 | Backup/restore rehearsal | `scripts/backup_db.sh`; restore into disposable PostgreSQL 17 DB | 133,978-byte dump verified with `pg_restore --list`; restore about 1 s; migrations/check clean; counts matched; health/homepage 200; rehearsal DB and dump removed |
 | Access-control phase 3 rehearsal | `pg_dump`, restore into `deskflow_phase3_rehearsal`, `migrate` forward / reverse / forward | 121,054-byte dump verified with `pg_restore --list`; 26 → 39 → 33 → 39 applied migrations; role keys, `is_active` and Role-instance counts matched at every step; the primary database still reports 26 applied migrations and unchanged row counts |
+| Access-control phase 4 rehearsal | `pg_dump`, restore into `deskflow_phase4_rehearsal`, `migrate` forward / report / reverse / forward | 121,140-byte dump (sha256 `2ec96daa…`) verified with `pg_restore --list` (29 `TABLE DATA` entries); 26 → 45 → 43 → 45 applied migrations; the one task was assigned the project's single declared team (`assigned=1`), `TaskTeamBackfillLog` held 1 row and `ProjectTeam` stayed at 1; `report_task_teams` reported `inspected=1 valid=1 reported=0`; the reverse dropped the column and the log (`reverted=1 preserved=0`) with every row count intact; the primary still reports 26 applied migrations, no `tasks_task.team` column and 1 task |
 | ASGI serving | `uvicorn config.asgi:application` | `/healthz/` 200 `{"status":"ok","database":"ok"}`; `/accounts/login/` 200; `/dashboard/` 302 to login; `/api/v1/organizations/` 403 anonymous |
 
 ## Technology actually in use
@@ -175,7 +176,7 @@ aggregates, task/ticket/notification-delivery reports with filters and
 pagination, and five internal help pages. All are read-only (`GET` only), and
 query counts are asserted exactly at two data volumes.
 
-### Access control migration (phases 1–3) — `TESTED`
+### Access control migration (phases 1–4) — `TESTED`
 `apps/access` carries the permission catalog, eight system Role templates and one
 provisioned Role instance per organization. Phase 3 adds
 `Membership.membership_type`, `Membership.organization_role` and the
@@ -201,12 +202,28 @@ invitation re-authorizes against the persisted inviter, and the session's
 `authorization_versions` entry is registered only inside the membership
 transaction and assigned after commit.
 
+Phase 4 adds the single responsible team. `Task.team` is a `PROTECT` FK,
+nullable only for rows that pre-date the phase; a new task cannot be created
+without one (HTML, API and admin all reach `Task.clean()`), the team must belong
+to the task's organization and be connected through `ProjectTeam`, and an
+assignee must be an active member of that team. `set_task_team()` is the only
+path that changes an existing task's team and refuses to drop an ineligible
+assignee without the explicit `clear_assignee` flag. `Project.save()` now mirrors
+its legacy `team` column into a `ProjectTeam` link, and
+`connect_team_to_project()`/`disconnect_team_from_project()` are the explicit
+association services (the latter refuses while tasks reference the team).
+`manage.py report_task_teams` is a read-only worklist of tasks with
+`no_connected_team`, `unassigned_reconcilable`, `ambiguous_team`,
+`cross_org_team`, `team_not_connected` or `assignee_not_in_team`; the backfill
+(`tasks/0003`) assigned a team only when the project declared exactly one, and
+recorded what it changed so its reverse is honest.
+
 The external-membership gate ships closed: `EXTERNAL_MEMBERSHIP_ROLLOUT` accepts
 only `"enabled"`, and even then `apps.notifications.audience`'
-`NOTIFICATION_CONTRACT_VERSION` must equal 1. Phases 4–8 of
-`ACCESS_CONTROL_MIGRATION_PLAN.md` (task team, visibility and publication,
-resolver enforcement, cleanup) are not implemented, and the middleware does not
-compare `authorization_version` yet.
+`NOTIFICATION_CONTRACT_VERSION` must equal 1. Phases 5–8 of
+`ACCESS_CONTROL_MIGRATION_PLAN.md` (visibility and publication, resolver
+enforcement, cleanup) are not implemented, and the middleware does not compare
+`authorization_version` yet.
 
 ## Partially implemented
 
@@ -218,9 +235,8 @@ compare `authorization_version` yet.
 
 ## Missing / not started
 
-- Access control migration phases 4–8: `Task.team`, visibility and publication
-  columns, the resolver enforcement switch, and dropping the compatibility
-  columns.
+- Access control migration phases 5–8: visibility and publication columns, the
+  resolver enforcement switch, and dropping the compatibility columns.
 - Token/JWT API authentication.
 - OpenAPI schema generation.
 - Load testing and timing measurement.

@@ -96,6 +96,26 @@ class Project(TimeStampedModel):
     def __str__(self) -> str:
         return self.name
 
+    def save(self, *args, **kwargs) -> None:
+        """Mirror the compatibility column into the durable ``ProjectTeam`` link.
+
+        ``Project.team`` is retained until Phase 8 (migration plan §6.1) and is
+        still the column the project form and API write. The join is the
+        authoritative many-to-many relationship, so a write that names a team
+        must leave a link an existing task can point at. This never *removes* a
+        link: a previous link may be a deliberate second-team association, and
+        nothing in the schema can tell the two apart. A cross-organization pair
+        is not mirrored — ``clean()`` refuses it on the service paths, and a
+        bypassing write must not create a link across tenants.
+        """
+        super().save(*args, **kwargs)
+        team_id = self.team_id
+        if not (team_id and self.organization_id):
+            return
+        if self.team.organization_id != self.organization_id:
+            return
+        ProjectTeam.objects.get_or_create(project_id=self.pk, team_id=team_id)
+
     def clean(self) -> None:
         from django.core.exceptions import ValidationError
 

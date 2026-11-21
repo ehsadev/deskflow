@@ -12,9 +12,12 @@ from apps.tasks.models import Task, TaskStatus
 
 from .factories import (
     add_member,
+    add_team_member,
+    connect_team,
     make_org,
     make_project,
     make_task,
+    make_team,
     make_ticket,
     make_user,
 )
@@ -64,6 +67,8 @@ class ApiTaskTests(TestCase):
         self.owner = make_user("owner@example.com")
         self.organization = make_org("Acme", self.owner)
         self.project = make_project(self.organization, self.owner)
+        self.team = make_team(self.organization, name="Platform", creator=self.owner)
+        connect_team(self.project, self.team)
         self.client.force_login(self.owner)
         self.list_url = reverse(
             "api-v1:task-list", kwargs={"org_slug": self.organization.slug}
@@ -76,6 +81,7 @@ class ApiTaskTests(TestCase):
                 "title": "API task",
                 "description": "created over the api",
                 "project": self.project.pk,
+                "team_id": self.team.pk,
                 "priority": "high",
             },
             content_type="application/json",
@@ -91,7 +97,11 @@ class ApiTaskTests(TestCase):
 
         response = self.client.post(
             self.list_url,
-            {"title": "Nope", "project": foreign_project.pk},
+            {
+                "title": "Nope",
+                "project": foreign_project.pk,
+                "team_id": self.team.pk,
+            },
             content_type="application/json",
         )
         self.assertEqual(response.status_code, 400)
@@ -281,6 +291,7 @@ class ApiTaskEditTests(TestCase):
         )
         self.member = make_user("member@example.com")
         add_member(self.organization, self.member)
+        add_team_member(self.task.team, self.member)
         self.client.force_login(self.owner)
 
     def detail_url(self):
@@ -414,11 +425,14 @@ class ApiTaskAssignmentTests(TestCase):
 
         self.member = make_user("member@example.com")
         add_member(self.organization, self.member)
+        add_team_member(self.task.team, self.member)
+        add_team_member(self.task.team, self.owner)
 
         self.inactive = make_user("inactive@example.com")
         inactive_membership = add_member(self.organization, self.inactive)
         inactive_membership.is_active = False
         inactive_membership.save(update_fields=["is_active"])
+        add_team_member(self.task.team, self.inactive)
 
         self.outsider = make_user("outsider@example.com")
         self.other_organization = make_org("Other", self.outsider)

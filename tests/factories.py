@@ -14,7 +14,7 @@ from apps.accounts.models import User
 from apps.organizations.models import Membership, Organization
 from apps.organizations.roles import Role
 from apps.organizations.services import create_organization
-from apps.projects.models import Project, ProjectMembership
+from apps.projects.models import Project, ProjectMembership, ProjectTeam
 from apps.tasks.models import Task
 from apps.tasks.services import create_task
 from apps.teams.models import Team, TeamMembership
@@ -91,6 +91,22 @@ def make_project(
     return project
 
 
+def make_team(
+    organization: Organization, *, name: str = "Platform", creator: User | None = None
+) -> Team:
+    """The organization's team with this name, created on first use."""
+    team, _ = Team.objects.get_or_create(
+        organization=organization, name=name, defaults={"created_by": creator}
+    )
+    return team
+
+
+def connect_team(project: Project, team: Team) -> ProjectTeam:
+    """The ``ProjectTeam`` link, created on first use."""
+    link, _ = ProjectTeam.objects.get_or_create(project=project, team=team)
+    return link
+
+
 def make_task(
     organization: Organization,
     project: Project,
@@ -98,10 +114,43 @@ def make_task(
     *,
     title: str = "Fix the thing",
     assignee: User | None = None,
+    team: Team | None = None,
 ) -> Task:
+    """Create a task with a valid responsible team.
+
+    Phase 4 requires one, so the factory supplies the project's own connected
+    team (deterministically by name when several are linked) or connects a new
+    one. It also gives an explicit assignee the matching team assignment, since
+    the service now refuses an assignee outside the responsible team.
+    """
+    if team is None:
+        if (
+            project.team_id
+            and ProjectTeam.objects.filter(
+                project=project, team_id=project.team_id
+            ).exists()
+        ):
+            team = project.team
+        else:
+            link = (
+                ProjectTeam.objects.filter(project=project)
+                .select_related("team")
+                .order_by("team__name")
+                .first()
+            )
+            team = link.team if link is not None else None
+    if team is None:
+        team = make_team(organization, name=f"{project.name} Team", creator=actor)
+        connect_team(project, team)
+    if (
+        assignee is not None
+        and not TeamMembership.objects.filter(team=team, user=assignee).exists()
+    ):
+        add_team_member(team, assignee)
     return create_task(
         organization=organization,
         project=project,
+        team=team,
         title=title,
         actor=actor,
         assignee=assignee,

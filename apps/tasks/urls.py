@@ -13,5 +13,6 @@ urlpatterns = [
     path("<uuid:pk>/edit/", views.task_update, name="update"),
     path("<uuid:pk>/status/", views.task_change_status, name="change_status"),
     path("<uuid:pk>/assign/", views.task_assign, name="assign"),
+    path("<uuid:pk>/team/", views.task_set_team, name="set_team"),
     path("<uuid:pk>/comment/", views.task_comment, name="comment"),
 ]

@@ -15,7 +15,16 @@ from apps.organizations.middleware import SESSION_KEY
 from apps.tasks.models import Task, TaskStatus
 from apps.tasks.services import create_task
 
-from .factories import add_member, make_org, make_project, make_task, make_user
+from .factories import (
+    add_member,
+    add_team_member,
+    connect_team,
+    make_org,
+    make_project,
+    make_task,
+    make_team,
+    make_user,
+)
 
 OPEN_STATUSES = (
     TaskStatus.BACKLOG,
@@ -195,6 +204,10 @@ class DashboardTaskOrderingTests(TestCase):
         cls.assignee = make_user("assignee@example.com")
         add_member(cls.organization, cls.assignee)
         cls.project = make_project(cls.organization, cls.owner)
+        cls.team = make_team(cls.organization, name="Platform", creator=cls.owner)
+        connect_team(cls.project, cls.team)
+        add_team_member(cls.team, cls.assignee)
+        add_team_member(cls.team, cls.owner)
 
     def login(self):
         self.client.force_login(self.assignee)
@@ -206,6 +219,7 @@ class DashboardTaskOrderingTests(TestCase):
         return create_task(
             organization=self.organization,
             project=self.project,
+            team=self.team,
             title=title,
             priority=priority,
             assignee=assignee or self.assignee,
@@ -254,15 +268,19 @@ class DashboardTaskOrderingTests(TestCase):
     def test_other_assignees_and_other_tenants_are_excluded(self):
         teammate = make_user("teammate@example.com")
         add_member(self.organization, teammate)
+        add_team_member(self.team, teammate)
         self.place("mine", "medium")
         self.place("not-mine", "urgent", assignee=teammate)
 
         other_owner = make_user("other@example.com")
         other_org = make_org("Other", other_owner)
         other_project = make_project(other_org, other_owner)
+        other_team = make_team(other_org, name="Foreign team", creator=other_owner)
+        connect_team(other_project, other_team)
         create_task(
             organization=other_org,
             project=other_project,
+            team=other_team,
             title="foreign",
             priority="urgent",
             actor=other_owner,

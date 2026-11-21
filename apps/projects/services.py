@@ -18,7 +18,7 @@ from apps.access.services import (
     resolve_assignable_role,
 )
 
-from .models import Project, ProjectMembership
+from .models import Project, ProjectMembership, ProjectTeam
 
 
 def _legacy_value(role) -> str | None:
@@ -79,6 +79,59 @@ def add_project_member(*, project: Project, user, role, actor) -> ProjectMembers
     assignment.is_active = True
     assignment.save(update_fields=["role", "legacy_role", "is_active", "updated_at"])
     return assignment
+
+
+@transaction.atomic
+def connect_team_to_project(*, project: Project, team) -> tuple[ProjectTeam, bool]:
+    """Associate a team with a project through the durable join.
+
+    The tenant pair is validated here because ``get_or_create`` does not call
+    ``ProjectTeam.clean()``. A duplicate association is not an error: the
+    existing row is returned and ``created`` is ``False``, which makes the
+    operation safe to retry. Authorization belongs to the caller (the project
+    form is organization-admin only); this service grants no access.
+    """
+    locked = Project.objects.select_for_update().get(pk=project.pk)
+    if team.organization_id != locked.organization_id:
+        raise ValidationError(
+            {
+                "team": ValidationError(
+                    "The team belongs to another organization.",
+                    code="team_wrong_organization",
+                )
+            }
+        )
+    return ProjectTeam.objects.get_or_create(project=locked, team=team)
+
+
+@transaction.atomic
+def disconnect_team_from_project(*, project: Project, team) -> bool:
+    """Remove a team's participation, refusing to strand its tasks.
+
+    A task's responsible team must stay connected to its project (design
+    §5.11), so a link that tasks of this project still reference is not
+    removable. When the removed team is also the legacy ``Project.team`` value,
+    the compatibility column is cleared in the same transaction: leaving it
+    would re-create the link on the project's next save.
+    """
+    locked = Project.objects.select_for_update().get(pk=project.pk)
+    if locked.tasks.filter(team=team).exists():
+        raise ValidationError(
+            {
+                "team": ValidationError(
+                    "Tasks still reference this team; reassign them first.",
+                    code="team_has_tasks",
+                )
+            }
+        )
+    link = ProjectTeam.objects.filter(project=locked, team=team).first()
+    if link is None:
+        return False
+    link.delete()
+    if locked.team_id == team.pk:
+        locked.team = None
+        locked.save(update_fields=["team", "updated_at"])
+    return True
 
 
 @transaction.atomic

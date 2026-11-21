@@ -8,12 +8,20 @@ from django.http import HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
+from apps.accounts.models import User
 from apps.activity.services import add_comment
 from apps.organizations.permissions import organization_required
+from apps.teams.models import Team
 
 from .forms import TaskFilterForm, TaskForm
 from .models import Task, TaskStatus
-from .services import assign_task, change_task_status, create_task, update_task
+from .services import (
+    assign_task,
+    change_task_status,
+    create_task,
+    set_task_team,
+    update_task,
+)
 from .transitions import allowed_targets
 
 
@@ -58,6 +66,7 @@ def task_create(request: HttpRequest) -> HttpResponse:
                 task = create_task(
                     organization=request.organization,
                     project=form.cleaned_data["project"],
+                    team=form.cleaned_data["team"],
                     title=form.cleaned_data["title"],
                     description=form.cleaned_data["description"],
                     priority=form.cleaned_data["priority"],
@@ -84,20 +93,37 @@ def _get_task(request: HttpRequest, pk) -> Task:
     )
 
 
+def _assignee_choices(task: Task, organization):
+    """Active people who may actually receive this task.
+
+    Once a task has a responsible team, its assignees are that team's active
+    members — not every member of the organization (design §5.9). A legacy task
+    with no team keeps the organization-wide list so it stays editable; the
+    service still refuses to assign it until a team is chosen.
+    """
+    people = User.objects.filter(
+        memberships__organization=organization,
+        memberships__is_active=True,
+    )
+    if task.team_id:
+        people = people.filter(
+            team_memberships__team_id=task.team_id,
+            team_memberships__is_active=True,
+        )
+    return people.distinct().order_by("email")
+
+
 @organization_required
 def task_detail(request: HttpRequest, pk) -> HttpResponse:
     task = _get_task(request, pk)
     comments = task.comments.select_related("author").order_by("created_at")
     activities = task.activities.select_related("actor").order_by("-created_at")[:30]
-    from apps.accounts.models import User as UserModel
-
-    assignees = UserModel.objects.filter(
-        memberships__organization=request.organization,
-        memberships__is_active=True,
-    ).order_by("email")
     transition_options = [
         (value, TaskStatus(value).label) for value in allowed_targets(task.status)
     ]
+    connected_teams = Team.objects.filter(
+        organization=request.organization, project_links__project=task.project
+    ).order_by("name")
     return render(
         request,
         "tasks/task_detail.html",
@@ -106,7 +132,8 @@ def task_detail(request: HttpRequest, pk) -> HttpResponse:
             "comments": comments,
             "activities": activities,
             "transition_options": transition_options,
-            "assignees": assignees,
+            "assignees": _assignee_choices(task, request.organization),
+            "connected_teams": connected_teams,
         },
     )
 
@@ -124,7 +151,8 @@ def task_update(request: HttpRequest, pk) -> HttpResponse:
                 )
             except ValidationError as exc:
                 for field, errors in exc.message_dict.items():
-                    form.add_error(field if field in form.fields else None, errors)
+                    for error in errors:
+                        form.add_error(field if field in form.fields else None, error)
             else:
                 messages.success(request, "Task updated.")
                 return redirect("tasks:detail", pk=task.pk)
@@ -157,14 +185,10 @@ def task_assign(request: HttpRequest, pk) -> HttpResponse:
     assignee_id = request.POST.get("assignee") or None
     assignee = None
     if assignee_id:
-        from apps.accounts.models import User
-
+        # Inactive memberships, people outside the responsible team and other
+        # organizations are all indistinguishable from an unknown user (404).
         assignee = get_object_or_404(
-            User.objects.filter(
-                memberships__organization=request.organization,
-                memberships__is_active=True,
-            ),
-            pk=assignee_id,
+            _assignee_choices(task, request.organization), pk=assignee_id
         )
     try:
         assign_task(task=task, assignee=assignee, actor=request.user)
@@ -172,6 +196,40 @@ def task_assign(request: HttpRequest, pk) -> HttpResponse:
         messages.error(request, "; ".join(exc.messages))
     else:
         messages.success(request, "Assignment updated.")
+    return redirect("tasks:detail", pk=task.pk)
+
+
+@organization_required
+@require_POST
+def task_set_team(request: HttpRequest, pk) -> HttpResponse:
+    """Change the task's single responsible team (migration plan §6.3).
+
+    The choices are the project's connected teams only, so a manipulated POST
+    cannot attach a team the project never declared — and a team from another
+    organization is not even resolvable in this organization's scope.
+    """
+    task = _get_task(request, pk)
+    team_id = request.POST.get("team") or None
+    team = None
+    if team_id:
+        team = get_object_or_404(
+            Team.objects.filter(
+                organization=request.organization, project_links__project=task.project
+            ),
+            pk=team_id,
+        )
+    clear_assignee = request.POST.get("clear_assignee") == "on"
+    try:
+        set_task_team(
+            task=task,
+            team=team,
+            actor=request.user,
+            clear_assignee=clear_assignee,
+        )
+    except ValidationError as exc:
+        messages.error(request, "; ".join(exc.messages))
+    else:
+        messages.success(request, "Responsible team updated.")
     return redirect("tasks:detail", pk=task.pk)
 
 

@@ -70,18 +70,33 @@ history keeps its attribution.
 - `TeamMembership.clean()` asserts the user is an active member of the team's
   organization (cross-table, so it cannot be a CHECK constraint).
 
-### `projects_project` / `projects_projectmembership`
+### `projects_project` / `projects_projectmembership` / `projects_projectteam`
 Status check, `unique_project_name_per_organization`, index
 `project_org_status_idx (organization, status)`. `clean()` enforces that `team`
 belongs to the same organization and that `due_date >= start_date`.
+`ProjectTeam` is the durable many-to-many team relationship:
+`unique_project_team (project, team)` and index
+`projectteam_team_idx (team, project)`. `ProjectTeam.clean()` and
+`connect_team_to_project()` refuse a cross-organization pair (it spans two
+tables, so it cannot be a `CHECK`). `Project.save()` mirrors the compatibility
+column `Project.team` into a link, and `disconnect_team_from_project()` refuses
+to remove a link that a task of the project still uses.
 
 ### `tasks_task`
-Denormalizes `organization` (see below). Constraints: `task_status_valid`,
-`task_priority_valid`, `task_title_not_empty`. Indexes:
-`(organization, status)`, `(project, status)`, `(assignee, status)`, `(due_date)`.
+Denormalizes `organization` (see below). `team` is the single responsible team
+(`PROTECT`, nullable only for rows that pre-date Phase 4), indexed
+`(team, status)`. Constraints: `task_status_valid`, `task_priority_valid`,
+`task_title_not_empty`. Indexes: `(organization, status)`, `(project, status)`,
+`(assignee, status)`, `(due_date)`.
 
-`clean()` enforces project/organization agreement and that the assignee is an
-active member of the organization.
+`clean()` enforces project/organization agreement, a team from the same
+organization that is connected to the project, and that the assignee is an
+active member of both the organization and the responsible team. A new task must
+name a team; a legacy `NULL` stays until the reconciliation workflow assigns one.
+
+`tasks_taskteambackfilllog` (`task_id`, `team_id`, unique `task_id`) records the
+rows `tasks/0003` assigned, so its reverse can undo only what it created. It is
+dropped with the compatibility window in Phase 8.
 
 ### `activity_activity` / `activity_comment`
 `Activity`: `organization`, `actor` (SET_NULL), `verb`, `summary`, optional

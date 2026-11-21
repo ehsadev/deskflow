@@ -7,6 +7,7 @@
     <h1>{{ task.title }}</h1>
     <p class="subtitle">
       <a href="{% url 'projects:detail' task.project.pk %}">{{ task.project.name }}</a>
+      · {% if task.team %}{{ task.team.name }}{% else %}<span class="error">No responsible team</span>{% endif %}
       · <span class="badge {% if task.status == 'done' %}badge-done{% elif task.status == 'blocked' %}badge-blocked{% else %}badge-open{% endif %}">{{ task.get_status_display }}</span>
       · {{ task.get_priority_display }} priority
     </p>
@@ -51,6 +52,7 @@
       <h2 style="margin-top:0">Details</h2>
       <table>
         <tbody>
+          <tr><th>Responsible team</th><td>{% if task.team %}{{ task.team.name }}{% else %}<span class="error">Not assigned</span>{% endif %}</td></tr>
           <tr><th>Assignee</th><td>{{ task.assignee.display_name|default:"Unassigned" }}</td></tr>
           <tr><th>Created by</th><td>{{ task.created_by.display_name|default:"—" }}</td></tr>
           <tr><th>Due date</th><td class="{% if task.is_overdue %}error{% endif %}">{{ task.due_date|default:"—" }}</td></tr>
@@ -74,6 +76,27 @@
         </div>
       {% else %}
         <p class="small muted">No further transitions from this state.</p>
+      {% endif %}
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">Responsible team</h2>
+      {% if connected_teams %}
+        <form method="post" action="{% url 'tasks:set_team' task.pk %}" class="actions" style="flex-wrap:wrap">
+          {% csrf_token %}
+          <select name="team" class="input" style="width:auto" required>
+            {% for team in connected_teams %}
+              <option value="{{ team.pk }}" {% if task.team_id == team.pk %}selected{% endif %}>{{ team.name }}</option>
+            {% endfor %}
+          </select>
+          <label class="small muted" style="display:flex;align-items:center;gap:6px">
+            <input type="checkbox" name="clear_assignee">
+            Clear the assignee if they are not in the new team
+          </label>
+          <button type="submit" class="btn btn-sm">Set team</button>
+        </form>
+      {% else %}
+        <p class="empty">Connect a team to this project first.</p>
       {% endif %}
     </div>
 

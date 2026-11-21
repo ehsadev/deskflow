@@ -20,7 +20,16 @@ from apps.tasks.services import (
 )
 from apps.tasks.transitions import allowed_targets, can_transition
 
-from .factories import add_member, make_org, make_project, make_task, make_user
+from .factories import (
+    add_member,
+    add_team_member,
+    connect_team,
+    make_org,
+    make_project,
+    make_task,
+    make_team,
+    make_user,
+)
 
 
 class TransitionTableTests(TestCase):
@@ -42,6 +51,8 @@ class TaskServiceTests(TestCase):
         self.owner = make_user("owner@example.com")
         self.organization = make_org("Acme", self.owner)
         self.project = make_project(self.organization, self.owner)
+        self.team = make_team(self.organization, name="Platform", creator=self.owner)
+        connect_team(self.project, self.team)
 
     def test_creation_records_activity(self):
         task = make_task(self.organization, self.project, self.owner)
@@ -86,6 +97,7 @@ class TaskServiceTests(TestCase):
             create_task(
                 organization=self.organization,
                 project=self.project,
+                team=self.team,
                 title="Cross-tenant assignment",
                 actor=self.owner,
                 assignee=outsider,
@@ -100,6 +112,7 @@ class TaskServiceTests(TestCase):
             create_task(
                 organization=self.organization,
                 project=foreign_project,
+                team=self.team,
                 title="Wrong project",
                 actor=self.owner,
             )
@@ -107,6 +120,7 @@ class TaskServiceTests(TestCase):
     def test_assign_task_records_activity(self):
         member = make_user("member@example.com")
         add_member(self.organization, member)
+        add_team_member(self.team, member)
         task = make_task(self.organization, self.project, self.owner)
 
         assign_task(task=task, assignee=member, actor=self.owner)
@@ -138,6 +152,7 @@ class TaskServiceTests(TestCase):
     def test_repeated_assignment_records_one_event_and_notification(self):
         member = make_user("member@example.com")
         add_member(self.organization, member)
+        add_team_member(self.team, member)
         task = make_task(self.organization, self.project, self.owner)
 
         assign_task(task=task, assignee=member, actor=self.owner)
@@ -189,6 +204,7 @@ class TaskServiceTests(TestCase):
         member = make_user("member@example.com")
         add_member(self.organization, member)
         task = make_task(self.organization, self.project, self.owner)
+        add_team_member(task.team, member)
 
         update_task(
             task=task,
@@ -345,6 +361,7 @@ class TaskEditWorkflowTests(TestCase):
         self.task = make_task(self.organization, self.project, self.owner)
         self.member = make_user("member@example.com")
         add_member(self.organization, self.member)
+        add_team_member(self.task.team, self.member)
 
         self.client.force_login(self.owner)
         session = self.client.session
@@ -499,6 +516,7 @@ class TaskClosedProjectTests(TestCase):
                     create_task(
                         organization=self.organization,
                         project=self.project,
+                        team=make_team(self.organization, creator=self.owner),
                         title="Should not be created",
                         actor=self.owner,
                     )

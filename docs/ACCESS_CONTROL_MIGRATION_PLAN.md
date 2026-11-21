@@ -280,8 +280,9 @@ real row, protected from deletion by `PROTECT`.
 | `tasks` | `0005_visibility_backfill` | `RunPython` setting `internal` / `NULL` |
 | `tasks` | `0006_team_not_null` | `AlterField(team, null=False)` — **only after reconciliation is empty** |
 | `tasks` | `0007_drop_backfill_log` *(Phase 8)* | drop `TaskTeamBackfillLog` |
-| `activity` | `0002_visibility` | `Comment.visibility/published_at/published_by`, `Activity.is_client_visible/client_summary` |
-| `activity` | `0003_visibility_backfill` | `RunPython` setting `internal` / `False` |
+| `activity` | `0002_add_team_assigned_verb` | `team_assigned` added to `activity_verb_valid` (Phase 4) |
+| `activity` | `0003_visibility` | `Comment.visibility/published_at/published_by`, `Activity.is_client_visible/client_summary` |
+| `activity` | `0004_visibility_backfill` | `RunPython` setting `internal` / `False` |
 | `notifications` | `0003_audience_and_reference` | `audience`, `object_type`, `object_id`, `payload_safe` |
 | `notifications` | `0004_legacy_payload_flags` | `RunPython` setting `audience` from the recipient's membership type, `payload_safe=False` for every existing row |
 
@@ -1469,8 +1470,10 @@ After a task has a team, an assignee who is not an active member of that team
 violates requirement 2.3. The plan never clears an assignee automatically:
 
 - `report_task_teams` lists `assignee_not_in_team` tasks.
-- `assign_task` gains the rule in Phase 6 (below); before enforcement, the
-  report is the only signal.
+- `assign_task` **enforces** the rule from Phase 4 on every write path (see the
+  implementation record in §6.9); absence of a team fails closed rather than
+  skipping the check. The read-time half — denying a task whose assignee is no
+  longer a member — still arrives with the resolver in Phase 6.
 - Resolution is one of two deliberate actions, both audited: reassign the task
   through `assign_task`, or add the person to the team through the team service
   (which is a real membership decision with its own permission check).
@@ -1523,6 +1526,71 @@ violates requirement 2.3. The plan never clears an assignee automatically:
 `Task.team` until Phase 6 enforcement, and Phase 7 publishing does not require it
 unless OPEN-3 resolves that way.
 
+### 6.9 Implementation record (Phase 4)
+
+**Schema.** `tasks/0002_team` adds the nullable `PROTECT` FK and
+`task_team_status_idx`; `tasks/0003_backfill_task_team` creates
+`TaskTeamBackfillLog`, runs the deterministic backfill and reverses only the rows
+it can prove it assigned; `activity/0002_add_team_assigned_verb` widens
+`activity_verb_valid` for `TEAM_ASSIGNED`. Phase 5's activity migrations are
+therefore `0003_visibility` and `0004_visibility_backfill`.
+
+**ProjectTeam write path.** Phase 2 created the join but nothing outside the
+backfill wrote it, so a project created after Phase 2 had no team a task could
+point at. `Project.save()` now mirrors its legacy `team` column into a link (a
+cross-tenant pair is skipped, never mirrored), `connect_team_to_project()` is the
+idempotent explicit association with the same-organization check, and
+`disconnect_team_from_project()` refuses while a task of the project still
+references the team and clears the legacy column when it named that team. No new
+UI: the project form remains the only surface and keeps its
+`require_role(Role.ADMIN)` gate.
+
+**Task integrity.** `Task.clean()` is the single structural rule: project and
+organization agree, the team belongs to that organization and is connected
+through `ProjectTeam`, a *new* task names a team, and an assignee is an active
+member of the organization **and** of the responsible team. Every write path
+reaches it through `full_clean()` — `create_task`, `assign_task`,
+`set_task_team`, `update_task`, `TaskForm`, the DRF serializer and the admin form.
+`create_task(team=...)` is required and never derived.
+
+`set_task_team(task, team, actor, clear_assignee=False)` is the only path that
+changes an existing task's team: it locks the task row (`of=("self",)`, because
+PostgreSQL refuses `FOR UPDATE` on the nullable team join), refuses a team the
+project has not declared, records `Activity(TEAM_ASSIGNED)` with the old and new
+ids, and refuses to drop an ineligible assignee unless the caller passes the
+explicit flag — which the activity metadata records. `update_task` validates a
+project/team change as one final state, so a move that strands the team writes
+nothing.
+
+**Assignee enforcement on write.** §6.4 deferred the `assign_task` rule to Phase
+6; the phase brief requires it earlier, so `assign_task` now refuses an assignee
+outside the responsible team and refuses to assign a task that has no team.
+Nothing on the read path changed: visibility and resolver enforcement remain
+Phase 6, and an already-invalid legacy row is reported, never rewritten.
+
+**Reconciliation.** `manage.py report_task_teams [--organization SLUG]
+[--format table|csv]` is read-only and prints identifiers plus one reason:
+`no_connected_team`, `unassigned_reconcilable` (one connected team; the backfill
+would have assigned it, but a human still decides), `ambiguous_team`,
+`cross_org_team`, `team_not_connected`, `assignee_not_in_team`. Summary counts go
+to stderr so `--format csv` stays machine-readable. The command never assigns a
+team.
+
+**Not applicable.** `Team` has no active/archived flag in this schema, so an
+"inactive team" is not a state; deletion is blocked by `PROTECT` while tasks
+reference the team, which is tested. There is no bulk task import path; a
+queryset `update()` bypasses `full_clean()` by design and is surfaced by the
+report (tested).
+
+**Tests.** `tests/test_task_team.py` (91 tests) covers the join's domain rules
+and the admin gate, task creation with a missing, foreign or disconnected team,
+direct model paths, `set_task_team` and the explicit clear flag, project moves,
+assignee eligibility (outside the team, an inactive assignment, a removed member,
+a teamless row), `PROTECT`, forms and views, the API (required `team_id`, scoped
+team lookup, nested team, PATCH), tenant isolation (404s and no team leakage), the
+report's reasons/read-only/idempotent behaviour, and the backfill's forward,
+reverse, preserve-on-human-change and forward-again passes.
+
 ---
 
 ## 7. Phase 5 — Visibility schema and safe backfill
@@ -1566,7 +1634,7 @@ CheckConstraint(
 Index(fields=["visibility", "published_at"], name="task_visibility_idx")
 ```
 
-`activity/0002_visibility`: `Comment.visibility` (`internal`|`client`, default
+`activity/0003_visibility`: `Comment.visibility` (`internal`|`client`, default
 `internal`), `published_at`, `published_by`;
 `Activity.is_client_visible` (default `False`), `client_summary` (blank text).
 `Comment` gets the same paired CHECK
@@ -1606,7 +1674,7 @@ authorization, rendering and link derivation (design §10.2d). The backfill in
 needs the resolver to decide `audience`, and the resolver does not exist until
 Phase 6.
 
-### 7.2 Backfill (`tasks/0005`, `activity/0003`)
+### 7.2 Backfill (`tasks/0005`, `activity/0004`)
 
 A single `UPDATE`-equivalent `RunPython`, chunked:
 
@@ -1640,7 +1708,7 @@ Reverse: set the added columns back to the default; nothing else.
 
 `migrate activity 0001 && migrate tasks 0001` would drop the columns, but
 `tasks 0001` would also drop `Task.team`. Roll back to the previous **phase
-migration** instead (`tasks 0003`, `activity 0001`) and drop only the visibility
+migration** instead (`tasks 0003`, `activity 0002`) and drop only the visibility
 fields if a code-level revert is needed. Documented because a naive
 `migrate <app> zero` here would be destructive.
 

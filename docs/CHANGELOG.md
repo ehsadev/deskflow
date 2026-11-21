@@ -7,6 +7,19 @@ versioning is Semantic Versioning.
 
 ### Added
 
+- **Task responsible team (access control phase 4).** Every task now has one
+  responsible team (`Task.team`, `PROTECT`). A new task cannot be created without
+  one through the HTML form, the API or the admin; the team must belong to the
+  task's organization and be connected to its project through `ProjectTeam`. An
+  assignee must be an active member of that team, and changing the team refuses
+  to drop an ineligible assignee unless the caller clears them explicitly.
+  `Project.save()` mirrors the legacy `team` column into a `ProjectTeam` link and
+  `connect_team_to_project()`/`disconnect_team_from_project()` are the explicit
+  association services. `manage.py report_task_teams` is a read-only
+  reconciliation report; `tasks/0003` backfills a team only when the project
+  declares exactly one, and logs what it assigned so its reverse is honest.
+  **Breaking for API clients that create tasks:** `team_id` is required.
+
 - **Public homepage.** Anonymous visitors now see a landing page at `/` that
   describes the implemented capabilities, the email-verification onboarding
   flow, a dashboard-style product preview, and the application's security

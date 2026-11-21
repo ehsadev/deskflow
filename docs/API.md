@@ -63,14 +63,25 @@ Filter: `?status=active`.
 | Method | Path | Notes |
 |---|---|---|
 | GET | `…/tasks/` | Filters: `status`, `priority`, `project`, `assignee=me` |
-| POST | `…/tasks/` | Creates through `create_task()`; records activity and notifications |
+| POST | `…/tasks/` | Creates through `create_task()`; `team_id` is **required**; records activity and notifications |
 | GET | `…/tasks/{id}/` | |
-| PATCH | `…/tasks/{id}/` | `status` is read-only |
+| PATCH | `…/tasks/{id}/` | `status` is read-only; `team_id` changes the responsible team |
 | GET/POST | `…/tasks/{id}/comments/` | `{"body": "…"}` |
 | POST | `…/tasks/{id}/transition/` | `{"status": "todo"}` — validated against the state machine |
-| POST | `…/tasks/{id}/assign/` | `{"assignee_id": 7}` or `null` |
+| POST | `…/tasks/{id}/assign/` | `{"assignee_id": 7}` or `null`; the assignee must be active on the responsible team |
 
 `PATCH` cannot change `status`; use `transition` so invalid moves are rejected.
+
+**Responsible team (Phase 4).** Creating a task requires `team_id`, and the team
+must be connected to the project (`ProjectTeam`). There is no derivation: a
+missing team returns `{"team_id": ["A responsible team is required."]}`, and a
+disconnected one returns `{"team_id": ["The team is not connected to the selected
+project."]}`. A task cannot be moved to a team from another organization (the id
+is not resolvable in the organization's scope). An assignee who is not an active
+member of the responsible team is rejected with `assignee_id`; assigning a task
+that has no team (a pre-Phase-4 row) is rejected with `team_id` until a team is
+set. Reading an unreconciled task is unaffected — `team` may be `null` until an
+operator assigns one through the reconciliation workflow.
 
 ### Tickets
 
@@ -113,6 +124,8 @@ curl -s -b cookies.txt -X POST \
   "title": "Fix the thing",
   "description": "",
   "project": 3,
+  "team": {"id": 4, "name": "Platform"},
+  "team_id": null,
   "status": "todo",
   "priority": "high",
   "assignee": {"id": 7, "email": "a@example.com", "full_name": "A"},

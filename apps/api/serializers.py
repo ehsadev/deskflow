@@ -7,9 +7,9 @@ from apps.accounts.models import User
 from apps.activity.models import Comment
 from apps.notifications.models import Notification
 from apps.organizations.models import Membership, Organization
-from apps.projects.models import CLOSED_PROJECT_STATUSES, Project
+from apps.projects.models import CLOSED_PROJECT_STATUSES, Project, ProjectTeam
 from apps.tasks.models import Task
-from apps.teams.models import Team
+from apps.teams.models import Team, TeamMembership
 from apps.tickets.models import Ticket
 
 
@@ -71,6 +71,13 @@ class TeamSerializer(serializers.ModelSerializer):
         read_only_fields = ("id", "created_at")
 
 
+class TeamBriefSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Team
+        fields = ("id", "name")
+        read_only_fields = fields
+
+
 class ProjectSerializer(serializers.ModelSerializer):
     class Meta:
         model = Project
@@ -101,6 +108,13 @@ class ProjectSerializer(serializers.ModelSerializer):
 
 
 class TaskSerializer(serializers.ModelSerializer):
+    """Task as the API exposes it.
+
+    ``team`` is the read-only nested responsible team; ``team_id`` is the only
+    writable form. Creation requires it (migration plan §6.5) and there is no
+    derivation: a client that omits it is told so rather than guessed at.
+    """
+
     assignee = UserBriefSerializer(read_only=True)
     assignee_id = serializers.PrimaryKeyRelatedField(
         source="assignee",
@@ -108,6 +122,18 @@ class TaskSerializer(serializers.ModelSerializer):
         write_only=True,
         required=False,
         allow_null=True,
+    )
+    team = TeamBriefSerializer(read_only=True)
+    team_id = serializers.PrimaryKeyRelatedField(
+        source="team",
+        queryset=Team.objects.all(),
+        write_only=True,
+        required=True,
+        allow_null=False,
+        error_messages={
+            "required": "A responsible team is required.",
+            "null": "A responsible team is required.",
+        },
     )
     is_overdue = serializers.BooleanField(read_only=True)
 
@@ -118,6 +144,8 @@ class TaskSerializer(serializers.ModelSerializer):
             "title",
             "description",
             "project",
+            "team",
+            "team_id",
             "status",
             "priority",
             "assignee",
@@ -129,6 +157,18 @@ class TaskSerializer(serializers.ModelSerializer):
             "updated_at",
         )
         read_only_fields = ("id", "status", "completed_at", "created_at", "updated_at")
+
+    def get_fields(self):
+        """Scope the writable team to the caller's organization.
+
+        A team id from another tenant then fails as an unknown object instead of
+        confirming that it exists (the established 404 shape).
+        """
+        fields = super().get_fields()
+        organization = self.context.get("organization")
+        if organization is not None:
+            fields["team_id"].queryset = Team.objects.filter(organization=organization)
+        return fields
 
     def validate_project(self, project):
         organization = self.context["organization"]
@@ -159,6 +199,64 @@ class TaskSerializer(serializers.ModelSerializer):
                 "Assignee must be an active member of the organization."
             )
         return user
+
+    def validate(self, attrs):
+        """Validate the project/team/assignee triple as a final state.
+
+        ``Task.clean()`` repeats the same rules inside the service, which is
+        authoritative; this is the API's field-shaped answer. On a PATCH the
+        instance supplies whatever the request omits, so an edit of an
+        unreconciled (team-less) task is still possible, while providing a team
+        is validated in full.
+        """
+        organization = self.context["organization"]
+        project = attrs.get("project", getattr(self.instance, "project", None))
+        team = attrs.get("team", getattr(self.instance, "team", None))
+        assignee = attrs.get("assignee", getattr(self.instance, "assignee", None))
+
+        if self.instance is None and team is None:
+            raise serializers.ValidationError(
+                {"team_id": ["A responsible team is required."]}
+            )
+        if "team" in attrs and team is None:
+            raise serializers.ValidationError(
+                {"team_id": ["A responsible team is required."]}
+            )
+        if team is not None:
+            if team.organization_id != organization.pk:
+                raise serializers.ValidationError(
+                    {"team_id": ["Team belongs to another organization."]}
+                )
+            if (
+                project is not None
+                and not ProjectTeam.objects.filter(project=project, team=team).exists()
+            ):
+                raise serializers.ValidationError(
+                    {"team_id": ["The team is not connected to the selected project."]}
+                )
+
+        if "assignee" in attrs and assignee is not None:
+            if team is None:
+                raise serializers.ValidationError(
+                    {
+                        "team_id": [
+                            "Assign a responsible team before assigning the task."
+                        ]
+                    }
+                )
+            if (
+                not TeamMembership.objects.active()
+                .filter(team=team, user=assignee)
+                .exists()
+            ):
+                raise serializers.ValidationError(
+                    {
+                        "assignee_id": [
+                            "Assignee must be an active member of the responsible team."
+                        ]
+                    }
+                )
+        return attrs
 
 
 class TicketSerializer(serializers.ModelSerializer):
