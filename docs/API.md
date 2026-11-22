@@ -73,15 +73,38 @@ Filter: `?status=active`.
 `PATCH` cannot change `status`; use `transition` so invalid moves are rejected.
 
 **Responsible team (Phase 4).** Creating a task requires `team_id`, and the team
-must be connected to the project (`ProjectTeam`). There is no derivation: a
-missing team returns `{"team_id": ["A responsible team is required."]}`, and a
-disconnected one returns `{"team_id": ["The team is not connected to the selected
-project."]}`. A task cannot be moved to a team from another organization (the id
-is not resolvable in the organization's scope). An assignee who is not an active
-member of the responsible team is rejected with `assignee_id`; assigning a task
-that has no team (a pre-Phase-4 row) is rejected with `team_id` until a team is
-set. Reading an unreconciled task is unaffected — `team` may be `null` until an
-operator assigns one through the reconciliation workflow.
+must be connected to the project (`ProjectTeam`). There is no derivation.
+`team` is the read-only nested representation; `team_id` is write-only and never
+appears in a response, and `assignee_id` is write-only in the same way.
+
+```bash
+# Create a task with an explicit responsible team
+curl -s -b cookies.txt -X POST \
+  -H "Content-Type: application/json" -H "X-CSRFToken: $CSRF" \
+  -d '{"title":"Fix the thing","project":"<project-uuid>","team_id":"<team-uuid>","priority":"high"}' \
+  "http://127.0.0.1:8000/api/v1/organizations/acme/tasks/"
+```
+
+Actual error payloads (field-keyed, HTTP 400):
+
+| Case | Response |
+|---|---|
+| `team_id` omitted or `null` | `{"team_id": ["A responsible team is required."]}` |
+| team belongs to another organization | `{"team_id": ["Invalid pk \"…\" - object does not exist."]}` — the field's queryset is tenant-scoped |
+| team not connected to the project | `{"team_id": ["The team is not connected to the selected project."]}` |
+| new assignee outside the responsible team | `{"assignee_id": ["Assignee must be an active member of the responsible team."]}` |
+| new assignee outside the organization | `{"assignee_id": ["Assignee must be an active member of the organization."]}` |
+
+`PATCH` that omits `team_id` keeps the current team; `{"team_id": null}` is
+refused. Reading an unreconciled task is unaffected: `team` may be `null` until
+an operator assigns one through the reconciliation workflow.
+
+**Assignee eligibility is checked on assignment, not on every write.** A person
+who has left the responsible team (or the organization) keeps the tasks they
+already hold: transitions, comments and unrelated `PATCH`es still work and the
+assignee is preserved. Assigning them a task, or moving the task to a team they
+are not on without clearing or replacing them, is still refused. An assignee
+field that re-submits the current value is not treated as a new assignment.
 
 ### Tickets
 
@@ -111,25 +134,28 @@ curl -s -b cookies.txt \
 curl -s -b cookies.txt -X POST \
   -H "Content-Type: application/json" -H "X-CSRFToken: $CSRF" \
   -d '{"status":"in_review"}' \
-  "http://127.0.0.1:8000/api/v1/organizations/acme/tasks/12/transition/"
+  "http://127.0.0.1:8000/api/v1/organizations/acme/tasks/<task-uuid>/transition/"
 ```
 
 ## Response shapes
 
-`Task`:
+`Task` (identifiers are UUIDs; `team` and `assignee` are the nested read
+representations, and the write-only `team_id`/`assignee_id` never appear):
 
 ```json
 {
-  "id": 12,
+  "id": "01a1f4c2-9b6e-7c31-8a4d-2f0e6b7c9d10",
   "title": "Fix the thing",
   "description": "",
-  "project": 3,
-  "team": {"id": 4, "name": "Platform"},
-  "team_id": null,
+  "project": "01a1f0aa-3c72-7d55-9e21-6b8f0a1c2d34",
+  "team": {"id": "01a1f21b-4d18-7a02-b3c7-8e5f9a0b1c22", "name": "Platform"},
   "status": "todo",
   "priority": "high",
-  "assignee": {"id": 7, "email": "a@example.com", "full_name": "A"},
-  "assignee_id": null,
+  "assignee": {
+    "id": "01a1f30c-5e29-7f43-a1b8-7d6e4c2a9f01",
+    "email": "a@example.com",
+    "full_name": "A"
+  },
   "due_date": "2026-12-01",
   "is_overdue": false,
   "completed_at": null,
@@ -138,7 +164,9 @@ curl -s -b cookies.txt -X POST \
 }
 ```
 
-`assignee_id` is write-only; `assignee` is the expanded read representation.
+`team_id` and `assignee_id` are write-only; `team` and `assignee` are the
+expanded read representations. `team` is `null` only for a task that pre-dates
+Phase 4 and has not been reconciled.
 
 ## Deliberate omissions
 

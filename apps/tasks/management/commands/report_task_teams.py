@@ -7,6 +7,11 @@ assigns no team, and clears no assignee.
 
 Identifiers only — the organization slug plus project, task and team ids. No
 titles, email addresses or other tenant content is printed.
+
+The rows read are scoped to the tasks in the report: team assignments only for
+the teams those tasks reference, and organization memberships only for the
+organizations in scope, so a large installation does not load every membership
+in the database (plan §6.10).
 """
 
 from __future__ import annotations
@@ -15,14 +20,17 @@ import csv
 
 from django.core.management.base import BaseCommand, CommandError
 
-from apps.organizations.models import Organization
+from apps.organizations.models import Membership, Organization
 from apps.projects.models import ProjectTeam
 from apps.tasks.models import Task
-from apps.teams.models import TeamMembership
+from apps.teams.models import Team, TeamMembership
 
 #: One reason per task. ``unassigned_reconcilable`` is the only case a
 #: deterministic rule could repair, and it is still a human decision: a project
-#: may have gained its first team after the migration ran.
+#: may have gained its first team after the migration ran. ``cross_org_team``
+#: covers both a task whose own team belongs to another organization and a
+#: team-less task whose only connected teams do — neither can be repaired
+#: through ``set_task_team()``, so neither is reported as reconcilable.
 NO_CONNECTED_TEAM = "no_connected_team"
 UNASSIGNED_RECONCILABLE = "unassigned_reconcilable"
 AMBIGUOUS_TEAM = "ambiguous_team"
@@ -74,13 +82,26 @@ class Command(BaseCommand):
             tasks = tasks.filter(organization=organization)
 
         links = self._links(tasks)
-        members = self._team_members()
+        scope = tasks.order_by()
+        team_ids = {
+            team_id
+            for team_id in scope.values_list("team_id", flat=True).distinct()
+            if team_id
+        }
+        organization_ids = set(
+            scope.values_list("organization_id", flat=True).distinct()
+        )
+        members = self._team_members(team_ids)
+        people = self._active_organization_members(organization_ids)
+        team_organizations = self._team_organizations(
+            team_ids | {team_id for ids in links.values() for team_id in ids}
+        )
         rows = []
         counts = {reason: 0 for reason in REASONS}
         inspected = 0
         for task in tasks.iterator(chunk_size=500):
             inspected += 1
-            reason = self._reason(task, links, members)
+            reason = self._reason(task, links, members, people, team_organizations)
             if reason is None:
                 continue
             counts[reason] += 1
@@ -120,11 +141,13 @@ class Command(BaseCommand):
             links.setdefault(project_id, set()).add(team_id)
         return links
 
-    def _team_members(self) -> dict:
-        """Active team assignments, keyed by team id."""
+    def _team_members(self, team_ids) -> dict:
+        """Active team assignments for the teams in scope, keyed by team id."""
         members: dict = {}
+        if not team_ids:
+            return members
         pairs = (
-            TeamMembership.objects.filter(is_active=True)
+            TeamMembership.objects.filter(is_active=True, team_id__in=team_ids)
             .values_list("team_id", "user_id")
             .iterator(chunk_size=500)
         )
@@ -132,12 +155,50 @@ class Command(BaseCommand):
             members.setdefault(team_id, set()).add(user_id)
         return members
 
-    def _reason(self, task, links, members) -> str | None:
+    def _active_organization_members(self, organization_ids) -> set:
+        """Active memberships in scope, as ``(organization_id, user_id)`` pairs.
+
+        Team membership alone is not eligibility: the person must still be an
+        active member of the organization the task belongs to.
+        """
+        if not organization_ids:
+            return set()
+        pairs = (
+            Membership.objects.active()
+            .filter(organization_id__in=organization_ids)
+            .values_list("organization_id", "user_id")
+            .iterator(chunk_size=500)
+        )
+        return set(pairs)
+
+    def _team_organizations(self, team_ids) -> dict:
+        """The owning organization of each team in scope, keyed by team id."""
+        organizations: dict = {}
+        if not team_ids:
+            return organizations
+        pairs = (
+            Team.objects.filter(pk__in=team_ids)
+            .values_list("pk", "organization_id")
+            .iterator(chunk_size=500)
+        )
+        return dict(pairs)
+
+    def _reason(self, task, links, members, people, team_organizations) -> str | None:
         connected = links.get(task.project_id, set())
         if task.team_id is None:
             if not connected:
                 return NO_CONNECTED_TEAM
-            if len(connected) > 1:
+            # Only a team of this task's own organization can be chosen: a
+            # foreign candidate makes the task look reconcilable when no
+            # remediation through `set_task_team()` can succeed.
+            candidates = {
+                team_id
+                for team_id in connected
+                if team_organizations.get(team_id) == task.organization_id
+            }
+            if not candidates:
+                return CROSS_ORG_TEAM
+            if len(candidates) > 1:
                 return AMBIGUOUS_TEAM
             return UNASSIGNED_RECONCILABLE
         if (
@@ -147,8 +208,9 @@ class Command(BaseCommand):
             return CROSS_ORG_TEAM
         if task.team_id not in connected:
             return TEAM_NOT_CONNECTED
-        if task.assignee_id and task.assignee_id not in members.get(
-            task.team_id, set()
+        if task.assignee_id and not (
+            (task.organization_id, task.assignee_id) in people
+            and task.assignee_id in members.get(task.team_id, set())
         ):
             return ASSIGNEE_NOT_IN_TEAM
         return None

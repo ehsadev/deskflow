@@ -5,16 +5,31 @@ timestamps, and the activity ledger cannot drift apart.
 
 Phase 4 adds the responsible-team rules (design §5.9, migration plan §6):
 
-* ``create_task`` requires a team and an assignee who is an active member of it;
+* ``create_task`` requires a team and validates the assignee against it;
 * ``set_task_team`` is the only path that changes an existing task's team, and
   it refuses to silently drop an assignee who is not a member of the new team;
 * ``assign_task`` refuses an assignee outside the task's responsible team, and
   refuses to assign a task that has no team at all (fail closed until the
   reconciliation report has been worked through).
 
-Structural validation (same organization, connected to the project) lives in
-``Task.clean()`` and is reached through ``full_clean()`` on every path, so the
-services do not restate it.
+Assignee *eligibility* is enforced by the operations that introduce an assignee,
+never by ``Task.clean()``. It is a time-dependent rule, not a property of the
+row: a person can leave a team or an organization while the tasks they hold are
+still open, and those tasks must keep moving through their lifecycle (design
+§5.11, plan §6.10). Structural rules (same organization, connected to the
+project) stay in ``Task.clean()`` and are reached through ``full_clean()`` on
+every path.
+
+Locking (plan §6.10). A write that checks or changes the project/team pair takes
+the project row lock before the check, so the pair it validates is the pair it
+writes. ``create_task`` locks the project it saves. An existing-task write locks
+the task row first (the row it updates) and then that task's project; no path in
+the repository locks a project and then an existing task row, so the two orders
+cannot form a cycle. ``disconnect_team_from_project()`` holds the same project
+lock, so a connection cannot be removed between the check and the task write. A
+*new* assignment then locks ``Membership`` and ``TeamMembership`` in that order,
+the order ``remove_member()`` takes, so a revocation cannot commit between the
+eligibility check and the write.
 """
 
 from __future__ import annotations
@@ -28,7 +43,7 @@ from apps.activity.models import ActivityVerb
 from apps.activity.services import record_activity
 from apps.notifications import events as notification_events
 from apps.organizations.models import Membership
-from apps.projects.models import CLOSED_PROJECT_STATUSES
+from apps.projects.models import CLOSED_PROJECT_STATUSES, Project
 
 from .models import Task, TaskStatus
 from .transitions import can_transition
@@ -36,6 +51,13 @@ from .transitions import can_transition
 TEAM_REQUIRED_MESSAGE = "A responsible team is required."
 TEAM_MEMBER_REQUIRED_MESSAGE = (
     "The assignee must be an active member of the responsible team."
+)
+ASSIGNEE_ORGANIZATION_REQUIRED_MESSAGE = (
+    "The assignee must be an active organization member."
+)
+INELIGIBLE_NEW_TEAM_MESSAGE = (
+    "The assignee is not an active member of the new responsible team; reassign "
+    "the task or clear the assignee explicitly."
 )
 
 # Fields whose change is material enough for the ledger. Status, assignee and
@@ -66,6 +88,95 @@ def _team_required_error() -> ValidationError:
     )
 
 
+def _lock_project(project: Project) -> Project:
+    """Lock the project row a team-connection check is validated against.
+
+    The same lock is taken by ``disconnect_team_from_project()`` and by every
+    task write, which is what makes "the team is still connected" true at the
+    moment the task is written (plan §6.10).
+    """
+    return Project.objects.select_for_update().get(pk=project.pk)
+
+
+def _lock_task(task: Task, *, relations: tuple[str, ...] = ("project", "team")) -> Task:
+    """Lock the task row, with the relations the checks read.
+
+    ``of=("self",)`` keeps the lock on the task: ``team`` is nullable, and
+    PostgreSQL refuses ``FOR UPDATE`` on the nullable side of an outer join.
+    """
+    return (
+        Task.objects.select_for_update(of=("self",))
+        .select_related(*relations)
+        .get(pk=task.pk)
+    )
+
+
+def _require_eligible_assignee(*, organization_id, team_id, assignee: User) -> None:
+    """Lock and check that ``assignee`` may be given this task right now.
+
+    Only a *new* assignment calls this: keeping an assignee who has since left
+    is the state this phase accepts and reports, never rewrites (design §5.11).
+    The two rows the decision reads are locked in the order ``remove_member()``
+    takes them (the ``Membership``, then the ``TeamMembership``), so a
+    revocation either lands first — and this call refuses — or lands after the
+    assignment commits, leaving a historical assignment for the report to list
+    and Phase 6 to deny at read time.
+    """
+    from apps.teams.models import TeamMembership
+
+    membership = (
+        Membership.objects.select_for_update(of=("self",))
+        .filter(
+            organization_id=organization_id,
+            user_id=assignee.pk,
+            is_active=True,
+            organization__is_active=True,
+        )
+        .first()
+    )
+    if membership is None:
+        raise ValidationError({"assignee": ASSIGNEE_ORGANIZATION_REQUIRED_MESSAGE})
+
+    assignment = (
+        TeamMembership.objects.select_for_update(of=("self",))
+        .filter(team_id=team_id, user_id=assignee.pk, is_active=True)
+        .first()
+    )
+    if assignment is None:
+        raise ValidationError(
+            {
+                "assignee": ValidationError(
+                    TEAM_MEMBER_REQUIRED_MESSAGE, code="assignee_not_in_team"
+                )
+            }
+        )
+
+
+def _assignee_transition_metadata(*, previous_assignee_id, assignee_id) -> dict:
+    """How the responsible-team event describes the assignee.
+
+    Derived from the operation's *final* state, so a combined team and assignee
+    edit cannot report a clear that the assignment then undoes. ``cleared`` and
+    ``replaced`` are the two ways an assignee changes; ``retained`` says the
+    person did not (plan §6.10).
+    """
+    return {
+        "assignee_cleared": previous_assignee_id is not None and assignee_id is None,
+        "assignee_replaced": (
+            previous_assignee_id is not None
+            and assignee_id is not None
+            and assignee_id != previous_assignee_id
+        ),
+        "assignee_retained": (
+            previous_assignee_id is not None and assignee_id == previous_assignee_id
+        ),
+        "previous_assignee_id": (
+            str(previous_assignee_id) if previous_assignee_id else None
+        ),
+        "assignee_id": str(assignee_id) if assignee_id else None,
+    }
+
+
 @transaction.atomic
 def create_task(
     *,
@@ -80,7 +191,11 @@ def create_task(
     due_date=None,
     actor: User,
 ) -> Task:
-    if project.status in CLOSED_PROJECT_STATUSES:
+    # The project is locked before its status and its team connection are read:
+    # the row that is validated is the row the task is written against, and a
+    # concurrent disconnect cannot slip between the check and the insert.
+    locked_project = _lock_project(project)
+    if locked_project.status in CLOSED_PROJECT_STATUSES:
         raise ValidationError(
             {
                 "project": "New tasks cannot be created in a completed or archived project."
@@ -90,10 +205,14 @@ def create_task(
         # No derivation, no default: two connected teams have no single correct
         # answer, and a project without one has none either (plan §6.5).
         raise _team_required_error()
+    if assignee is not None:
+        _require_eligible_assignee(
+            organization_id=organization.pk, team_id=team.pk, assignee=assignee
+        )
 
     task = Task(
         organization=organization,
-        project=project,
+        project=locked_project,
         team=team,
         title=title.strip(),
         description=description,
@@ -111,7 +230,7 @@ def create_task(
         verb=ActivityVerb.CREATED,
         summary=f"{actor.display_name} created task “{task.title}”",
         task=task,
-        project=project,
+        project=locked_project,
         metadata={"team_id": str(task.team_id)},
     )
     if assignee is not None:
@@ -121,7 +240,7 @@ def create_task(
             verb=ActivityVerb.ASSIGNED,
             summary=f"{actor.display_name} assigned “{task.title}” to {assignee.display_name}",
             task=task,
-            project=project,
+            project=locked_project,
             metadata={"assignee_id": str(assignee.pk)},
         )
         notification_events.task_assigned(task=task, actor=actor)
@@ -130,7 +249,12 @@ def create_task(
 
 @transaction.atomic
 def change_task_status(*, task: Task, new_status: str, actor: User) -> Task:
-    """Move a task through its lifecycle, rejecting invalid transitions."""
+    """Move a task through its lifecycle, rejecting invalid transitions.
+
+    The structural rules are re-checked, but not the assignee's eligibility: a
+    person who has left the team does not freeze the task they hold
+    (plan §6.10).
+    """
     locked = Task.objects.select_for_update().get(pk=task.pk)
     previous = locked.status
 
@@ -176,22 +300,22 @@ def set_task_team(
     """Change a task's single responsible team, preserving every invariant.
 
     ``team`` must be connected to the task's project; that check lives in
-    ``Task.clean()`` and runs under the row lock taken here. An assignee who is
-    not an active member of the new team is never dropped silently: the call is
-    refused unless the caller passes ``clear_assignee=True``, which is an
-    explicit, audited decision. Passing ``None`` is refused — the service never
-    unsets a responsible team, because that would create the legacy-open state
-    this phase exists to eliminate.
+    ``Task.clean()`` and runs under the task and project locks taken here. An
+    assignee who is not an active member of the new team is never dropped
+    silently: the call is refused unless the caller passes
+    ``clear_assignee=True``, which is an explicit, audited decision. Passing
+    ``None`` is refused — the service never unsets a responsible team, because
+    that would create the legacy-open state this phase exists to eliminate.
     """
-    # ``of=("self",)`` locks the task row only: ``team`` is nullable, and
-    # PostgreSQL refuses FOR UPDATE on the nullable side of an outer join.
-    locked = (
-        Task.objects.select_for_update(of=("self",))
-        .select_related("project", "team")
-        .get(pk=task.pk)
-    )
     if team is None:
         raise _team_required_error()
+
+    locked = _lock_task(task)
+    # Taking the project lock is what serializes this check with
+    # `disconnect_team_from_project()`: either the disconnect commits first and
+    # the connection check below fails, or this write holds the project until
+    # the new team is committed.
+    _lock_project(locked.project)
 
     previous_team_id = locked.team_id
     previous_assignee_id = locked.assignee_id
@@ -232,9 +356,9 @@ def set_task_team(
         metadata={
             "from_team_id": str(previous_team_id) if previous_team_id else None,
             "to_team_id": str(team.pk),
-            "assignee_cleared": assignee_cleared,
-            "previous_assignee_id": (
-                str(previous_assignee_id) if previous_assignee_id else None
+            **_assignee_transition_metadata(
+                previous_assignee_id=previous_assignee_id,
+                assignee_id=locked.assignee_id,
             ),
         },
     )
@@ -250,9 +374,10 @@ def assign_task(*, task: Task, assignee: User | None, actor: User) -> Task:
     )
 
     target_id = assignee.pk if assignee is not None else None
-    if target_id is None and locked.assignee_id is None:
-        # Clearing nobody is not a business event. Checked before the team rule
-        # so a legacy task with no team and no assignee stays editable.
+    if locked.assignee_id == target_id:
+        # Re-submitting the current assignee is not a new assignment: it grants
+        # no eligibility, and a historical assignee who has since left must not
+        # block an unrelated edit or a clear (plan §6.10).
         return locked
 
     # The business rule lives here, not only in the callers: whoever invokes
@@ -267,26 +392,11 @@ def assign_task(*, task: Task, assignee: User | None, actor: User) -> Task:
                     )
                 }
             )
-        if (
-            not Membership.objects.active()
-            .filter(organization=locked.organization, user_id=assignee.pk)
-            .exists()
-        ):
-            raise ValidationError(
-                "The assignee must be an active member of the organization."
-            )
-        if not _assignee_in_team(locked.team_id, assignee.pk):
-            raise ValidationError(
-                {
-                    "assignee": ValidationError(
-                        TEAM_MEMBER_REQUIRED_MESSAGE, code="assignee_not_in_team"
-                    )
-                }
-            )
-
-    if locked.assignee_id == target_id:
-        # Re-submitting the same assignee is not a business event.
-        return locked
+        _require_eligible_assignee(
+            organization_id=locked.organization_id,
+            team_id=locked.team_id,
+            assignee=assignee,
+        )
 
     locked.assignee = assignee
     locked.full_clean()
@@ -311,17 +421,26 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
     """Apply an edit through one path, whatever the caller (form or API).
 
     Material field changes produce a single ``UPDATED`` entry; assignment and
-    the responsible team are delegated to :func:`assign_task` and
-    :func:`set_task_team`, so each keeps its own event and notification.
+    the responsible team are delegated to :func:`assign_task` and the team rules
+    below, so each keeps its own event and notification.
 
     ``team=None`` means "not provided" rather than "clear": the responsible team
     is never unset (the legacy-open state is what Phase 4 reconciles away).
+
+    Assignee eligibility is re-checked only when the edit introduces an assignee
+    or changes the responsible team. An existing assignee who has since left is
+    retained by an unrelated edit, and is refused when the team moves under them
+    (plan §6.10).
     """
-    locked = (
-        Task.objects.select_for_update(of=("self",))
-        .select_related("project", "team")
-        .get(pk=task.pk)
-    )
+    locked = _lock_task(task)
+
+    target_project = locked.project
+    pair_in_changes = "project" in changes or "team" in changes
+    if pair_in_changes:
+        # The pair is validated against the project that is actually saved, and
+        # that project is locked first (plan §6.10).
+        target_project = _lock_project(changes.get("project") or locked.project)
+
     changed: list[str] = []
 
     for field in TASK_UPDATED_FIELDS:
@@ -330,12 +449,14 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
         value = changes[field]
         if field == "title" and isinstance(value, str):
             value = value.strip()
-        current = getattr(locked, field)
         if field == "project":
-            current_id = locked.project_id
-            if current_id == (value.pk if value is not None else None):
+            if locked.project_id == target_project.pk:
                 continue
-        elif current == value:
+            locked.project = target_project
+            changed.append(field)
+            continue
+        current = getattr(locked, field)
+        if current == value:
             continue
         setattr(locked, field, value)
         changed.append(field)
@@ -347,7 +468,8 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
     if team_changed:
         locked.team = new_team
 
-    if team_changed and "assignee" in changes:
+    assignee_in_changes = "assignee" in changes
+    if team_changed and assignee_in_changes:
         # A reassignment submitted in the same edit authorises the temporary
         # clear; the new assignee is validated by `assign_task` below and the
         # old one is only dropped because the caller replaced them.
@@ -355,10 +477,24 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
         if pending is None or pending.pk != previous_assignee_id:
             locked.assignee = None
 
+    if (
+        team_changed
+        and locked.assignee_id is not None
+        and not _assignee_in_team(locked.team_id, locked.assignee_id)
+    ):
+        # Replacing or clearing the assignee in the same edit is the explicit
+        # decision this rule asks for; retaining them is refused (plan §6.3).
+        raise ValidationError(
+            {
+                "assignee": ValidationError(
+                    INELIGIBLE_NEW_TEAM_MESSAGE, code="assignee_not_in_team"
+                )
+            }
+        )
+
     if changed or team_changed:
         # Validates the final state as a pair: a project move that strands the
-        # team, or a team change that strands the assignee, is refused here and
-        # no part of the edit is written.
+        # team is refused here and no part of the edit is written.
         locked.full_clean()
         update_fields = [*changed, *(["team"] if team_changed else []), "updated_at"]
         locked.save(update_fields=update_fields)
@@ -373,6 +509,13 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
                 metadata={"fields": changed},
             )
         if team_changed:
+            # The metadata describes the *final* assignee of this edit, which
+            # the assignment below may still change; the row is written in the
+            # same transaction, so a refusal leaves neither behind.
+            final_assignee_id = locked.assignee_id
+            if assignee_in_changes:
+                pending = changes["assignee"]
+                final_assignee_id = pending.pk if pending is not None else None
             record_activity(
                 organization=locked.organization,
                 actor=actor,
@@ -388,16 +531,14 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
                         str(previous_team_id) if previous_team_id else None
                     ),
                     "to_team_id": str(locked.team_id),
-                    "assignee_cleared": (
-                        previous_assignee_id is not None and locked.assignee_id is None
-                    ),
-                    "previous_assignee_id": (
-                        str(previous_assignee_id) if previous_assignee_id else None
+                    **_assignee_transition_metadata(
+                        previous_assignee_id=previous_assignee_id,
+                        assignee_id=final_assignee_id,
                     ),
                 },
             )
 
-    if "assignee" in changes:
+    if assignee_in_changes:
         locked = assign_task(task=locked, assignee=changes["assignee"], actor=actor)
 
     return locked

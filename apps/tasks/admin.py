@@ -1,12 +1,72 @@
 from __future__ import annotations
 
+from django import forms
 from django.contrib import admin
+from django.core.exceptions import ValidationError
+
+from apps.organizations.models import Membership
+from apps.teams.models import TeamMembership
 
 from .models import Task
 
 
+class TaskAdminForm(forms.ModelForm):
+    """The admin is a write path, so it checks a *new* assignment.
+
+    ``Task.clean()`` no longer enforces assignee eligibility — it is
+    time-dependent (migration plan §6.10) — so the admin form applies the same
+    rule as the services: an assignee or team change must leave the person an
+    active member of the organization and of the responsible team, while an
+    unrelated edit of an existing ineligible assignment is allowed.
+    """
+
+    class Meta:
+        model = Task
+        fields = "__all__"
+
+    def clean(self):
+        cleaned = super().clean()
+        team = cleaned.get("team")
+        assignee = cleaned.get("assignee")
+        if team is None or assignee is None:
+            return cleaned
+
+        adding = self.instance._state.adding
+        team_changed = adding or team.pk != self.instance.team_id
+        assignee_changed = adding or assignee.pk != self.instance.assignee_id
+        if not (team_changed or assignee_changed):
+            return cleaned
+
+        organization = cleaned.get("organization")
+        if organization is None:
+            # The missing field is already a form error; nothing to check yet.
+            return cleaned
+        if not (
+            Membership.objects.active()
+            .filter(organization=organization, user=assignee)
+            .exists()
+        ):
+            raise ValidationError(
+                {"assignee": "The assignee must be an active organization member."}
+            )
+        if (
+            not TeamMembership.objects.active()
+            .filter(team=team, user=assignee)
+            .exists()
+        ):
+            raise ValidationError(
+                {
+                    "assignee": (
+                        "The assignee must be an active member of the responsible team."
+                    )
+                }
+            )
+        return cleaned
+
+
 @admin.register(Task)
 class TaskAdmin(admin.ModelAdmin):
+    form = TaskAdminForm
     list_display = (
         "title",
         "organization",

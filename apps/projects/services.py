@@ -113,6 +113,12 @@ def disconnect_team_from_project(*, project: Project, team) -> bool:
     removable. When the removed team is also the legacy ``Project.team`` value,
     the compatibility column is cleared in the same transaction: leaving it
     would re-create the link on the project's next save.
+
+    The project row lock is the serialization contract with the task writes
+    (migration plan §6.10): a concurrent ``create_task``/``set_task_team`` holds
+    the same lock while it validates the connection and writes the task, so this
+    check either sees that task and refuses, or runs first and the task write
+    finds no link.
     """
     locked = Project.objects.select_for_update().get(pk=project.pk)
     if locked.tasks.filter(team=team).exists():

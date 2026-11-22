@@ -107,8 +107,17 @@ class Project(TimeStampedModel):
         nothing in the schema can tell the two apart. A cross-organization pair
         is not mirrored — ``clean()`` refuses it on the service paths, and a
         bypassing write must not create a link across tenants.
+
+        ``update_fields`` is honoured: a save that did not persist ``team`` must
+        not mirror an in-memory value the database does not hold, or a stale
+        instance could resurrect a link that ``disconnect_team_from_project()``
+        removed (migration plan §6.10).
         """
+        update_fields = kwargs.get("update_fields")
+        team_persisted = update_fields is None or "team" in update_fields
         super().save(*args, **kwargs)
+        if not team_persisted:
+            return
         team_id = self.team_id
         if not (team_id and self.organization_id):
             return

@@ -3,7 +3,7 @@
 > **Single source of truth.** If this file and any other document disagree, this
 > file is correct. Update it at the end of every phase.
 
-**Last updated:** 2026-11-21
+**Last updated:** 2026-11-22
 **Version:** 0.1.0
 **Current phase:** 00–17, 19 and 20 complete; 18 has every application-level item
 complete with deployment verification still outstanding (see `ROADMAP.md`)
@@ -28,7 +28,8 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **865 tests, OK** in 1,241.479 s (PostgreSQL 17) |
+| Test suite | `manage.py test tests` | **901 tests, OK** in 1,226.195 s (PostgreSQL 17) |
+| Access-control phase 4 review fixes | `manage.py test tests.test_task_team`; 14 related modules; `manage.py test tests` | 120 OK (202 s) focused; 395 OK (711 s) across `test_tasks`, `test_api`, `test_dashboard`, `test_query_counts`, `test_smoke_pages`, `test_admin_ops`, `test_security_regressions`, `test_identifiers`, `test_organizations`, `test_team_permissions`, `test_access`, `test_access_phase3`, `test_legacy_role_compat`, `test_organization_invariants`; 901 OK in 1,226 s full — the full run is the last check and covers the final tree. A two-connection `TransactionTestCase` proves the disconnect waits for the task write's project lock |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
@@ -204,19 +205,41 @@ transaction and assigned after commit.
 
 Phase 4 adds the single responsible team. `Task.team` is a `PROTECT` FK,
 nullable only for rows that pre-date the phase; a new task cannot be created
-without one (HTML, API and admin all reach `Task.clean()`), the team must belong
-to the task's organization and be connected through `ProjectTeam`, and an
-assignee must be an active member of that team. `set_task_team()` is the only
-path that changes an existing task's team and refuses to drop an ineligible
-assignee without the explicit `clear_assignee` flag. `Project.save()` now mirrors
-its legacy `team` column into a `ProjectTeam` link, and
+without one (HTML, API and admin all reach `Task.clean()`), and the team must
+belong to the task's organization and be connected through `ProjectTeam`.
+
+Assignee eligibility is **not** a `Task.clean()` rule — it is time-dependent, so
+it is enforced by the operations that introduce an assignment (`create_task`,
+`assign_task`, a team change through `set_task_team`/`update_task`, the HTML
+form, the API serializer and the admin form). A person who leaves a team keeps
+the tasks they hold: transitions, edits and comments still work, and
+re-submitting the current assignee is not re-validated; a new assignment to them,
+or a team move that leaves them ineligible, is still refused. `set_task_team()`
+is the only path that changes an existing task's team and refuses to drop an
+ineligible assignee without the explicit `clear_assignee` flag.
+
+`Project.save()` mirrors its legacy `team` column into a `ProjectTeam` link only
+when the save persisted that column (`update_fields` is honoured), the project
+edit form writes both in one transaction, and
 `connect_team_to_project()`/`disconnect_team_from_project()` are the explicit
-association services (the latter refuses while tasks reference the team).
+association services. `POST /projects/<id>/teams/<team>/disconnect/` is the
+organization-admin-only unlink surface; it refuses while tasks reference the
+team. Task writes and the disconnect take the same project row lock (a new
+assignment also locks the membership rows), so a link cannot be removed between
+the connection check and the task write.
+
 `manage.py report_task_teams` is a read-only worklist of tasks with
 `no_connected_team`, `unassigned_reconcilable`, `ambiguous_team`,
-`cross_org_team`, `team_not_connected` or `assignee_not_in_team`; the backfill
-(`tasks/0003`) assigned a team only when the project declared exactly one, and
-recorded what it changed so its reverse is honest.
+`cross_org_team`, `team_not_connected` or `assignee_not_in_team`; it requires an
+active organization membership as well as a team assignment, never calls a
+foreign-only candidate reconcilable, and loads only the memberships in scope. The
+backfill (`tasks/0003`) assigned a team only when the project declared exactly
+one, and recorded what it changed so its reverse is honest.
+
+`task.assign` enforcement remains Phase 6 work: Phase 4 authorizes task writes
+with organization membership (`organization_required`), as every existing surface
+does. Phase 4 is implemented and fixed after the independent review; the
+re-review has not run yet, so it is not approved.
 
 The external-membership gate ships closed: `EXTERNAL_MEMBERSHIP_ROLLOUT` accepts
 only `"enabled"`, and even then `apps.notifications.audience`'
@@ -237,6 +260,8 @@ enforcement, cleanup) are not implemented, and the middleware does not compare
 
 - Access control migration phases 5–8: visibility and publication columns, the
   resolver enforcement switch, and dropping the compatibility columns.
+- `task.assign` (and the rest of the catalog) enforcement on task writes: still
+  Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
 - OpenAPI schema generation.
 - Load testing and timing measurement.
@@ -326,7 +351,10 @@ the file is read.
 
 ## Immediate next steps
 
-1. Verify Telegram and WhatsApp live: register the bot webhook, connect a real
+1. Re-run the independent review of access-control phase 4 against the review-fix
+   commit. Phase 5 stays blocked until it approves; `task.assign` enforcement,
+   resolver read-time denial and `tasks/0006_team_not_null` remain later phases.
+2. Verify Telegram and WhatsApp live: register the bot webhook, connect a real
    Telegram account, obtain a Meta test number and approved template, verify a
    real phone number, and observe one notification plus its delivery receipts.
    Everything short of that is automated with fake transports.

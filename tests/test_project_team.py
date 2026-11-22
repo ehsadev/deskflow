@@ -13,14 +13,18 @@ from __future__ import annotations
 import logging
 from importlib import import_module
 from types import SimpleNamespace
+from unittest import mock
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.loader import MigrationLoader
 from django.test import TestCase, TransactionTestCase
+from django.urls import reverse
 
-from apps.projects.models import ProjectTeam
+from apps.organizations.middleware import SESSION_KEY
+from apps.projects.models import Project, ProjectTeam
+from apps.projects.services import disconnect_team_from_project
 from apps.teams.models import Team
 
 from .factories import make_org, make_project, make_user
@@ -99,6 +103,140 @@ class ProjectTeamModelTests(TestCase):
             set(self.project.team_links.values_list("team_id", flat=True)),
             {self.team.pk, support.pk},
         )
+
+
+class ProjectTeamMirrorSaveTests(TestCase):
+    """`Project.save()` mirrors only a team value it actually persisted.
+
+    The compatibility column is still written by the project form and the API,
+    so a save that did not touch it must not mirror an in-memory value the
+    database does not hold (migration plan §6.10).
+    """
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.team = Team.objects.create(
+            organization=self.organization, name="Platform", created_by=self.owner
+        )
+
+    def test_an_ordinary_save_mirrors_the_team(self):
+        self.project.team = self.team
+        self.project.save()
+
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=self.project, team=self.team).exists()
+        )
+
+    def test_update_fields_including_the_team_mirrors_it(self):
+        project = Project.objects.get(pk=self.project.pk)
+        project.team = self.team
+
+        project.save(update_fields=["team", "updated_at"])
+
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=project, team=self.team).exists()
+        )
+
+    def test_update_fields_without_the_team_does_not_mirror_it(self):
+        project = Project.objects.get(pk=self.project.pk)
+        project.team = self.team
+
+        project.save(update_fields=["name"])
+
+        self.assertFalse(ProjectTeam.objects.exists())
+        project.refresh_from_db()
+        self.assertIsNone(project.team_id)
+
+    def test_clearing_the_team_leaves_the_links_alone(self):
+        self.project.team = self.team
+        self.project.save()
+        project = Project.objects.get(pk=self.project.pk)
+        project.team = None
+
+        project.save(update_fields=["team", "updated_at"])
+
+        project.refresh_from_db()
+        self.assertIsNone(project.team_id)
+        # Only the explicit association service removes a link.
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=project, team=self.team).exists()
+        )
+
+    def test_a_stale_instance_cannot_resurrect_a_disconnected_link(self):
+        self.project.team = self.team
+        self.project.save()
+        self.assertTrue(
+            disconnect_team_from_project(project=self.project, team=self.team)
+        )
+
+        stale = Project.objects.get(pk=self.project.pk)
+        stale.team = self.team  # in memory only; the column is NULL
+        stale.save(update_fields=["name"])
+
+        self.assertFalse(
+            ProjectTeam.objects.filter(project=stale, team=self.team).exists()
+        )
+        self.assertIsNone(Project.objects.get(pk=self.project.pk).team_id)
+
+
+class ProjectUpdateAtomicityTests(TestCase):
+    """The project update and its compatibility mirror are one transaction."""
+
+    def setUp(self):
+        self.owner = make_user("atomic-owner@example.com")
+        self.organization = make_org("Atomic", self.owner)
+        self.team = Team.objects.create(
+            organization=self.organization, name="Platform", created_by=self.owner
+        )
+        self.project = make_project(self.organization, self.owner)
+        self.client.force_login(self.owner)
+        session = self.client.session
+        session[SESSION_KEY] = str(self.organization.pk)
+        session.save()
+
+    def payload(self, **overrides):
+        data = {
+            "name": "Renamed",
+            "description": "",
+            "status": self.project.status,
+            "team": str(self.team.pk),
+            "start_date": "",
+            "due_date": "",
+        }
+        data.update(overrides)
+        return data
+
+    def test_the_project_and_its_mirror_are_written_together(self):
+        response = self.client.post(
+            reverse("projects:update", kwargs={"pk": self.project.pk}), self.payload()
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.name, "Renamed")
+        self.assertEqual(self.project.team_id, self.team.pk)
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=self.project, team=self.team).exists()
+        )
+
+    def test_a_mirror_failure_rolls_the_project_back(self):
+        with (
+            mock.patch(
+                "apps.projects.models.ProjectTeam.objects.get_or_create",
+                side_effect=RuntimeError("mirror failed"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.client.post(
+                reverse("projects:update", kwargs={"pk": self.project.pk}),
+                self.payload(),
+            )
+
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.name, "Platform")
+        self.assertIsNone(self.project.team_id)
 
 
 # --- Migration ---------------------------------------------------------------

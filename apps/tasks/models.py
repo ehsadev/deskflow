@@ -153,19 +153,27 @@ class Task(TimeStampedModel):
     def clean(self) -> None:
         """Enforce the relationships a task cannot be valid without.
 
-        The tenant pair and the responsible-team connection cross tables, so
-        PostgreSQL cannot express them as a CHECK constraint (design §5.11).
-        Every write path calls ``full_clean()`` — the services, the HTML forms,
-        the admin and DRF — so this is the one place the rule lives.
+        Structural only. The tenant pair and the responsible-team connection
+        cross tables, so PostgreSQL cannot express them as a CHECK constraint
+        (design §5.11). Every write path calls ``full_clean()`` — the services,
+        the HTML forms, the admin and DRF — so this is the one place the rule
+        lives.
 
         A team is required for a new task but optional for an existing one: the
         rows that pre-date Phase 4 keep ``NULL`` until the reconciliation report
         is worked through. Nothing here can *grant* a relationship; every branch
         only refuses an invalid one.
+
+        Assignee *eligibility* is deliberately absent. It is time-dependent, not
+        a property of the row: a person can leave the responsible team or the
+        organization while the tasks they hold are still open, and those tasks
+        must keep moving through their lifecycle. The rule belongs to the
+        operations that introduce an assignee (``create_task``, ``assign_task``,
+        ``update_task``, ``TaskForm``, ``TaskSerializer`` and the admin form),
+        which validate a *new* assignment and never rewrite an existing one
+        (design §5.11, migration plan §6.10).
         """
-        from apps.organizations.models import Membership
         from apps.projects.models import ProjectTeam
-        from apps.teams.models import TeamMembership
 
         if self.project_id and self.organization_id:
             if self.project.organization_id != self.organization_id:
@@ -202,30 +210,6 @@ class Task(TimeStampedModel):
             ):
                 raise ValidationError(
                     {"team": "The team is not connected to the task's project."}
-                )
-
-        if self.assignee_id and self.organization_id:
-            if (
-                not Membership.objects.active()
-                .filter(organization_id=self.organization_id, user_id=self.assignee_id)
-                .exists()
-            ):
-                raise ValidationError(
-                    {"assignee": "The assignee must be an active organization member."}
-                )
-            if (
-                self.team_id
-                and not TeamMembership.objects.active()
-                .filter(team_id=self.team_id, user_id=self.assignee_id)
-                .exists()
-            ):
-                raise ValidationError(
-                    {
-                        "assignee": ValidationError(
-                            "The assignee must be an active member of the responsible team.",
-                            code="assignee_not_in_team",
-                        )
-                    }
                 )
 
 

@@ -746,7 +746,7 @@ be enough, because that is a single field edit away from leaking content.
 | `Task.team` is connected to `Task.project` | No (cross-table) | service + `clean()` + consistency check |
 | `Comment` has exactly one parent (`task` XOR `ticket`) | Yes | existing `CHECK` `comment_has_exactly_one_target` (`apps/activity/models.py:139-145`) |
 | `Comment.organization` matches that single parent's organization | No (cross-table) | `add_comment()` at creation + resolver re-check on read (§10.2d) |
-| Assignee is an active member of the responsible team | No (cross-table, time-dependent) | `assign_task()` service only |
+| Assignee is an active member of the responsible team | No (cross-table, time-dependent) | The write paths that introduce an assignment: `create_task`, `assign_task`, a team change through `update_task`/`set_task_team`, `TaskForm`, `TaskSerializer` and the admin form. Never `Task.clean()`, so an existing task keeps its lifecycle after the person leaves (migration plan §6.10). |
 | `Task.team` not null | Yes | `NOT NULL` in the final phase |
 | Team cannot be deleted while Tasks reference it | Yes | `on_delete=PROTECT` |
 | `ProjectTeam(project, team)` unique | Yes | unique constraint |

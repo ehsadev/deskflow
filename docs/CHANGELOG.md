@@ -5,6 +5,26 @@ versioning is Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Phase 4 review findings (access control).** Assignee eligibility is enforced
+  by the operations that introduce an assignment (`create_task`, `assign_task`, a
+  team change through the services, the HTML form, the API serializer and the
+  admin form) instead of `Task.clean()`. A person who leaves a team no longer
+  freezes the tasks they hold: status transitions, edits and comments keep
+  working and the existing assignee is preserved. New assignments to a departed
+  member are still refused. Task writes and `disconnect_team_from_project()` now
+  serialize on the project row, and a new assignment locks the membership rows,
+  closing the races that could leave a task pointing at a disconnected team or
+  assign a member whose access was just revoked. `Project.save()` honours
+  `update_fields` when mirroring the legacy team column, `project_update` is
+  atomic with its mirror, `TEAM_ASSIGNED` metadata distinguishes a cleared,
+  replaced and retained assignee, and `POST
+  /projects/<id>/teams/<team>/disconnect/` is the organization-admin-only unlink
+  surface. `report_task_teams` now considers organization membership, never calls
+  a foreign-only candidate reconcilable, and loads only the memberships in scope.
+  No API contract change beyond the documentation corrections.
+
 ### Added
 
 - **Task responsible team (access control phase 4).** Every task now has one

@@ -1453,7 +1453,9 @@ Rules:
 
 2. A project lead (or organization admin) resolves each task through
    `set_task_team(task, team, actor)`:
-   - permission: `task.assign` on the task's project, plus the team must be
+   - permission: Phase 4 inherits the current organization-membership gate
+     (`organization_required`); the catalog's `task.assign` is enforced by the
+     Phase 6 call-site conversion, not by this phase (§6.10). The team must be
      connected to the project (`ProjectTeam` row exists);
    - transaction: lock the task, validate same organization, validate the
      existing assignee is an active member of the new team **or** clear the
@@ -1545,13 +1547,14 @@ references the team and clears the legacy column when it named that team. No new
 UI: the project form remains the only surface and keeps its
 `require_role(Role.ADMIN)` gate.
 
-**Task integrity.** `Task.clean()` is the single structural rule: project and
+**Task integrity.** `Task.clean()` is the single *structural* rule: project and
 organization agree, the team belongs to that organization and is connected
-through `ProjectTeam`, a *new* task names a team, and an assignee is an active
-member of the organization **and** of the responsible team. Every write path
-reaches it through `full_clean()` — `create_task`, `assign_task`,
-`set_task_team`, `update_task`, `TaskForm`, the DRF serializer and the admin form.
-`create_task(team=...)` is required and never derived.
+through `ProjectTeam`, and a *new* task names a team. Every write path reaches it
+through `full_clean()` — `create_task`, `assign_task`, `set_task_team`,
+`update_task`, `TaskForm`, the DRF serializer and the admin form.
+`create_task(team=...)` is required and never derived. Assignee eligibility is
+**not** in `clean()` — it is time-dependent and enforced by the operations that
+introduce an assignment (§6.10).
 
 `set_task_team(task, team, actor, clear_assignee=False)` is the only path that
 changes an existing task's team: it locks the task row (`of=("self",)`, because
@@ -1565,8 +1568,11 @@ nothing.
 **Assignee enforcement on write.** §6.4 deferred the `assign_task` rule to Phase
 6; the phase brief requires it earlier, so `assign_task` now refuses an assignee
 outside the responsible team and refuses to assign a task that has no team.
-Nothing on the read path changed: visibility and resolver enforcement remain
-Phase 6, and an already-invalid legacy row is reported, never rewritten.
+`create_task`, `set_task_team` (through `clear_assignee`), `update_task`,
+`TaskForm`, `TaskSerializer` and the admin form apply the same rule to a *new*
+assignment (§6.10). Nothing on the read path changed: visibility and resolver
+enforcement remain Phase 6, and an already-invalid legacy row is reported, never
+rewritten.
 
 **Reconciliation.** `manage.py report_task_teams [--organization SLUG]
 [--format table|csv]` is read-only and prints identifiers plus one reason:
@@ -1590,6 +1596,157 @@ a teamless row), `PROTECT`, forms and views, the API (required `team_id`, scoped
 team lookup, nested team, PATCH), tenant isolation (404s and no team leakage), the
 report's reasons/read-only/idempotent behaviour, and the backfill's forward,
 reverse, preserve-on-human-change and forward-again passes.
+
+### 6.10 Review fix round (Phase 4)
+
+The independent review of `e412f7a` returned **CHANGES REQUIRED** with two
+blocking defects. Both are fixed; this section is the normative record of the
+corrected behaviour. Phase 4 remains open until the re-review completes.
+
+**1. Assignee eligibility is not a row invariant.** §6.9 put the
+"assignee ∈ responsible team" rule in `Task.clean()`, which `full_clean()` runs
+on every write. That made a time-dependent eligibility check look like a
+permanent property of the row, and a person leaving the team (or the
+organization) froze every open task they held: status transitions were rejected
+with `assignee_not_in_team`. Design §5.11 scopes the rule to the assignment
+operation, and that is now the implementation:
+
+- `Task.clean()` keeps only structural rules — project/organization agreement,
+  team/organization agreement, team connected to the project through
+  `ProjectTeam`, a team required for a new row.
+- `create_task`, `assign_task`, `set_task_team`, `update_task`, `TaskForm`,
+  `TaskSerializer` and `TaskAdminForm` validate eligibility only when the
+  operation **introduces** an assignee or **changes the responsible team**.
+  Re-submitting the current assignee is not a new assignment.
+- A team change with an ineligible existing assignee is refused unless the
+  caller replaces or explicitly clears them (`clear_assignee=True` on the
+  service, an empty assignee on the form/API), exactly as before.
+- No path silently clears an assignee.
+
+The task the person left behind keeps operating: status changes, edits and
+comments are unaffected, the read representation is unchanged, and
+`report_task_teams` still lists it as `assignee_not_in_team` so an operator can
+act on it. Phase 6's resolver remains the read-time denial.
+
+**2. Task writes and team disconnection serialize on the project row.** A
+concurrent `create_task` could validate a `ProjectTeam` link while
+`disconnect_team_from_project()` deleted it, committing a task whose team is not
+connected to its project. PostgreSQL cannot express the pair invariant as a
+foreign key, so the two paths now take the same row lock:
+
+- Lock order: **project → task** for a write that creates a task or validates a
+  changed pair, and **task → project** for an existing-task write (the task row
+  is the row being updated). The two orders cannot form a cycle because nothing
+  in the repository locks a project and then an *existing* task row: the
+  disconnect reads the project's tasks without locking them, and its correctness
+  comes from the project lock it already holds.
+- `create_task` locks the project it validates and saves, and re-reads the
+  project's status through that lock.
+- `set_task_team` and `update_task` (when the project or the team is in the
+  request) lock the task, then the project the final pair names, before
+  `full_clean()` validates the connection.
+- `disconnect_team_from_project()` already took the project lock; it reads the
+  project's tasks after acquiring it, so it either sees the in-flight task and
+  refuses, or runs first and the task write finds no link.
+- `project_update` wraps the project save and its `ProjectTeam` mirror in one
+  transaction holding the same lock, so the two commit or roll back together.
+- A **new** assignment additionally locks `Membership` and then
+  `TeamMembership` — the order `remove_member()` takes — so a revocation cannot
+  commit between the eligibility check and the assignment. If the revocation
+  commits first the assignment is refused; if the assignment commits first the
+  revocation leaves a historical assignment, which is the state this phase
+  accepts (reported, and denied at read time in Phase 6). No window remains that
+  produces a *new* assignment to a revoked member.
+
+**Team disconnection surface.** `disconnect_team_from_project()` had no caller.
+`POST /projects/<project>/teams/<team>/disconnect/` (`projects:disconnect_team`)
+is now the only surface: organization-admin (`require_role(Role.ADMIN)`, the same
+gate as the project form that connects a team), POST-only with CSRF, the team
+resolved inside the active organization, the link resolved through the project (a
+foreign or unconnected team is a 404, never an oracle), and the service's refusal
+reported when tasks still reference the team. The project detail page lists the
+connected teams with a Disconnect action for administrators. It is not a generic
+CRUD surface.
+
+**Compatibility mirror.** `Project.save()` now mirrors the legacy `team` column
+only when the save persisted it: `update_fields` without `team` leaves the link
+table untouched, so a stale in-memory value cannot resurrect a link that was
+disconnected. Ordinary saves, `update_fields` including `team`, and creation
+behave as before; clearing the column still leaves links alone, because only the
+association services remove them.
+
+**Activity metadata.** `Activity(TEAM_ASSIGNED)` now describes the operation's
+final assignee with `assignee_cleared`, `assignee_replaced`, `assignee_retained`,
+`previous_assignee_id` and `assignee_id`. The old `assignee_cleared` flag was
+computed before the assignment step, so a combined team-and-assignee edit
+recorded a clear that never happened. Existing keys are preserved; the new ones
+are additive.
+
+**Reconciliation corrections.** `report_task_teams` now:
+
+- treats an active organization membership as part of eligibility, so a team
+  assignment whose membership was revoked is reported instead of passing;
+- classifies a team-less task whose only connected teams belong to another
+  organization as `cross_org_team`, not `unassigned_reconcilable` — no
+  remediation through `set_task_team()` can succeed there — while a same-org
+  candidate still makes the task reconcilable regardless of foreign neighbours;
+- loads team assignments only for the teams the reported tasks reference and
+  organization memberships only for the organizations in scope, instead of every
+  active membership in the database.
+
+The command remains read-only; identifiers, CSV output and the stdout/stderr
+split are unchanged.
+
+**Authorization deferral.** Phase 4 continues to authorize task writes with
+`organization_required` (any active member), which is the behaviour every
+existing surface already had. Design §6.2 and §8.3 place `task.assign`
+enforcement in Phase 6's call-site conversion, and Phase 6 is not implemented;
+a partial permission check now would narrow access without the resolver, the
+policies or the deployment switch. The §6.3 line that described
+`set_task_team`'s permission as `task.assign` is corrected, and
+`PROJECT_STATUS.md` records the deferral. Tenant isolation is unaffected: the
+task, the team and the project are all resolved inside the active organization.
+
+**Migration deployment profile.** No migration changed in this round.
+`tasks/0002_team` adds a nullable column and a non-concurrent index, and
+`tasks/0003_backfill_task_team` updates pre-Phase-4 rows one at a time inside the
+migration transaction; on PostgreSQL that holds an `ACCESS EXCLUSIVE` lock on
+`tasks_task` for the duration. There is no production deployment and no
+production-scale table at this revision, so rewriting them would trade a real
+risk for a historical-contract change with no evidence of benefit. Deploy these
+migrations in a maintenance window with task writes paused, after the standard
+verified backup (`DEPLOYMENT.md` records the window). A future deployment with a
+large `tasks_task` needs a concurrent index and a batched backfill in a new
+migration, not an edit to this one.
+
+**Verification.** Every check ran on PostgreSQL 17 against the tree this section
+describes. `manage.py test tests.test_task_team` — 120 tests OK (202 s); the 14
+related modules (`test_tasks`, `test_api`, `test_dashboard`,
+`test_query_counts`, `test_smoke_pages`, `test_admin_ops`,
+`test_security_regressions`, `test_identifiers`, `test_organizations`,
+`test_team_permissions`, `test_access`, `test_access_phase3`,
+`test_legacy_role_compat`, `test_organization_invariants`) — 395 tests OK
+(711 s); the full suite — 901 tests OK (1,226 s), run last. `manage.py check`
+and `check --deploy` with the CI-style production environment are clean,
+`makemigrations --check --dry-run` reports no changes, `ruff format --check .`
+reports 257 files formatted, the blocking lint subset passes, the advisory count
+is unchanged at 135, and `git diff --check` is clean.
+
+The concurrency test is a real reproduction, not a sequential imitation: it
+drives `create_task` on a second database connection, pauses inside its open
+transaction after the insert (where the project lock is held), and shows that
+`disconnect_team_from_project()` waits on that lock and then refuses with
+`team_has_tasks`; the link and the task both survive. The membership-revocation
+windows are closed by the same row locks but are **not** reproduced by a
+two-connection test; their coverage is structural (the lock order matches
+`remove_member()`, which is asserted through the service behaviour) and is
+stated here rather than claimed as empirically proven.
+
+**Remaining Phase 4 operational requirements.** Work the reconciliation report
+to zero (or record each remaining row as accepted legacy-open with an owner and
+target date), then ship `tasks/0006_team_not_null` in its own phase step. Team
+membership is managed only through the team surfaces; the report remains the
+worklist for historical rows, which is unchanged by this round.
 
 ---
 
@@ -1794,9 +1951,10 @@ much as a code problem, and **the migration does not solve it automatically**:
 | `apps/api/views.py:101-261,263-328` | per-action permission classes; `TaskViewSet.get_queryset` uses the policy; `MembershipViewSet` requires `organization.view_members`; `comments` uses the comment policy |
 | `apps/api/serializers.py:29-35,76-135,137-186` | `role` stays a string key (compatibility) plus `role_detail`; task `team`; no visibility fields writable |
 
-`Task.clean()` and `Ticket.clean()` keep their existing assignee rule; Phase 6
-adds the team rule in `assign_task` **and** `Task.clean` so an ORM/admin write
-cannot bypass it.
+`Task.clean()` and `Ticket.clean()` keep their existing *structural* rules;
+Phase 6 does **not** add the team rule to `Task.clean()`. That rule is
+time-dependent and stays on the assignment write paths (§6.10); the admin form
+covers the ORM/admin surface and the resolver denies at read time.
 
 ### 8.4 Templates
 

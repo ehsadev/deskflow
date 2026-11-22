@@ -4,17 +4,18 @@ from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Count, Q
-from django.http import HttpRequest, HttpResponse
+from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
 from apps.access.services import role_instance_for_key
 from apps.organizations.permissions import organization_required, require_role
 from apps.organizations.roles import Role
+from apps.teams.models import Team
 
 from .forms import ProjectForm, ProjectMemberForm
-from .models import Project, ProjectStatus
-from .services import add_project_member
+from .models import Project, ProjectStatus, ProjectTeam
+from .services import add_project_member, disconnect_team_from_project
 
 
 @organization_required
@@ -93,6 +94,9 @@ def project_detail(request: HttpRequest, pk) -> HttpResponse:
             "project": project,
             "tasks": tasks,
             "memberships": memberships,
+            "team_links": project.team_links.select_related("team").order_by(
+                "team__name"
+            ),
             "member_form": ProjectMemberForm(project=project),
             "can_manage": request.membership.role in (Role.OWNER, Role.ADMIN),
         },
@@ -108,9 +112,20 @@ def project_update(request: HttpRequest, pk) -> HttpResponse:
             request.POST, instance=project, organization=request.organization
         )
         if form.is_valid():
-            form.save()
-            messages.success(request, "Project updated.")
-            return redirect("projects:detail", pk=project.pk)
+            try:
+                with transaction.atomic():
+                    # The compatibility mirror is written by `save()`, and the
+                    # project lock is the same one the task writes and the
+                    # disconnect service take (migration plan §6.10).
+                    Project.objects.select_for_update().get(pk=project.pk)
+                    form.save()
+            except ValidationError as exc:
+                for field, errors in exc.message_dict.items():
+                    for error in errors:
+                        form.add_error(field if field in form.fields else None, error)
+            else:
+                messages.success(request, "Project updated.")
+                return redirect("projects:detail", pk=project.pk)
     else:
         form = ProjectForm(instance=project, organization=request.organization)
     return render(
@@ -138,4 +153,32 @@ def project_add_member(request: HttpRequest, pk) -> HttpResponse:
             messages.success(request, "Project member added.")
     else:
         messages.error(request, "Choose a valid organization member and role.")
+    return redirect("projects:detail", pk=project.pk)
+
+
+@organization_required
+@require_POST
+def project_disconnect_team(request: HttpRequest, pk, team_id) -> HttpResponse:
+    """Remove a team's participation from a project (migration plan §6.10).
+
+    The only surface for ``disconnect_team_from_project()``: organization-admin
+    only, POST plus CSRF, the team resolved inside the active organization and
+    the link resolved through this project. A team from another organization, or
+    one this project is not connected to, is a 404 rather than a hint. The
+    service refuses while a task of the project still references the team, and
+    that refusal is reported, not swallowed.
+    """
+    require_role(request.membership, Role.ADMIN)
+    project = _get_project(request, pk)
+    team = get_object_or_404(
+        Team.objects.filter(organization=request.organization), pk=team_id
+    )
+    if not ProjectTeam.objects.filter(project=project, team=team).exists():
+        raise Http404("No such team on this project.")
+    try:
+        disconnect_team_from_project(project=project, team=team)
+    except ValidationError as exc:
+        messages.error(request, "; ".join(exc.messages))
+    else:
+        messages.success(request, f"Team “{team.name}” disconnected from the project.")
     return redirect("projects:detail", pk=project.pk)

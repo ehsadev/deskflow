@@ -89,10 +89,13 @@ Denormalizes `organization` (see below). `team` is the single responsible team
 `task_title_not_empty`. Indexes: `(organization, status)`, `(project, status)`,
 `(assignee, status)`, `(due_date)`.
 
-`clean()` enforces project/organization agreement, a team from the same
-organization that is connected to the project, and that the assignee is an
-active member of both the organization and the responsible team. A new task must
-name a team; a legacy `NULL` stays until the reconciliation workflow assigns one.
+`clean()` enforces project/organization agreement and a team from the same
+organization that is connected to the project. A new task must name a team; a
+legacy `NULL` stays until the reconciliation workflow assigns one. Assignee
+eligibility is **not** a row invariant: it is time-dependent and checked by the
+operations that introduce an assignment (`apps/tasks/services.py`, the task form,
+the API serializer and the admin form), so a person who leaves a team keeps the
+tasks they already hold (migration plan §6.10).
 
 `tasks_taskteambackfilllog` (`task_id`, `team_id`, unique `task_id`) records the
 rows `tasks/0003` assigned, so its reverse can undo only what it created. It is

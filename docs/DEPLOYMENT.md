@@ -304,7 +304,12 @@ reports them without failing. Do not add new findings silently.
    strategy.
 3. Install the new code in a separate release directory; run `check --deploy`.
 4. Run `migrate` as a distinct step. Migrations are forward-only; do not assume
-   `migrate <old>` is safe.
+   `migrate <old>` is safe. The access-control migrations (`projects/0003`,
+   `tasks/0002`, `tasks/0003`) create a non-concurrent index and update rows
+   inside the migration transaction, so on PostgreSQL they hold an
+   `ACCESS EXCLUSIVE` lock on the affected table for their duration: run them in
+   a maintenance window with task and project writes paused, after the verified
+   backup (migration plan §6.10).
 5. Run `collectstatic`, then restart Uvicorn workers and reload the proxy.
 6. Run the smoke tests below.
 7. On failure, restore the previous code release. Restore the database only if

@@ -64,6 +64,24 @@
 
   {% if can_manage %}
   <div class="card">
+    <h2 style="margin-top:0">Connected teams</h2>
+    <ul class="timeline">
+      {% for link in team_links %}
+        <li class="row-between">
+          <span>{{ link.team.name }}</span>
+          <form method="post" action="{% url 'projects:disconnect_team' project.pk link.team.pk %}" class="inline">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-sm">Disconnect</button>
+          </form>
+        </li>
+      {% empty %}
+        <li class="empty">No teams connected.</li>
+      {% endfor %}
+    </ul>
+    <p class="small muted">A team with tasks on this project cannot be disconnected; move those tasks to another team first.</p>
+  </div>
+
+  <div class="card">
     <h2 style="margin-top:0">Add a member</h2>
     <form method="post" action="{% url 'projects:add_member' project.pk %}" novalidate>
       {% csrf_token %}

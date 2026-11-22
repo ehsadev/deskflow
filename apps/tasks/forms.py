@@ -21,6 +21,11 @@ class TaskForm(forms.ModelForm):
     optional only for a row that pre-dates Phase 4, so editing an unreconciled
     task does not silently invent a team. The project/team pair is validated
     server-side in ``clean()``; the browser cannot be the authority.
+
+    Assignee eligibility is checked the same way the services check it: only
+    when the edit introduces the assignee or changes the responsible team. The
+    form always re-submits the current assignee, so a person who has since left
+    the team must not freeze an unrelated edit (migration plan §6.10).
     """
 
     class Meta:
@@ -146,8 +151,19 @@ class TaskForm(forms.ModelForm):
                 self.add_error(
                     "team", "The team is not connected to the selected project."
                 )
+            # Eligibility is time-dependent, so it is enforced on the operation
+            # that would introduce the assignee, not on every save (plan §6.10).
+            team_changed = (
+                self.instance._state.adding or team.pk != self.instance.team_id
+            )
+            assignee_changed = (
+                self.instance._state.adding
+                or (assignee.pk if assignee is not None else None)
+                != self.instance.assignee_id
+            )
             if (
                 assignee is not None
+                and (assignee_changed or team_changed)
                 and not TeamMembership.objects.active()
                 .filter(team=team, user=assignee)
                 .exists()

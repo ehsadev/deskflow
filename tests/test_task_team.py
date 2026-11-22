@@ -12,9 +12,11 @@ themselves.
 from __future__ import annotations
 
 import logging
+import threading
 from importlib import import_module
 from io import StringIO
 from types import SimpleNamespace
+from unittest import mock
 
 from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
@@ -27,11 +29,22 @@ from django.urls import reverse
 
 from apps.activity.models import Activity, ActivityVerb
 from apps.organizations.middleware import SESSION_KEY
+from apps.organizations.models import Membership, Organization
+from apps.organizations.services import remove_member
 from apps.projects.models import Project, ProjectTeam
 from apps.projects.services import connect_team_to_project, disconnect_team_from_project
+from apps.tasks import services as task_services
+from apps.tasks.admin import TaskAdminForm
 from apps.tasks.forms import TaskForm
-from apps.tasks.models import Task
-from apps.tasks.services import assign_task, create_task, set_task_team, update_task
+from apps.tasks.management.commands.report_task_teams import Command as ReportCommand
+from apps.tasks.models import Task, TaskStatus
+from apps.tasks.services import (
+    assign_task,
+    change_task_status,
+    create_task,
+    set_task_team,
+    update_task,
+)
 from apps.teams.models import Team
 
 from .factories import (
@@ -275,6 +288,15 @@ class TaskTeamCreationTests(TestCase):
         task = self.create(team=support)
 
         self.assertEqual(task.team, support)
+
+    def test_create_after_a_team_is_disconnected_is_refused(self):
+        disconnect_team_from_project(project=self.project, team=self.team)
+
+        with self.assertRaises(ValidationError) as caught:
+            self.create()
+
+        self.assertIn("team", caught.exception.message_dict)
+        self.assertFalse(Task.objects.exists())
 
     def test_direct_model_creation_without_a_team_is_refused(self):
         task = Task(
@@ -1106,6 +1128,64 @@ class ReportTaskTeamsTests(TestCase):
         self.assertIn("cross_org_team=1", err)
         self.assertIn(str(foreign.pk), out)
 
+    def test_a_foreign_only_candidate_is_not_reconcilable(self):
+        """Remediation through `set_task_team()` could never succeed."""
+        remote_owner = make_user("remote@example.com")
+        remote_org = make_org("Remote", remote_owner)
+        foreign = make_team(remote_org, name="Remote team", creator=remote_owner)
+        empty_project = make_project(self.organization, self.owner, name="Empty")
+        task = make_task(self.organization, empty_project, self.owner)
+        Task.objects.filter(pk=task.pk).update(team=None)
+        ProjectTeam.objects.filter(project=empty_project).delete()
+        # A direct write can leave the pair the service refuses to create.
+        ProjectTeam.objects.create(project=empty_project, team=foreign)
+
+        out, err = self.report()
+
+        self.assertIn("cross_org_team=1", err)
+        self.assertNotIn("unassigned_reconcilable=1", err)
+        self.assertIn(str(task.pk), out)
+
+    def test_a_foreign_candidate_does_not_hide_the_local_one(self):
+        remote_owner = make_user("remote@example.com")
+        remote_org = make_org("Remote", remote_owner)
+        foreign = make_team(remote_org, name="Remote team", creator=remote_owner)
+        task = make_task(self.organization, self.project, self.owner)
+        Task.objects.filter(pk=task.pk).update(team=None)
+        ProjectTeam.objects.create(project=self.project, team=foreign)
+
+        _out, err = self.report()
+
+        self.assertIn("unassigned_reconcilable=1", err)
+
+    def test_an_inactive_organization_membership_is_reported(self):
+        """Team membership alone is not eligibility."""
+        task = make_task(self.organization, self.project, self.owner, team=self.team)
+        add_team_member(self.team, self.member)
+        Task.objects.filter(pk=task.pk).update(assignee=self.member)
+        Membership.objects.filter(
+            organization=self.organization, user=self.member
+        ).update(is_active=False)
+
+        _out, err = self.report()
+
+        self.assertIn("assignee_not_in_team=1", err)
+
+    def test_team_memberships_are_loaded_only_for_the_teams_in_scope(self):
+        other_owner = make_user("other@example.com")
+        other_org = make_org("Other", other_owner)
+        other_team = make_team(other_org, name="Other team", creator=other_owner)
+        outsider = make_user("outsider@example.com")
+        add_member(other_org, outsider)
+        add_team_member(other_team, outsider)
+        add_team_member(self.team, self.member)
+        make_task(self.organization, self.project, self.owner, team=self.team)
+
+        members = ReportCommand()._team_members({self.team.pk})
+
+        self.assertIn(self.member.pk, members[self.team.pk])
+        self.assertNotIn(other_team.pk, members)
+
     def test_report_is_read_only(self):
         task = make_task(self.organization, self.project, self.owner, team=self.team)
         Task.objects.filter(pk=task.pk).update(team=None)
@@ -1169,6 +1249,503 @@ class ReportTaskTeamsTests(TestCase):
 
         self.assertNotIn("Secret payroll migration", out + err)
         self.assertNotIn("owner@example.com", out + err)
+
+
+# --- A departed assignee does not freeze the task (review fix 1) -------------
+
+
+class DepartedAssigneeLifecycleTests(TestCase):
+    """Eligibility is a time-dependent rule, not a row invariant.
+
+    The reported regression: a person left the responsible team, and every
+    status change on a task they still held was refused because ``Task.clean()``
+    re-checked them on the way through ``full_clean()``.
+    """
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.team = make_team(self.organization, name="Platform", creator=self.owner)
+        connect_team(self.project, self.team)
+        self.support = make_team(self.organization, name="Support", creator=self.owner)
+        connect_team(self.project, self.support)
+        self.member = make_user("member@example.com")
+        self.membership = add_member(self.organization, self.member)
+        add_team_member(self.team, self.member)
+        self.task = make_task(
+            self.organization, self.project, self.owner, team=self.team
+        )
+        assign_task(task=self.task, assignee=self.member, actor=self.owner)
+
+    def _remove_the_assignee(self):
+        """Revoke the membership through the real service, not a direct write."""
+        acting = Membership.objects.get(organization=self.organization, user=self.owner)
+        remove_member(membership=self.membership, acting_membership=acting)
+
+    def _login(self):
+        self.client.force_login(self.owner)
+        session = self.client.session
+        session[SESSION_KEY] = str(self.organization.pk)
+        session.save()
+
+    def test_a_status_transition_succeeds_and_preserves_the_assignee(self):
+        self._remove_the_assignee()
+
+        change_task_status(task=self.task, new_status=TaskStatus.TODO, actor=self.owner)
+        change_task_status(
+            task=self.task, new_status=TaskStatus.IN_PROGRESS, actor=self.owner
+        )
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, TaskStatus.IN_PROGRESS)
+        self.assertEqual(self.task.assignee, self.member)
+
+    def test_completing_a_task_held_by_a_departed_member_is_allowed(self):
+        self._remove_the_assignee()
+        change_task_status(task=self.task, new_status=TaskStatus.TODO, actor=self.owner)
+        change_task_status(
+            task=self.task, new_status=TaskStatus.IN_PROGRESS, actor=self.owner
+        )
+        change_task_status(task=self.task, new_status=TaskStatus.DONE, actor=self.owner)
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, TaskStatus.DONE)
+        self.assertEqual(self.task.assignee, self.member)
+        self.assertIsNotNone(self.task.completed_at)
+
+    def test_the_status_endpoint_still_works_for_the_departed_assignee(self):
+        self._remove_the_assignee()
+        change_task_status(task=self.task, new_status=TaskStatus.TODO, actor=self.owner)
+        self._login()
+
+        response = self.client.post(
+            reverse("tasks:change_status", kwargs={"pk": self.task.pk}),
+            {"status": TaskStatus.IN_PROGRESS},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, TaskStatus.IN_PROGRESS)
+        self.assertEqual(self.task.assignee, self.member)
+
+    def test_new_assignment_of_the_departed_member_is_still_refused(self):
+        other = make_task(self.organization, self.project, self.owner, team=self.team)
+        self._remove_the_assignee()
+
+        with self.assertRaises(ValidationError) as caught:
+            assign_task(task=other, assignee=self.member, actor=self.owner)
+
+        self.assertIn("assignee", caught.exception.message_dict)
+        other.refresh_from_db()
+        self.assertIsNone(other.assignee)
+
+    def test_reassignment_to_another_eligible_member_succeeds(self):
+        replacement = make_user("replacement@example.com")
+        add_member(self.organization, replacement)
+        add_team_member(self.team, replacement)
+        self._remove_the_assignee()
+
+        assign_task(task=self.task, assignee=replacement, actor=self.owner)
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.assignee, replacement)
+
+    def test_changing_the_team_requires_an_explicit_decision(self):
+        self._remove_the_assignee()
+
+        with self.assertRaises(ValidationError) as caught:
+            set_task_team(task=self.task, team=self.support, actor=self.owner)
+
+        self.assertIn("assignee_not_in_team", error_codes(caught.exception))
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.team, self.team)
+        self.assertEqual(self.task.assignee, self.member)
+
+        updated = set_task_team(
+            task=self.task, team=self.support, actor=self.owner, clear_assignee=True
+        )
+
+        self.assertEqual(updated.team, self.support)
+        self.assertIsNone(updated.assignee)
+
+    def test_an_unrelated_edit_keeps_the_departed_assignee(self):
+        self._remove_the_assignee()
+
+        update_task(task=self.task, actor=self.owner, changes={"title": "Renamed"})
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.title, "Renamed")
+        self.assertEqual(self.task.assignee, self.member)
+
+    def test_the_edit_form_keeps_the_departed_assignee(self):
+        self._remove_the_assignee()
+        self._login()
+
+        response = self.client.post(
+            reverse("tasks:update", kwargs={"pk": self.task.pk}),
+            {
+                "title": "Renamed by the form",
+                "description": "",
+                "project": str(self.project.pk),
+                "team": str(self.team.pk),
+                "priority": "medium",
+                "assignee": str(self.member.pk),
+                "due_date": "",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.title, "Renamed by the form")
+        self.assertEqual(self.task.assignee, self.member)
+
+    def test_a_patch_of_unrelated_fields_keeps_the_departed_assignee(self):
+        self._remove_the_assignee()
+        self._login()
+
+        response = self.client.patch(
+            reverse(
+                "api-v1:task-detail",
+                kwargs={"org_slug": self.organization.slug, "pk": self.task.pk},
+            ),
+            {"title": "Renamed by the API"},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.title, "Renamed by the API")
+        self.assertEqual(self.task.assignee, self.member)
+
+    def test_task_clean_accepts_the_historical_assignment(self):
+        """`Task.clean()` keeps structure, not eligibility."""
+        self._remove_the_assignee()
+
+        Task.objects.get(pk=self.task.pk).full_clean()
+
+    def test_structure_is_still_enforced(self):
+        self._remove_the_assignee()
+        ProjectTeam.objects.filter(project=self.project, team=self.team).delete()
+
+        with self.assertRaises(ValidationError) as caught:
+            Task.objects.get(pk=self.task.pk).full_clean()
+
+        self.assertIn("team", caught.exception.message_dict)
+
+    def test_the_admin_form_refuses_a_new_ineligible_assignee(self):
+        self._remove_the_assignee()
+        data = {
+            "organization": str(self.organization.pk),
+            "project": str(self.project.pk),
+            "team": str(self.team.pk),
+            "title": "Admin task",
+            "description": "",
+            "status": TaskStatus.BACKLOG,
+            "priority": "medium",
+            "assignee": str(self.member.pk),
+            "created_by": "",
+            "due_date": "",
+            "completed_at": "",
+        }
+
+        form = TaskAdminForm(data=data)
+
+        self.assertFalse(form.is_valid())
+        self.assertIn("assignee", form.errors)
+
+
+# --- Activity metadata for an assignee that changes with the team -----------
+
+
+class TeamAssignmentMetadataTests(TestCase):
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.team = make_team(self.organization, name="Platform", creator=self.owner)
+        connect_team(self.project, self.team)
+        self.support = make_team(self.organization, name="Support", creator=self.owner)
+        connect_team(self.project, self.support)
+        self.member = make_user("member@example.com")
+        add_member(self.organization, self.member)
+        add_team_member(self.team, self.member)
+        self.replacement = make_user("replacement@example.com")
+        add_member(self.organization, self.replacement)
+        add_team_member(self.support, self.replacement)
+        self.task = make_task(
+            self.organization, self.project, self.owner, team=self.team
+        )
+
+    def metadata(self):
+        return Activity.objects.get(
+            task=self.task, verb=ActivityVerb.TEAM_ASSIGNED
+        ).metadata
+
+    def test_combined_team_and_assignee_update_records_a_replacement(self):
+        assign_task(task=self.task, assignee=self.member, actor=self.owner)
+
+        update_task(
+            task=self.task,
+            actor=self.owner,
+            changes={"team": self.support, "assignee": self.replacement},
+        )
+
+        metadata = self.metadata()
+        self.assertTrue(metadata["assignee_replaced"])
+        self.assertFalse(metadata["assignee_cleared"])
+        self.assertFalse(metadata["assignee_retained"])
+        self.assertEqual(metadata["previous_assignee_id"], str(self.member.pk))
+        self.assertEqual(metadata["assignee_id"], str(self.replacement.pk))
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.assignee, self.replacement)
+
+    def test_an_eligible_assignee_is_recorded_as_retained(self):
+        add_team_member(self.support, self.member)
+        assign_task(task=self.task, assignee=self.member, actor=self.owner)
+
+        update_task(task=self.task, actor=self.owner, changes={"team": self.support})
+
+        metadata = self.metadata()
+        self.assertTrue(metadata["assignee_retained"])
+        self.assertFalse(metadata["assignee_cleared"])
+        self.assertFalse(metadata["assignee_replaced"])
+        self.assertEqual(metadata["assignee_id"], str(self.member.pk))
+
+    def test_an_explicit_clear_is_recorded_as_cleared(self):
+        assign_task(task=self.task, assignee=self.member, actor=self.owner)
+
+        update_task(
+            task=self.task,
+            actor=self.owner,
+            changes={"team": self.support, "assignee": None},
+        )
+
+        metadata = self.metadata()
+        self.assertTrue(metadata["assignee_cleared"])
+        self.assertFalse(metadata["assignee_replaced"])
+        self.assertFalse(metadata["assignee_retained"])
+        self.assertIsNone(metadata["assignee_id"])
+
+    def test_the_team_service_records_the_same_shape(self):
+        assign_task(task=self.task, assignee=self.member, actor=self.owner)
+
+        set_task_team(
+            task=self.task,
+            team=self.support,
+            actor=self.owner,
+            clear_assignee=True,
+        )
+
+        metadata = self.metadata()
+        self.assertTrue(metadata["assignee_cleared"])
+        self.assertFalse(metadata["assignee_replaced"])
+        self.assertFalse(metadata["assignee_retained"])
+        self.assertIsNone(metadata["assignee_id"])
+
+
+# --- ProjectTeam unlink surface ---------------------------------------------
+
+
+class ProjectTeamDisconnectViewTests(TestCase):
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.team = make_team(self.organization, name="Platform", creator=self.owner)
+        connect_team(self.project, self.team)
+        self.project.team = self.team
+        self.project.save()
+        self.member = make_user("member@example.com")
+        add_member(self.organization, self.member)
+
+    def login(self, user, organization=None):
+        self.client.force_login(user)
+        session = self.client.session
+        session[SESSION_KEY] = str((organization or self.organization).pk)
+        session.save()
+
+    def url(self, project=None, team=None):
+        return reverse(
+            "projects:disconnect_team",
+            kwargs={
+                "pk": (project or self.project).pk,
+                "team_id": (team or self.team).pk,
+            },
+        )
+
+    def test_an_administrator_disconnects_a_team(self):
+        self.login(self.owner)
+
+        response = self.client.post(self.url())
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(
+            ProjectTeam.objects.filter(project=self.project, team=self.team).exists()
+        )
+        self.project.refresh_from_db()
+        self.assertIsNone(self.project.team_id)
+
+    def test_a_plain_member_cannot_disconnect(self):
+        self.login(self.member)
+
+        response = self.client.post(self.url())
+
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=self.project, team=self.team).exists()
+        )
+
+    def test_disconnect_is_refused_while_tasks_reference_the_team(self):
+        make_task(self.organization, self.project, self.owner, team=self.team)
+        self.login(self.owner)
+
+        response = self.client.post(self.url(), follow=True)
+
+        self.assertContains(response, "Tasks still reference this team")
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=self.project, team=self.team).exists()
+        )
+
+    def test_a_team_from_another_organization_is_not_found(self):
+        other_owner = make_user("other@example.com")
+        other_org = make_org("Other", other_owner)
+        foreign = make_team(other_org, name="Foreign", creator=other_owner)
+        self.login(self.owner)
+
+        response = self.client.post(self.url(team=foreign))
+
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=self.project, team=self.team).exists()
+        )
+
+    def test_a_team_this_project_is_not_connected_to_is_not_found(self):
+        detached = make_team(self.organization, name="Detached", creator=self.owner)
+        self.login(self.owner)
+
+        response = self.client.post(self.url(team=detached))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_a_project_from_another_organization_is_not_found(self):
+        other_owner = make_user("other@example.com")
+        other_org = make_org("Other", other_owner)
+        other_project = make_project(other_org, other_owner, name="Other")
+        other_team = make_team(other_org, name="Other team", creator=other_owner)
+        connect_team(other_project, other_team)
+        self.login(self.owner)
+
+        response = self.client.post(self.url(project=other_project, team=other_team))
+
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=other_project, team=other_team).exists()
+        )
+
+    def test_the_endpoint_is_post_only(self):
+        self.login(self.owner)
+
+        response = self.client.get(self.url())
+
+        self.assertEqual(response.status_code, 405)
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=self.project, team=self.team).exists()
+        )
+
+
+# --- Disconnect versus task creation (review fix 2) -------------------------
+
+
+class ProjectTeamDisconnectRaceTests(TransactionTestCase):
+    """The project row lock, exercised on PostgreSQL with two connections.
+
+    ``create_task`` holds the project lock while it validates the constraint
+    pair and inserts the task. The rival thread below therefore has to wait; by
+    the time it can read the tasks, the one in flight has committed and the
+    disconnect is refused. Without the lock it would delete the link and leave
+    a committed task pointing at a disconnected team.
+    """
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        # Built without `create_organization()`: a TransactionTestCase runs after
+        # the migration data has been flushed, so it cannot rely on the seeded
+        # access roles that the organization service provisions.
+        self.organization = Organization.objects.create(
+            name="Acme", slug="acme", description=""
+        )
+        self.team = Team.objects.create(
+            organization=self.organization, name="Platform", created_by=self.owner
+        )
+        self.project = Project.objects.create(
+            organization=self.organization, name="Apollo", created_by=self.owner
+        )
+        connect_team(self.project, self.team)
+
+    def test_disconnect_cannot_commit_between_the_check_and_the_task_insert(self):
+        entered = threading.Event()
+        release = threading.Event()
+        outcome: dict = {}
+        real_record_activity = task_services.record_activity
+
+        def blocking_record_activity(*args, **kwargs):
+            # The task row is inserted and the project lock is held here; the
+            # activity write is the last step of the transaction.
+            entered.set()
+            release.wait(10)
+            return real_record_activity(*args, **kwargs)
+
+        def create():
+            try:
+                create_task(
+                    organization=self.organization,
+                    project=self.project,
+                    team=self.team,
+                    title="Racing task",
+                    actor=self.owner,
+                )
+                outcome["created"] = True
+            finally:
+                connection.close()
+
+        def disconnect():
+            try:
+                disconnect_team_from_project(
+                    project=Project.objects.get(pk=self.project.pk), team=self.team
+                )
+                outcome["disconnected"] = True
+            except ValidationError as exc:
+                outcome["refused"] = exc
+            finally:
+                connection.close()
+
+        with mock.patch.object(
+            task_services, "record_activity", blocking_record_activity
+        ):
+            creator = threading.Thread(target=create)
+            creator.start()
+            self.assertTrue(
+                entered.wait(10), "create_task never reached the activity write"
+            )
+            rival = threading.Thread(target=disconnect)
+            rival.start()
+            rival.join(timeout=1.0)
+            self.assertTrue(
+                rival.is_alive(), "the disconnect did not wait for the project lock"
+            )
+            release.set()
+            creator.join(15)
+            rival.join(15)
+
+        self.assertTrue(outcome.get("created"), outcome)
+        self.assertIn("refused", outcome)
+        self.assertIn("team_has_tasks", error_codes(outcome["refused"]))
+        self.assertFalse(outcome.get("disconnected", False))
+        self.assertTrue(
+            ProjectTeam.objects.filter(project=self.project, team=self.team).exists()
+        )
+        self.assertEqual(Task.objects.filter(team=self.team).count(), 1)
 
 
 # --- Backfill migration -----------------------------------------------------

@@ -190,6 +190,11 @@ class TaskSerializer(serializers.ModelSerializer):
         organization = self.context["organization"]
         if user is None:
             return user
+        if self.instance is not None and user.pk == self.instance.assignee_id:
+            # Re-submitting the current assignee is not a new assignment: it
+            # grants no eligibility, and a historical assignee who has since
+            # left must not block an unrelated PATCH (migration plan §6.10).
+            return user
         if (
             not Membership.objects.active()
             .filter(organization=organization, user=user)
@@ -203,11 +208,16 @@ class TaskSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         """Validate the project/team/assignee triple as a final state.
 
-        ``Task.clean()`` repeats the same rules inside the service, which is
-        authoritative; this is the API's field-shaped answer. On a PATCH the
+        ``Task.clean()`` repeats the structural rules inside the service, which
+        is authoritative; this is the API's field-shaped answer. On a PATCH the
         instance supplies whatever the request omits, so an edit of an
         unreconciled (team-less) task is still possible, while providing a team
         is validated in full.
+
+        Assignee eligibility is a time-dependent rule, so it is enforced only
+        when the request introduces an assignee or changes the responsible
+        team; an assignee who has since left does not block an unrelated edit
+        (migration plan §6.10).
         """
         organization = self.context["organization"]
         project = attrs.get("project", getattr(self.instance, "project", None))
@@ -235,7 +245,15 @@ class TaskSerializer(serializers.ModelSerializer):
                     {"team_id": ["The team is not connected to the selected project."]}
                 )
 
-        if "assignee" in attrs and assignee is not None:
+        assignee_changed = "assignee" in attrs and (
+            self.instance is None
+            or (attrs["assignee"].pk if attrs["assignee"] else None)
+            != self.instance.assignee_id
+        )
+        team_changed = "team" in attrs and (
+            self.instance is None or attrs["team"].pk != self.instance.team_id
+        )
+        if assignee is not None and (assignee_changed or team_changed):
             if team is None:
                 raise serializers.ValidationError(
                     {
