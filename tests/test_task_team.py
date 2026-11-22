@@ -467,6 +467,14 @@ class TaskUpdateIntegrityTests(TestCase):
             1,
         )
 
+    def test_an_explicit_null_project_is_refused(self):
+        with self.assertRaises(ValidationError) as caught:
+            update_task(task=self.task, actor=self.owner, changes={"project": None})
+
+        self.assertIn("project", caught.exception.message_dict)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.project, self.project)
+
     def test_moving_to_a_project_the_team_is_not_connected_to_is_refused(self):
         other_project = make_project(self.organization, self.owner, name="Other")
 

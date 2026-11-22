@@ -450,6 +450,11 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
         if field == "title" and isinstance(value, str):
             value = value.strip()
         if field == "project":
+            if value is None:
+                # The service never unsets a project: a caller that passes
+                # ``None`` explicitly is refused, exactly as ``full_clean()``
+                # refused the null column before.
+                raise ValidationError({"project": "A project is required."})
             if locked.project_id == target_project.pk:
                 continue
             locked.project = target_project

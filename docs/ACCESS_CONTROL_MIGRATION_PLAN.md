@@ -1726,7 +1726,10 @@ related modules (`test_tasks`, `test_api`, `test_dashboard`,
 `test_security_regressions`, `test_identifiers`, `test_organizations`,
 `test_team_permissions`, `test_access`, `test_access_phase3`,
 `test_legacy_role_compat`, `test_organization_invariants`) — 395 tests OK
-(711 s); the full suite — 901 tests OK (1,226 s), run last. `manage.py check`
+(711 s); the full suite — 901 tests OK (1,226 s). A follow-up commit adds one
+`update_task` boundary test; it is verified with `tests.test_tasks` and
+`test_task_team.TaskUpdateIntegrityTests` (40 tests OK) rather than by repeating
+the twenty-minute full run. `manage.py check`
 and `check --deploy` with the CI-style production environment are clean,
 `makemigrations --check --dry-run` reports no changes, `ruff format --check .`
 reports 257 files formatted, the blocking lint subset passes, the advisory count
