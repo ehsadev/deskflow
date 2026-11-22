@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 
 from apps.accounts.models import User
+from apps.organizations.models import Membership
 from apps.projects.models import OPEN_PROJECT_STATUSES, Project, ProjectTeam
 from apps.teams.models import Team, TeamMembership
 
@@ -23,9 +24,10 @@ class TaskForm(forms.ModelForm):
     server-side in ``clean()``; the browser cannot be the authority.
 
     Assignee eligibility is checked the same way the services check it: only
-    when the edit introduces the assignee or changes the responsible team. The
-    form always re-submits the current assignee, so a person who has since left
-    the team must not freeze an unrelated edit (migration plan §6.10).
+    when the edit introduces the assignee or changes the responsible team, and
+    then against both the organization and the team. The form always re-submits
+    the current assignee, so a person who has since left the team must not freeze
+    an unrelated edit (migration plan §6.10).
     """
 
     class Meta:
@@ -152,7 +154,9 @@ class TaskForm(forms.ModelForm):
                     "team", "The team is not connected to the selected project."
                 )
             # Eligibility is time-dependent, so it is enforced on the operation
-            # that would introduce the assignee, not on every save (plan §6.10).
+            # that would introduce or re-validate the assignee, not on every
+            # save (plan §6.10). A team change re-validates both conditions: an
+            # active team assignment alone is not eligibility.
             team_changed = (
                 self.instance._state.adding or team.pk != self.instance.team_id
             )
@@ -161,17 +165,25 @@ class TaskForm(forms.ModelForm):
                 or (assignee.pk if assignee is not None else None)
                 != self.instance.assignee_id
             )
-            if (
-                assignee is not None
-                and (assignee_changed or team_changed)
-                and not TeamMembership.objects.active()
-                .filter(team=team, user=assignee)
-                .exists()
-            ):
-                self.add_error(
-                    "assignee",
-                    "The assignee must be an active member of the responsible team.",
-                )
+            if assignee is not None and (assignee_changed or team_changed):
+                if (
+                    not Membership.objects.active()
+                    .filter(organization=self.organization, user=assignee)
+                    .exists()
+                ):
+                    self.add_error(
+                        "assignee",
+                        "The assignee must be an active organization member.",
+                    )
+                elif (
+                    not TeamMembership.objects.active()
+                    .filter(team=team, user=assignee)
+                    .exists()
+                ):
+                    self.add_error(
+                        "assignee",
+                        "The assignee must be an active member of the responsible team.",
+                    )
         return cleaned
 
 

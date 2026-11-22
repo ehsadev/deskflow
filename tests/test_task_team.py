@@ -20,13 +20,14 @@ from unittest import mock
 
 from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
-from django.db import connection
+from django.db import connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.loader import MigrationLoader
 from django.db.models import ProtectedError
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 
+from apps.access.models import Role as AccessRole
 from apps.activity.models import Activity, ActivityVerb
 from apps.organizations.middleware import SESSION_KEY
 from apps.organizations.models import Membership, Organization
@@ -45,7 +46,7 @@ from apps.tasks.services import (
     set_task_team,
     update_task,
 )
-from apps.teams.models import Team
+from apps.teams.models import Team, TeamMembership
 
 from .factories import (
     add_member,
@@ -1463,6 +1464,188 @@ class DepartedAssigneeLifecycleTests(TestCase):
         self.assertIn("assignee", form.errors)
 
 
+# --- A retained assignee is re-validated on both conditions -----------------
+
+
+class RetainedAssigneeEligibilityTests(TestCase):
+    """A team change re-decides eligibility, so it checks both conditions.
+
+    Keeping the assignee while the responsible team moves is an
+    eligibility-sensitive operation even though the person field does not
+    change: ``assignee ∈ new team`` was checked alone, so someone whose
+    organization membership had been revoked kept the task through the move.
+    The state below (active team assignment, inactive organization membership)
+    is exactly the one the reconciliation report lists and the read-time
+    resolver will deny in Phase 6.
+    """
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        self.organization = make_org("Acme", self.owner)
+        self.project = make_project(self.organization, self.owner)
+        self.team = make_team(self.organization, name="Platform", creator=self.owner)
+        connect_team(self.project, self.team)
+        self.support = make_team(self.organization, name="Support", creator=self.owner)
+        connect_team(self.project, self.support)
+        self.member = make_user("member@example.com")
+        self.membership = add_member(self.organization, self.member)
+        add_team_member(self.team, self.member)
+        add_team_member(self.support, self.member)
+        self.task = make_task(
+            self.organization, self.project, self.owner, team=self.team
+        )
+        assign_task(task=self.task, assignee=self.member, actor=self.owner)
+        # `assign_task` refetches the row under its lock; keep the fixture in
+        # step so the form below sees the task as actually assigned.
+        self.task.refresh_from_db()
+
+    def _revoke_organization_membership(self):
+        """Leave the team assignments active: only the organization check fails."""
+        Membership.objects.filter(pk=self.membership.pk).update(is_active=False)
+
+    def _login(self):
+        self.client.force_login(self.owner)
+        session = self.client.session
+        session[SESSION_KEY] = str(self.organization.pk)
+        session.save()
+
+    def test_an_eligible_assignee_is_retained_across_a_team_change(self):
+        updated = set_task_team(task=self.task, team=self.support, actor=self.owner)
+
+        self.assertEqual(updated.team, self.support)
+        self.assertEqual(updated.assignee, self.member)
+        activity = Activity.objects.get(task=self.task, verb=ActivityVerb.TEAM_ASSIGNED)
+        self.assertTrue(activity.metadata["assignee_retained"])
+
+    def test_set_task_team_refuses_the_ineligible_retained_assignee(self):
+        self._revoke_organization_membership()
+
+        with self.assertRaises(ValidationError) as caught:
+            set_task_team(task=self.task, team=self.support, actor=self.owner)
+
+        self.assertIn(
+            "organization member", caught.exception.message_dict["assignee"][0]
+        )
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.team, self.team)
+        self.assertEqual(self.task.assignee, self.member)
+
+    def test_update_task_refuses_the_ineligible_retained_assignee(self):
+        self._revoke_organization_membership()
+
+        with self.assertRaises(ValidationError) as caught:
+            update_task(
+                task=self.task, actor=self.owner, changes={"team": self.support}
+            )
+
+        self.assertIn(
+            "organization member", caught.exception.message_dict["assignee"][0]
+        )
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.team, self.team)
+        self.assertEqual(self.task.assignee, self.member)
+
+    def test_the_form_refuses_the_team_change_that_retains_the_assignee(self):
+        self._revoke_organization_membership()
+
+        form = TaskForm(
+            instance=self.task,
+            organization=self.organization,
+            data={
+                "title": self.task.title,
+                "description": "",
+                "project": str(self.project.pk),
+                "team": str(self.support.pk),
+                "priority": "medium",
+                "assignee": str(self.member.pk),
+                "due_date": "",
+            },
+        )
+
+        self.assertFalse(form.is_valid())
+        self.assertIn("organization member", form.errors["assignee"][0])
+
+    def test_the_api_refuses_the_equivalent_patch(self):
+        self._revoke_organization_membership()
+        self._login()
+
+        response = self.client.patch(
+            reverse(
+                "api-v1:task-detail",
+                kwargs={"org_slug": self.organization.slug, "pk": self.task.pk},
+            ),
+            {"team_id": str(self.support.pk)},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("organization", response.json()["assignee_id"][0])
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.team, self.team)
+        self.assertEqual(self.task.assignee, self.member)
+
+    def test_a_new_assignment_without_an_active_membership_is_still_refused(self):
+        other = make_task(self.organization, self.project, self.owner, team=self.team)
+        self._revoke_organization_membership()
+
+        with self.assertRaises(ValidationError):
+            assign_task(task=other, assignee=self.member, actor=self.owner)
+
+        other.refresh_from_db()
+        self.assertIsNone(other.assignee)
+
+    def test_explicitly_clearing_the_assignee_is_allowed(self):
+        self._revoke_organization_membership()
+
+        updated = set_task_team(
+            task=self.task,
+            team=self.support,
+            actor=self.owner,
+            clear_assignee=True,
+        )
+
+        self.assertEqual(updated.team, self.support)
+        self.assertIsNone(updated.assignee)
+
+    def test_an_explicit_clear_through_update_task_is_allowed(self):
+        self._revoke_organization_membership()
+
+        updated = update_task(
+            task=self.task,
+            actor=self.owner,
+            changes={"team": self.support, "assignee": None},
+        )
+
+        self.assertEqual(updated.team, self.support)
+        self.assertIsNone(updated.assignee)
+
+    def test_replacing_the_assignee_with_an_eligible_user_succeeds(self):
+        replacement = make_user("replacement@example.com")
+        add_member(self.organization, replacement)
+        add_team_member(self.support, replacement)
+        self._revoke_organization_membership()
+
+        updated = update_task(
+            task=self.task,
+            actor=self.owner,
+            changes={"team": self.support, "assignee": replacement},
+        )
+
+        self.assertEqual(updated.team, self.support)
+        self.assertEqual(updated.assignee, replacement)
+
+    def test_an_unrelated_edit_and_a_status_change_still_work(self):
+        self._revoke_organization_membership()
+
+        update_task(task=self.task, actor=self.owner, changes={"title": "Renamed"})
+        change_task_status(task=self.task, new_status=TaskStatus.TODO, actor=self.owner)
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.title, "Renamed")
+        self.assertEqual(self.task.status, TaskStatus.TODO)
+        self.assertEqual(self.task.assignee, self.member)
+
+
 # --- Activity metadata for an assignee that changes with the team -----------
 
 
@@ -1754,6 +1937,133 @@ class ProjectTeamDisconnectRaceTests(TransactionTestCase):
             ProjectTeam.objects.filter(project=self.project, team=self.team).exists()
         )
         self.assertEqual(Task.objects.filter(team=self.team).count(), 1)
+
+
+class MembershipRevocationRaceTests(TransactionTestCase):
+    """The membership lock, exercised on PostgreSQL with two connections.
+
+    A team change that keeps the assignee re-decides eligibility, so it takes
+    the same ``Membership`` → ``TeamMembership`` locks ``remove_member()``
+    takes. The revocation below holds the ``Membership`` row while the change
+    runs: the change must wait, then read the revoked row and refuse. A check
+    on the new team alone would not wait — it would read the still-active team
+    assignment and commit a retained assignee whose organization membership was
+    gone.
+    """
+
+    def setUp(self):
+        self.owner = make_user("owner@example.com")
+        # Built without `create_organization()`: a TransactionTestCase runs after
+        # the migration data has been flushed, so it cannot rely on the seeded
+        # system roles the organization service copies into a tenant.
+        self.organization = Organization.objects.create(
+            name="Acme", slug="acme", description=""
+        )
+        self.organization_role = AccessRole.objects.create(
+            organization=self.organization,
+            key="member",
+            name="Member",
+            scope_type="organization",
+            is_system=True,
+        )
+        self.team_role = AccessRole.objects.create(
+            organization=self.organization,
+            key="team_member",
+            name="Team member",
+            scope_type="team",
+            is_system=True,
+        )
+        self.team = Team.objects.create(
+            organization=self.organization, name="Platform", created_by=self.owner
+        )
+        self.support = Team.objects.create(
+            organization=self.organization, name="Support", created_by=self.owner
+        )
+        self.project = Project.objects.create(
+            organization=self.organization, name="Apollo", created_by=self.owner
+        )
+        connect_team(self.project, self.team)
+        connect_team(self.project, self.support)
+        self.member = make_user("member@example.com")
+        self.membership = Membership.objects.create(
+            organization=self.organization,
+            user=self.member,
+            organization_role=self.organization_role,
+            legacy_role="member",
+        )
+        TeamMembership.objects.create(
+            team=self.team, user=self.member, role=self.team_role
+        )
+        TeamMembership.objects.create(
+            team=self.support, user=self.member, role=self.team_role
+        )
+        self.task = create_task(
+            organization=self.organization,
+            project=self.project,
+            team=self.team,
+            title="Racing task",
+            actor=self.owner,
+        )
+        # The assignment is not the operation under test; writing it directly
+        # keeps the race about the team change.
+        Task.objects.filter(pk=self.task.pk).update(assignee=self.member)
+
+    def test_a_revocation_cannot_commit_between_the_check_and_the_team_change(self):
+        locked = threading.Event()
+        release = threading.Event()
+        outcome: dict = {}
+        self.addCleanup(release.set)
+
+        def revoke():
+            try:
+                with transaction.atomic():
+                    membership = Membership.objects.select_for_update().get(
+                        pk=self.membership.pk
+                    )
+                    locked.set()
+                    release.wait(10)
+                    # Only the organization membership is revoked, so the refusal
+                    # can only come from that condition: the assignment on the
+                    # new team stays active throughout.
+                    membership.is_active = False
+                    membership.save(update_fields=["is_active", "updated_at"])
+                outcome["revoked"] = True
+            finally:
+                connection.close()
+
+        def change_team():
+            try:
+                set_task_team(task=self.task, team=self.support, actor=self.owner)
+                outcome["changed"] = True
+            except ValidationError as exc:
+                outcome["refused"] = exc
+            finally:
+                connection.close()
+
+        revoker = threading.Thread(target=revoke)
+        revoker.start()
+        self.assertTrue(
+            locked.wait(10), "the revocation never took the membership lock"
+        )
+        changer = threading.Thread(target=change_team)
+        changer.start()
+        changer.join(timeout=1.0)
+        self.assertTrue(
+            changer.is_alive(), "the team change did not wait for the membership lock"
+        )
+        release.set()
+        revoker.join(15)
+        changer.join(15)
+
+        self.assertTrue(outcome.get("revoked"), outcome)
+        self.assertNotIn("changed", outcome)
+        self.assertIn("refused", outcome)
+        self.assertIn(
+            "organization member", outcome["refused"].message_dict["assignee"][0]
+        )
+        task = Task.objects.get(pk=self.task.pk)
+        self.assertEqual(task.team_id, self.team.pk)
+        self.assertEqual(task.assignee_id, self.member.pk)
 
 
 # --- Backfill migration -----------------------------------------------------

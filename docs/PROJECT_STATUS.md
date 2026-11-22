@@ -209,12 +209,18 @@ without one (HTML, API and admin all reach `Task.clean()`), and the team must
 belong to the task's organization and be connected through `ProjectTeam`.
 
 Assignee eligibility is **not** a `Task.clean()` rule — it is time-dependent, so
-it is enforced by the operations that introduce an assignment (`create_task`,
-`assign_task`, a team change through `set_task_team`/`update_task`, the HTML
-form, the API serializer and the admin form). A person who leaves a team keeps
-the tasks they hold: transitions, edits and comments still work, and
-re-submitting the current assignee is not re-validated; a new assignment to them,
-or a team move that leaves them ineligible, is still refused. `set_task_team()`
+it is enforced by the operations that introduce or re-validate an assignment
+(`create_task`, `assign_task`, a team change through
+`set_task_team`/`update_task`, the HTML form, the API serializer and the admin
+form). The contract has two conditions — an active `Membership` in the task's
+organization and an active `TeamMembership` on the responsible team — and every
+path checks both. A team change re-decides eligibility for the assignee it
+retains, under the `Membership` → `TeamMembership` locks `remove_member()` also
+takes. A person who leaves a team keeps the tasks they hold: transitions, edits
+and comments still work, and re-submitting the current assignee is not
+re-validated; a new assignment to them, or a team move that leaves them
+ineligible (including because the organization membership is gone), is still
+refused. `set_task_team()`
 is the only path that changes an existing task's team and refuses to drop an
 ineligible assignee without the explicit `clear_assignee` flag.
 

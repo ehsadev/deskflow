@@ -12,13 +12,16 @@ Phase 4 adds the responsible-team rules (design §5.9, migration plan §6):
   refuses to assign a task that has no team at all (fail closed until the
   reconciliation report has been worked through).
 
-Assignee *eligibility* is enforced by the operations that introduce an assignee,
-never by ``Task.clean()``. It is a time-dependent rule, not a property of the
-row: a person can leave a team or an organization while the tasks they hold are
-still open, and those tasks must keep moving through their lifecycle (design
-§5.11, plan §6.10). Structural rules (same organization, connected to the
-project) stay in ``Task.clean()`` and are reached through ``full_clean()`` on
-every path.
+Assignee *eligibility* is enforced by the operations that introduce or
+re-validate an assignment, never by ``Task.clean()``. It is a time-dependent
+rule, not a property of the row: a person can leave a team or an organization
+while the tasks they hold are still open, and those tasks must keep moving
+through their lifecycle (design §5.11, plan §6.10). The rule has two conditions
+— an active ``Membership`` in the task's organization and an active
+``TeamMembership`` on the responsible team — and both are checked, including for
+an assignee retained across a team change. Structural rules (same organization,
+connected to the project) stay in ``Task.clean()`` and are reached through
+``full_clean()`` on every path.
 
 Locking (plan §6.10). A write that checks or changes the project/team pair takes
 the project row lock before the check, so the pair it validates is the pair it
@@ -26,10 +29,11 @@ writes. ``create_task`` locks the project it saves. An existing-task write locks
 the task row first (the row it updates) and then that task's project; no path in
 the repository locks a project and then an existing task row, so the two orders
 cannot form a cycle. ``disconnect_team_from_project()`` holds the same project
-lock, so a connection cannot be removed between the check and the task write. A
-*new* assignment then locks ``Membership`` and ``TeamMembership`` in that order,
-the order ``remove_member()`` takes, so a revocation cannot commit between the
-eligibility check and the write.
+lock, so a connection cannot be removed between the check and the task write. Every
+eligibility decision — a new assignment and an assignee retained across a team
+change — locks ``Membership`` and then ``TeamMembership``, the order
+``remove_member()`` takes, so a revocation cannot commit between the check and
+the write it authorizes.
 """
 
 from __future__ import annotations
@@ -71,15 +75,51 @@ TASK_UPDATED_FIELDS: tuple[str, ...] = (
 )
 
 
-def _assignee_in_team(team_id, user_id) -> bool:
-    """Whether ``user_id`` holds an active team assignment on ``team_id``."""
+def _eligibility_error(
+    *, organization_id, team_id, assignee_id, team_change: bool = False
+) -> ValidationError | None:
+    """Lock the rows the decision reads and describe the first failed condition.
+
+    The contract has two conditions: an active ``Membership`` in the task's
+    organization and an active ``TeamMembership`` on the responsible team. Both
+    are checked for a new assignment and for an assignee retained across a team
+    change, because the second operation re-decides who may hold the task
+    (plan §6.10).
+
+    The rows are locked in the order ``remove_member()`` takes them — the
+    ``Membership`` first, then the ``TeamMembership`` — so a revocation cannot
+    commit between this decision and the write it authorizes. The team condition
+    is reported first: a revoked membership removes both rows, and
+    ``assignee_not_in_team`` is the reason the reconciliation report already
+    uses for that state.
+    """
     from apps.teams.models import TeamMembership
 
-    return (
-        TeamMembership.objects.active()
-        .filter(team_id=team_id, user_id=user_id)
-        .exists()
+    membership = (
+        Membership.objects.select_for_update(of=("self",))
+        .filter(
+            organization_id=organization_id,
+            user_id=assignee_id,
+            is_active=True,
+            organization__is_active=True,
+        )
+        .first()
     )
+    assignment = (
+        TeamMembership.objects.select_for_update(of=("self",))
+        .filter(team_id=team_id, user_id=assignee_id, is_active=True)
+        .first()
+    )
+    if assignment is None:
+        message = (
+            INELIGIBLE_NEW_TEAM_MESSAGE if team_change else TEAM_MEMBER_REQUIRED_MESSAGE
+        )
+        return ValidationError(
+            {"assignee": ValidationError(message, code="assignee_not_in_team")}
+        )
+    if membership is None:
+        return ValidationError({"assignee": ASSIGNEE_ORGANIZATION_REQUIRED_MESSAGE})
+    return None
 
 
 def _team_required_error() -> ValidationError:
@@ -111,45 +151,28 @@ def _lock_task(task: Task, *, relations: tuple[str, ...] = ("project", "team")) 
     )
 
 
-def _require_eligible_assignee(*, organization_id, team_id, assignee: User) -> None:
-    """Lock and check that ``assignee`` may be given this task right now.
+def _require_eligible_assignee(
+    *, organization_id, team_id, assignee_id, team_change: bool = False
+) -> None:
+    """Refuse an assignee who may not hold this task right now.
 
-    Only a *new* assignment calls this: keeping an assignee who has since left
-    is the state this phase accepts and reports, never rewrites (design §5.11).
-    The two rows the decision reads are locked in the order ``remove_member()``
-    takes them (the ``Membership``, then the ``TeamMembership``), so a
-    revocation either lands first — and this call refuses — or lands after the
-    assignment commits, leaving a historical assignment for the report to list
-    and Phase 6 to deny at read time.
+    Called for a *new* assignment and for an assignee retained across a team
+    change: the retained case re-decides eligibility in the same way, so it must
+    not check the team alone. Keeping an assignee who has since left, without a
+    team change, is the state this phase accepts and reports, never rewrites
+    (design §5.11). The two rows the decision reads are locked in the order
+    ``remove_member()`` takes them, so a revocation either lands first — and
+    this call refuses — or lands after the write commits, leaving a historical
+    assignment for the report to list and Phase 6 to deny at read time.
     """
-    from apps.teams.models import TeamMembership
-
-    membership = (
-        Membership.objects.select_for_update(of=("self",))
-        .filter(
-            organization_id=organization_id,
-            user_id=assignee.pk,
-            is_active=True,
-            organization__is_active=True,
-        )
-        .first()
+    error = _eligibility_error(
+        organization_id=organization_id,
+        team_id=team_id,
+        assignee_id=assignee_id,
+        team_change=team_change,
     )
-    if membership is None:
-        raise ValidationError({"assignee": ASSIGNEE_ORGANIZATION_REQUIRED_MESSAGE})
-
-    assignment = (
-        TeamMembership.objects.select_for_update(of=("self",))
-        .filter(team_id=team_id, user_id=assignee.pk, is_active=True)
-        .first()
-    )
-    if assignment is None:
-        raise ValidationError(
-            {
-                "assignee": ValidationError(
-                    TEAM_MEMBER_REQUIRED_MESSAGE, code="assignee_not_in_team"
-                )
-            }
-        )
+    if error is not None:
+        raise error
 
 
 def _assignee_transition_metadata(*, previous_assignee_id, assignee_id) -> dict:
@@ -207,7 +230,9 @@ def create_task(
         raise _team_required_error()
     if assignee is not None:
         _require_eligible_assignee(
-            organization_id=organization.pk, team_id=team.pk, assignee=assignee
+            organization_id=organization.pk,
+            team_id=team.pk,
+            assignee_id=assignee.pk,
         )
 
     task = Task(
@@ -301,8 +326,9 @@ def set_task_team(
 
     ``team`` must be connected to the task's project; that check lives in
     ``Task.clean()`` and runs under the task and project locks taken here. An
-    assignee who is not an active member of the new team is never dropped
-    silently: the call is refused unless the caller passes
+    assignee who is denied by either eligibility condition — an active
+    organization membership or an active assignment on the new team — is never
+    dropped silently: the call is refused unless the caller passes
     ``clear_assignee=True``, which is an explicit, audited decision. Passing
     ``None`` is refused — the service never unsets a responsible team, because
     that would create the legacy-open state this phase exists to eliminate.
@@ -321,19 +347,21 @@ def set_task_team(
     previous_assignee_id = locked.assignee_id
     assignee_cleared = False
 
-    if locked.assignee_id and not _assignee_in_team(team.pk, locked.assignee_id):
-        if not clear_assignee:
-            raise ValidationError(
-                {
-                    "assignee": ValidationError(
-                        "The assignee is not an active member of the new responsible "
-                        "team; reassign the task or clear the assignee explicitly.",
-                        code="assignee_not_in_team",
-                    )
-                }
-            )
-        locked.assignee = None
-        assignee_cleared = True
+    if locked.assignee_id:
+        # Re-validating a retained assignee is eligibility-sensitive, so both
+        # conditions are checked under the membership locks; an explicit clear
+        # is the one way past a refusal (plan §6.10).
+        eligibility_error = _eligibility_error(
+            organization_id=locked.organization_id,
+            team_id=team.pk,
+            assignee_id=locked.assignee_id,
+            team_change=True,
+        )
+        if eligibility_error is not None:
+            if not clear_assignee:
+                raise eligibility_error
+            locked.assignee = None
+            assignee_cleared = True
 
     if previous_team_id == team.pk and not assignee_cleared:
         # Re-submitting the same team is not a business event.
@@ -395,7 +423,7 @@ def assign_task(*, task: Task, assignee: User | None, actor: User) -> Task:
         _require_eligible_assignee(
             organization_id=locked.organization_id,
             team_id=locked.team_id,
-            assignee=assignee,
+            assignee_id=assignee.pk,
         )
 
     locked.assignee = assignee
@@ -428,9 +456,9 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
     is never unset (the legacy-open state is what Phase 4 reconciles away).
 
     Assignee eligibility is re-checked only when the edit introduces an assignee
-    or changes the responsible team. An existing assignee who has since left is
-    retained by an unrelated edit, and is refused when the team moves under them
-    (plan §6.10).
+    or changes the responsible team, and then both conditions are checked. An
+    existing assignee who has since left is retained by an unrelated edit, and is
+    refused when the team moves under them (plan §6.10).
     """
     locked = _lock_task(task)
 
@@ -482,19 +510,15 @@ def update_task(*, task: Task, actor: User, changes: dict) -> Task:
         if pending is None or pending.pk != previous_assignee_id:
             locked.assignee = None
 
-    if (
-        team_changed
-        and locked.assignee_id is not None
-        and not _assignee_in_team(locked.team_id, locked.assignee_id)
-    ):
+    if team_changed and locked.assignee_id is not None:
         # Replacing or clearing the assignee in the same edit is the explicit
-        # decision this rule asks for; retaining them is refused (plan §6.3).
-        raise ValidationError(
-            {
-                "assignee": ValidationError(
-                    INELIGIBLE_NEW_TEAM_MESSAGE, code="assignee_not_in_team"
-                )
-            }
+        # decision this rule asks for; retaining them is refused unless both the
+        # organization and the new team still admit them (plan §6.3).
+        _require_eligible_assignee(
+            organization_id=locked.organization_id,
+            team_id=locked.team_id,
+            assignee_id=locked.assignee_id,
+            team_change=True,
         )
 
     if changed or team_changed:

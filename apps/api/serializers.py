@@ -194,6 +194,8 @@ class TaskSerializer(serializers.ModelSerializer):
             # Re-submitting the current assignee is not a new assignment: it
             # grants no eligibility, and a historical assignee who has since
             # left must not block an unrelated PATCH (migration plan §6.10).
+            # `validate()` still checks the organization condition when the
+            # team changes under that assignee.
             return user
         if (
             not Membership.objects.active()
@@ -259,6 +261,21 @@ class TaskSerializer(serializers.ModelSerializer):
                     {
                         "team_id": [
                             "Assign a responsible team before assigning the task."
+                        ]
+                    }
+                )
+            if (
+                not Membership.objects.active()
+                .filter(organization=organization, user=assignee)
+                .exists()
+            ):
+                # A team change that retains the assignee re-decides
+                # eligibility, so an active team assignment alone is not
+                # enough (migration plan §6.10).
+                raise serializers.ValidationError(
+                    {
+                        "assignee_id": [
+                            "Assignee must be an active member of the organization."
                         ]
                     }
                 )

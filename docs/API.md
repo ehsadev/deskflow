@@ -106,6 +106,15 @@ assignee is preserved. Assigning them a task, or moving the task to a team they
 are not on without clearing or replacing them, is still refused. An assignee
 field that re-submits the current value is not treated as a new assignment.
 
+Eligibility has **two** conditions — an active membership in the task's
+organization and an active membership on the responsible team — and a `PATCH`
+that changes `team_id` re-validates both for the assignee it retains. Moving the
+task under an assigned person whose organization membership has been revoked is
+therefore refused with
+`{"assignee_id": ["Assignee must be an active member of the organization."]}`,
+even when their assignment on the new team is still active; clearing or
+replacing the assignee in the same `PATCH` remains the explicit way through.
+
 ### Tickets
 
 | Method | Path | Notes |

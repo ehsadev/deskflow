@@ -13,7 +13,11 @@ versioning is Semantic Versioning.
   admin form) instead of `Task.clean()`. A person who leaves a team no longer
   freezes the tasks they hold: status transitions, edits and comments keep
   working and the existing assignee is preserved. New assignments to a departed
-  member are still refused. Task writes and `disconnect_team_from_project()` now
+  member are still refused. A team change that retains the assignee re-decides
+  eligibility under the same membership locks, so it is refused when the
+  organization membership is gone even if the new team's assignment is active,
+  and both conditions are checked by every write path. Task writes and
+  `disconnect_team_from_project()` now
   serialize on the project row, and a new assignment locks the membership rows,
   closing the races that could leave a task pointing at a disconnected team or
   assign a member whose access was just revoked. `Project.save()` honours

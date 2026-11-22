@@ -1618,6 +1618,15 @@ operation, and that is now the implementation:
   `TaskSerializer` and `TaskAdminForm` validate eligibility only when the
   operation **introduces** an assignee or **changes the responsible team**.
   Re-submitting the current assignee is not a new assignment.
+- Eligibility has two conditions — an active `Membership` in the task's
+  organization **and** an active `TeamMembership` on the responsible team — and
+  every path checks both. A team change **re-decides** eligibility for an
+  assignee it retains, so being on the new team is not sufficient: the services
+  re-validate the retained assignee under the same `Membership` →
+  `TeamMembership` locks `remove_member()` takes, so a revocation cannot commit
+  between that decision and the write. A team change that retains an assignee
+  without an active organization membership is refused even when the team
+  assignment is still active.
 - A team change with an ineligible existing assignee is refused unless the
   caller replaces or explicitly clears them (`clear_assignee=True` on the
   service, an empty assignee on the form/API), exactly as before.
