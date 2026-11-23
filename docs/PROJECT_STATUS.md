@@ -3,7 +3,7 @@
 > **Single source of truth.** If this file and any other document disagree, this
 > file is correct. Update it at the end of every phase.
 
-**Last updated:** 2026-11-22
+**Last updated:** 2026-11-23
 **Version:** 0.1.0
 **Current phase:** 00–17, 19 and 20 complete; 18 has every application-level item
 complete with deployment verification still outstanding (see `ROADMAP.md`)
@@ -27,9 +27,9 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 |---|---|---|
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
-| Migrations applied | `manage.py migrate` | All applied on PostgreSQL 17 |
-| Test suite | `manage.py test tests` | **901 tests, OK** in 1,226.195 s (PostgreSQL 17) |
-| Access-control phase 4 review fixes | `manage.py test tests.test_task_team`; 14 related modules; `manage.py test tests` | 120 OK (202 s) focused; 395 OK (711 s) across `test_tasks`, `test_api`, `test_dashboard`, `test_query_counts`, `test_smoke_pages`, `test_admin_ops`, `test_security_regressions`, `test_identifiers`, `test_organizations`, `test_team_permissions`, `test_access`, `test_access_phase3`, `test_legacy_role_compat`, `test_organization_invariants`; 901 OK in 1,226 s full. The follow-up commit adds one `update_task` boundary test, verified with `tests.test_tasks` and `test_task_team.TaskUpdateIntegrityTests` (40 OK) instead of repeating the full run. A two-connection `TransactionTestCase` proves the disconnect waits for the task write's project lock |
+| Migrations applied | `manage.py migrate` | **Historical**, from the 901-test snapshot: all applied on PostgreSQL 17. The local primary database now reports **26 of 45** applied — the access-control migrations (`access 0001`–`0005`, `tasks 0002`/`0003`, `activity 0002`, `notifications 0002`) are not applied there yet, and the migration chain itself is unchanged |
+| Test suite | `manage.py test tests` | **913 tests, OK** in 1,580.352 s (PostgreSQL 17) at `4e2876f`, 2026-11-23. The 901-test / 1,226.195 s figure in the next row is **historical**: it belongs to the Phase 4 review-fix round before `4e2876f`, not to the current HEAD |
+| Access-control phase 4 review fixes | `manage.py test tests.test_task_team`; 14 related modules; `manage.py test tests` | 120 OK (202 s) focused; 395 OK (711 s) across `test_tasks`, `test_api`, `test_dashboard`, `test_query_counts`, `test_smoke_pages`, `test_admin_ops`, `test_security_regressions`, `test_identifiers`, `test_organizations`, `test_team_permissions`, `test_access`, `test_access_phase3`, `test_legacy_role_compat`, `test_organization_invariants`; 901 OK in 1,226 s full **at that round** (historical, superseded by the 913-test run above). The follow-up commit adds one `update_task` boundary test, verified with `tests.test_tasks` and `test_task_team.TaskUpdateIntegrityTests` (40 OK) instead of repeating the full run. A two-connection `TransactionTestCase` proves the disconnect waits for the task write's project lock |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
@@ -244,8 +244,9 @@ one, and recorded what it changed so its reverse is honest.
 
 `task.assign` enforcement remains Phase 6 work: Phase 4 authorizes task writes
 with organization membership (`organization_required`), as every existing surface
-does. Phase 4 is implemented and fixed after the independent review; the
-re-review has not run yet, so it is not approved.
+does. Phase 4 is **approved at `4e2876f`**: its blocking review findings were
+fixed in the review-fix commits up to that revision, and the independent
+re-review approved it.
 
 The external-membership gate ships closed: `EXTERNAL_MEMBERSHIP_ROLLOUT` accepts
 only `"enabled"`, and even then `apps.notifications.audience`'
@@ -253,6 +254,13 @@ only `"enabled"`, and even then `apps.notifications.audience`'
 `ACCESS_CONTROL_MIGRATION_PLAN.md` (visibility and publication, resolver
 enforcement, cleanup) are not implemented, and the middleware does not compare
 `authorization_version` yet.
+
+Phase 5's open planning questions are settled in the plan before implementation:
+an assertion-only backfill with no bulk `UPDATE` (§7.2), a comment publication
+`CHECK` that does not test a title column, a database `CHECK` on the notification
+`audience` enum only, and `Activity.client_summary` as a non-null blank text field
+(design §5.10). No Phase 5 column, constraint, migration or test exists in the tree
+yet.
 
 ## Partially implemented
 
@@ -264,8 +272,10 @@ enforcement, cleanup) are not implemented, and the middleware does not compare
 
 ## Missing / not started
 
-- Access control migration phases 5–8: visibility and publication columns, the
-  resolver enforcement switch, and dropping the compatibility columns.
+- Access control migration phases 5–8: visibility and publication columns (Phase
+  5 schema and assertion-only backfill, specified in
+  `ACCESS_CONTROL_MIGRATION_PLAN.md` §7), the resolver enforcement switch, and
+  dropping the compatibility columns.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
@@ -347,9 +357,9 @@ Implementation history of this version:
 
 | Commit | Message |
 |---|---|
-| `3202cf7` | `feat(notifications): complete browser web push delivery` |
-| `08f960c` | `style: apply ruff formatting across the codebase` |
-| `f955558` | `style: format the web push additions` |
+| `4e2876f` | `fix(tasks): revalidate both eligibility conditions on a team change` |
+| `04a8e1b` | `fix(tasks): keep refusing an explicit null project in update_task` |
+| `19be3f5` | `fix(access): enforce assignee eligibility on assignment and serialize team writes` |
 
 For the current HEAD run `git log -1 --format='%h %s'`; status and report
 updates land in their own commits, so a hash written here would be stale before
@@ -357,22 +367,26 @@ the file is read.
 
 ## Immediate next steps
 
-1. Re-run the independent review of access-control phase 4 against the review-fix
-   commit. Phase 5 stays blocked until it approves; `task.assign` enforcement,
-   resolver read-time denial and `tasks/0006_team_not_null` remain later phases.
+1. Implement access-control phase 5 — the visibility schema
+   (`tasks/0004_visibility`, `activity/0003_visibility`,
+   `notifications/0003_audience_and_reference`) and the assertion-only backfill —
+   from `ACCESS_CONTROL_MIGRATION_PLAN.md` §7. Phase 4 is approved at `4e2876f`,
+   and the planning decisions are recorded in that plan and design §5.10.
+   `task.assign` enforcement, resolver read-time denial and
+   `tasks/0006_team_not_null` remain later phases.
 2. Verify Telegram and WhatsApp live: register the bot webhook, connect a real
    Telegram account, obtain a Meta test number and approved template, verify a
    real phone number, and observe one notification plus its delivery receipts.
    Everything short of that is automated with fake transports.
-2. Rehearse `docs/DEPLOYMENT.md` on a real host, including SMTP delivery, TLS,
+3. Rehearse `docs/DEPLOYMENT.md` on a real host, including SMTP delivery, TLS,
    proxy headers, and an off-host backup/restore. The local rehearsal is done;
    production infrastructure is not.
-2. Observe a real push delivery end to end: a public HTTPS origin (or localhost
+4. Observe a real push delivery end to end: a public HTTPS origin (or localhost
    with notifications allowed) and a reachable push service. Everything short of
    that is already automated.
-3. Decide on a Ruff rule set: there is no configuration file, so lint currently
+5. Decide on a Ruff rule set: there is no configuration file, so lint currently
    runs on defaults and its 129 findings are not enforced.
-4. Extend query-count guards to detail pages, the API, and the admin pages'
+6. Extend query-count guards to detail pages, the API, and the admin pages'
    organization filter, and measure once at a larger data volume.
-5. Open `/admin/ops/` in a browser and check the layout: the pages are rendered by
+7. Open `/admin/ops/` in a browser and check the layout: the pages are rendered by
    tests but have not been reviewed visually.

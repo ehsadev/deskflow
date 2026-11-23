@@ -277,12 +277,12 @@ real row, protected from deletion by `PROTECT`.
 | `tasks` | `0002_team` | `team` FK null, `PROTECT`, index |
 | `tasks` | `0003_backfill_task_team` | `RunPython` from a single `ProjectTeam` |
 | `tasks` | `0004_visibility` | `visibility`, `published_at`, `published_by`, `client_title`, `client_summary`, CHECK constraints |
-| `tasks` | `0005_visibility_backfill` | `RunPython` setting `internal` / `NULL` |
+| `tasks` | `0005_visibility_backfill` | `RunPython` assertion guard — writes nothing (§7.2) |
 | `tasks` | `0006_team_not_null` | `AlterField(team, null=False)` — **only after reconciliation is empty** |
 | `tasks` | `0007_drop_backfill_log` *(Phase 8)* | drop `TaskTeamBackfillLog` |
 | `activity` | `0002_add_team_assigned_verb` | `team_assigned` added to `activity_verb_valid` (Phase 4) |
 | `activity` | `0003_visibility` | `Comment.visibility/published_at/published_by`, `Activity.is_client_visible/client_summary` |
-| `activity` | `0004_visibility_backfill` | `RunPython` setting `internal` / `False` |
+| `activity` | `0004_visibility_backfill` | `RunPython` assertion guard — writes nothing (§7.2) |
 | `notifications` | `0003_audience_and_reference` | `audience`, `object_type`, `object_id`, `payload_safe` |
 | `notifications` | `0004_legacy_payload_flags` | `RunPython` setting `audience` from the recipient's membership type, `payload_safe=False` for every existing row |
 
@@ -1600,8 +1600,10 @@ reverse, preserve-on-human-change and forward-again passes.
 ### 6.10 Review fix round (Phase 4)
 
 The independent review of `e412f7a` returned **CHANGES REQUIRED** with two
-blocking defects. Both are fixed; this section is the normative record of the
-corrected behaviour. Phase 4 remains open until the re-review completes.
+blocking defects. Both are fixed; this section remains the normative record of
+the corrected behaviour. **Phase 4 is approved at `4e2876f`**: the review-fix
+commits up to and including that revision are the approved baseline, and no
+Phase 4 re-review is outstanding.
 
 **1. Assignee eligibility is not a row invariant.** §6.9 put the
 "assignee ∈ responsible team" rule in `Task.clean()`, which `full_clean()` runs
@@ -1803,11 +1805,40 @@ CheckConstraint(
 Index(fields=["visibility", "published_at"], name="task_visibility_idx")
 ```
 
-`activity/0003_visibility`: `Comment.visibility` (`internal`|`client`, default
-`internal`), `published_at`, `published_by`;
-`Activity.is_client_visible` (default `False`), `client_summary` (blank text).
-`Comment` gets the same paired CHECK
-(`comment_publication_consistent`). The existing `comment_has_exactly_one_target`
+`activity/0003_visibility`:
+
+```python
+visibility = CharField(max_length=16, choices=[internal, client], default="internal")
+published_at = DateTimeField(null=True, blank=True)
+published_by = ForeignKey(
+    User, null=True, blank=True, on_delete=SET_NULL, related_name="published_comments"
+)
+CheckConstraint(
+    condition=(
+        Q(visibility="client") & Q(published_at__isnull=False)
+    )
+    | (
+        ~Q(visibility="client")
+        & Q(published_at__isnull=True)
+        & Q(published_by__isnull=True)
+    ),
+    name="comment_publication_consistent",
+)
+# Activity: non-null column, empty string as the default.
+is_client_visible = BooleanField(default=False)
+client_summary = TextField(blank=True)
+```
+
+**DECISION — a comment publishes without a client title.** `Comment` has no
+`client_title` field and this phase does not add one, so its CHECK is the task
+pair minus the title clause: `visibility="client"` requires `published_at IS NOT
+NULL`, and every other visibility requires `published_at IS NULL` **and**
+`published_by IS NULL`. Copying the task CHECK verbatim would have made publishing
+a comment impossible, since the column it tests does not exist; inventing a
+client-title column for comments would be a product change this phase does not
+own. A client reads a published comment through its existing `body`.
+
+The existing `comment_has_exactly_one_target`
 (`task` XOR `ticket`) and `comment_body_not_empty` constraints are untouched by this
 migration: the parent contract of design §10.2d is neither relaxed nor widened by
 adding publication columns, and the backfill neither detaches a comment from its
@@ -1823,7 +1854,24 @@ audience = CharField(max_length=16, choices=["internal", "client"], default="int
 object_type = CharField(max_length=32, blank=True)  # "task" | "ticket" | "comment" | ""
 object_id = UUIDField(null=True, blank=True)
 payload_safe = BooleanField(default=True)  # new rows are safe by construction
+
+CheckConstraint(
+    condition=Q(audience__in=["internal", "client"]),
+    name="notification_audience_valid",
+)
 ```
+
+**DECISION — `audience` gets a database CHECK; `object_type` does not.**
+`choices` are validation metadata, not a constraint: a form or serializer rejects
+a bad value, but an admin save, a shell write or a future code path does not. The
+audience flag is what Phase 7's authorization reads, so its vocabulary is closed
+in the schema, exactly as `task_visibility_valid` closes the Task enum. `object_type`
+is deliberately left unconstrained until Phase 7: Phase 5 writes no reference at
+all, every pre-existing row carries `""`, and a CHECK over a vocabulary that only
+the Phase 7 backfill can populate would either reject the existing rows or force a
+fabricated value into them. `object_type=""` is therefore valid and means "no
+reference". Phase 5 adds no audience decision logic: `notify()` keeps writing the
+default until Phase 7 supplies the `Decision`.
 
 `audience` is added with `default="internal"` so the `NOT NULL` column can be
 added to a populated table without a rewrite prompt; the default is a placeholder
@@ -1843,28 +1891,66 @@ authorization, rendering and link derivation (design §10.2d). The backfill in
 needs the resolver to decide `audience`, and the resolver does not exist until
 Phase 6.
 
-### 7.2 Backfill (`tasks/0005`, `activity/0004`)
+### 7.2 Backfill (`tasks/0005`, `activity/0004`) — assertion only
 
-A single `UPDATE`-equivalent `RunPython`, chunked:
+**DECISION — the data migrations write nothing.** The schema defaults already
+establish the required initial state for every existing row, because the columns
+are added with those defaults:
 
-- every existing task → `visibility="internal"`, `published_at=NULL`,
-  `published_by=NULL`, `client_title=""`, `client_summary=""`;
-- every existing comment → `visibility="internal"`, `published_at=NULL`;
-- every existing activity → `is_client_visible=False`, `client_summary=""`.
+| Model | State produced by `0004` / `0003` |
+|---|---|
+| `Task` | `visibility="internal"`, `published_at=NULL`, `published_by=NULL`, `client_title=""`, `client_summary=""` |
+| `Comment` | `visibility="internal"`, `published_at=NULL`, `published_by=NULL` |
+| `Activity` | `is_client_visible=False`, `client_summary=""` |
 
-**No automatic publication of existing content** (requirement 8.15). The default
-value already produces this state, so the data migration is a no-op guard that
-asserts it (`Task.objects.filter(published_at__isnull=False).count() == 0`) and
-fails loudly if the schema default was ever bypassed.
+That state is also what **no automatic publication of existing content**
+(requirement 8.15) requires: adding a column with a default publishes nothing,
+and a bulk `UPDATE` that merely re-states the default is a second write path
+whose failure mode — silently resetting a deliberately published row — is worse
+than the assertion it replaces.
 
-Reverse: set the added columns back to the default; nothing else.
+Each `RunPython` is therefore a guard. It asserts, and raises before the
+migration is recorded as applied:
+
+- `tasks/0005_visibility_backfill` — zero tasks with `published_at` or
+  `published_by` set, zero tasks whose `visibility` is not `internal`, and zero
+  non-empty `client_title`s;
+- `activity/0004_visibility_backfill` — zero comments with `published_at` or
+  `published_by` set or a `visibility` other than `internal`, and zero activities
+  with `is_client_visible=True`.
+
+The failure names the model, the offending count and the migration, and aborts
+the `migrate` run with a non-zero exit; it is not a warning. An unexpected row at
+this point means either the schema default was bypassed or content was published
+between the two migrations, and both need an operator decision — a normaliser that
+quietly reverted the row would erase the evidence of the defect it exists to
+catch.
+
+**No chunked normalization operation is added.** If a deployment ever reports a
+non-zero count, the migration stops and this section is revisited with the data
+evidence in hand; the default is not to guess.
+
+**Reverse.** `migrations.RunPython.noop`: the forward wrote no rows, so there is
+nothing to restore, and a reverse that "set the columns back" would claim an undo
+that never happened. The columns disappear with the schema reverse (§7.5), which
+is the honest description of what a rollback costs.
 
 ### 7.3 Tests
 
 - Backfill leaves zero published tasks, comments, or client-visible activity.
+- The backfill guard fails loudly: with a published task present before `0005`
+  runs — and, separately, a published comment or a client-visible activity before
+  `0004` — `migrate` raises and the migration is not recorded as applied; with
+  only default rows both migrate cleanly (historical-model `MigrationExecutor`,
+  the pattern in `tests/test_task_team.py`).
 - CHECK rejects `visibility="client"` with `published_at=NULL`.
 - CHECK rejects `published_at` set with `visibility="internal"`.
 - CHECK rejects `visibility="client"` with an empty `client_title`.
+- The comment CHECK requires `published_at` for `visibility="client"` and
+  `published_by IS NULL` for every other visibility, and it never tests a title
+  column.
+- The notification audience CHECK rejects a value outside `internal`/`client`,
+  while `object_type=""` stays insertable.
 - Defaults apply to model creation with no explicit values.
 
 ### 7.4 Acceptance criteria
@@ -1879,7 +1965,9 @@ Reverse: set the added columns back to the default; nothing else.
 `tasks 0001` would also drop `Task.team`. Roll back to the previous **phase
 migration** instead (`tasks 0003`, `activity 0002`) and drop only the visibility
 fields if a code-level revert is needed. Documented because a naive
-`migrate <app> zero` here would be destructive.
+`migrate <app> zero` here would be destructive. Because the data migrations write
+nothing (§7.2), a rollback loses no state beyond the dropped columns themselves:
+there is no normalization step to reverse.
 
 ---
 

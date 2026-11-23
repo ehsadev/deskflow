@@ -719,19 +719,33 @@ forward is the explicit reassignment service.
 |---|---|
 | `visibility` | `internal` \| `project` \| `client`, default `internal`. |
 | `published_at` | Null until published to clients. |
-| `published_by` | FK user, `SET_NULL`. |
+| `published_by` | FK user, `SET_NULL`, `related_name="published_tasks"`. |
 | `client_title` | The only title a client ever sees. Required to publish. |
-| `client_summary` | Optional client-facing description. |
+| `client_summary` | Optional client-facing description: `TextField(blank=True)`, non-null, empty-string default. |
 
 `Comment`: `visibility` (`internal` \| `client`, default `internal`),
-`published_at`, `published_by`.
+`published_at`, `published_by` (`SET_NULL`, `related_name="published_comments"`).
+A comment publishes without a client title, because it has no client-title field:
+`visibility="client"` requires `published_at IS NOT NULL`, and every other
+visibility requires `published_at IS NULL` **and** `published_by IS NULL`. That
+is exactly what `comment_publication_consistent` states; the constraint never
+tests a title column, and adding publication columns neither relaxes nor widens
+`comment_has_exactly_one_target` or `comment_body_not_empty`.
 
 `Activity`: `is_client_visible` (default `False`) and `client_summary`
-(nullable text). **No** publishing of raw `Activity.metadata`.
+(`TextField(blank=True)`, non-null, empty-string default — the column is **not**
+nullable; "no summary" is `""`, so no reader has to distinguish `NULL` from an
+empty string). **No** publishing of raw `Activity.metadata`.
 
 `published_at IS NOT NULL` — not the `visibility` string — is the authoritative
 test for "a client may see this". Setting `visibility="client"` alone must never
-be enough, because that is a single field edit away from leaking content.
+be enough, because that is a single field edit away from leaking content. The
+paired `CHECK`s make the half-published state unrepresentable rather than merely
+discouraged: `task_publication_consistent` also requires a non-empty
+`client_title` on a published task, and both constraints require
+`published_by IS NULL` whenever the row is not client-visible. Phase 5 adds the
+columns (`ACCESS_CONTROL_MIGRATION_PLAN.md` §7.1); this section remains the
+normative field definition.
 
 ### 5.11 Invariants: database vs. application
 
@@ -750,8 +764,9 @@ be enough, because that is a single field edit away from leaking content.
 | `Task.team` not null | Yes | `NOT NULL` in the final phase |
 | Team cannot be deleted while Tasks reference it | Yes | `on_delete=PROTECT` |
 | `ProjectTeam(project, team)` unique | Yes | unique constraint |
-| `published_at` is set iff content is client-visible | Yes | `CHECK (visibility = 'client') = (published_at IS NOT NULL)`; **DECISION** to add, since it eliminates the half-published state entirely |
-| `client_title` non-empty when published | Yes | `CHECK` paired with the above |
+| `published_at` is set iff content is client-visible, and unpublished content records no publisher | Yes | `CHECK (visibility = 'client') = (published_at IS NOT NULL)` plus `published_by IS NULL` for anything not client-visible — `task_publication_consistent` and `comment_publication_consistent` (§5.10, plan §7.1); **DECISION** to add, since it eliminates the half-published state entirely |
+| `client_title` non-empty when published (**Task** only) | Yes | `CHECK` paired with the above; `Comment` has no client-title field, so its invariant never tests one |
+| `Notification.audience` is a closed enum; `object_type` is not yet constrained | Yes for `audience` only | `CHECK notification_audience_valid`; `object_type` stays unconstrained until Phase 7 can populate a reference vocabulary, and `""` means "no reference" (plan §7.1) |
 | Membership active ⇒ organization active | No (cross-table) | resolver treats inactive org as deny-all (defence in depth; existing `Membership.clean()` stays) |
 | `membership_type` ⇔ `organization_role` nullability (§5.5) | Yes | `CHECK membership_role_matches_type` |
 | `membership_type = 'external'` only under an approved rollout | **No** — the state is configuration plus a notification-constant comparison, and a `CHECK` can read neither | `require_external_rollout()` inside the authoritative service; `Membership.clean()` is defensive only; the database is never claimed to enforce the flag (§9.6) |
