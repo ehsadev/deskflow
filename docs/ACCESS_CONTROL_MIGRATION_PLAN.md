@@ -1824,6 +1824,10 @@ CheckConstraint(
     ),
     name="comment_publication_consistent",
 )
+CheckConstraint(
+    condition=Q(visibility__in=["internal", "client"]),
+    name="comment_visibility_valid",
+)
 # Activity: non-null column, empty string as the default.
 is_client_visible = BooleanField(default=False)
 client_summary = TextField(blank=True)
@@ -1837,6 +1841,18 @@ NULL`, and every other visibility requires `published_at IS NULL` **and**
 a comment impossible, since the column it tests does not exist; inventing a
 client-title column for comments would be a product change this phase does not
 own. A client reads a published comment through its existing `body`.
+
+**DECISION — the comment visibility vocabulary gets its own database CHECK.**
+`choices` are validation metadata, not a constraint: a form or serializer rejects
+a bad value, but a shell write or a future code path does not.
+`comment_visibility_valid` closes the enum in PostgreSQL, exactly as
+`task_visibility_valid` closes the Task enum and `notification_audience_valid`
+closes the notification audience. It is deliberately separate from
+`comment_publication_consistent`: one constraint owns the vocabulary, the other
+owns the publication state, so an invalid value is reported by the constraint
+that names it rather than by a publication predicate whose branch happens to
+fall through. `comment_publication_consistent` is unchanged by this addition, and
+no `client_title` field is added to `Comment`.
 
 The existing `comment_has_exactly_one_target`
 (`task` XOR `ticket`) and `comment_body_not_empty` constraints are untouched by this
@@ -1949,6 +1965,12 @@ is the honest description of what a rollback costs.
 - The comment CHECK requires `published_at` for `visibility="client"` and
   `published_by IS NULL` for every other visibility, and it never tests a title
   column.
+- The comment visibility CHECK rejects an invalid value at the database level: a
+  raw insert or `update()` of `visibility` outside `internal`/`client` raises
+  `IntegrityError`, proving `comment_visibility_valid` is enforced by PostgreSQL
+  rather than by a form or `full_clean()`. This enum test stays separate from the
+  publication-consistency cases above, so a failure identifies which of the two
+  constraints broke.
 - The notification audience CHECK rejects a value outside `internal`/`client`,
   while `object_type=""` stays insertable.
 - Defaults apply to model creation with no explicit values.

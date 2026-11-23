@@ -257,10 +257,11 @@ enforcement, cleanup) are not implemented, and the middleware does not compare
 
 Phase 5's open planning questions are settled in the plan before implementation:
 an assertion-only backfill with no bulk `UPDATE` (§7.2), a comment publication
-`CHECK` that does not test a title column, a database `CHECK` on the notification
-`audience` enum only, and `Activity.client_summary` as a non-null blank text field
-(design §5.10). No Phase 5 column, constraint, migration or test exists in the tree
-yet.
+`CHECK` that does not test a title column, a separate `CHECK`
+(`comment_visibility_valid`) closing the `Comment.visibility` enum, a database
+`CHECK` on the notification `audience` enum only, and `Activity.client_summary` as
+a non-null blank text field (design §5.10). No Phase 5 column, constraint,
+migration or test exists in the tree yet.
 
 ## Partially implemented
 

@@ -732,6 +732,14 @@ is exactly what `comment_publication_consistent` states; the constraint never
 tests a title column, and adding publication columns neither relaxes nor widens
 `comment_has_exactly_one_target` or `comment_body_not_empty`.
 
+The visibility vocabulary is a separate invariant. `choices` are validation
+metadata, so `comment_visibility_valid` closes the `internal`/`client` enum in
+PostgreSQL, exactly as `task_visibility_valid` does for `Task` and
+`notification_audience_valid` does for `Notification.audience` (plan §7.1).
+`comment_publication_consistent` is unchanged by that addition: one constraint
+owns the vocabulary, the other owns the publication state, and neither
+substitutes for the other.
+
 `Activity`: `is_client_visible` (default `False`) and `client_summary`
 (`TextField(blank=True)`, non-null, empty-string default — the column is **not**
 nullable; "no summary" is `""`, so no reader has to distinguish `NULL` from an
@@ -760,6 +768,7 @@ normative field definition.
 | `Task.team` is connected to `Task.project` | No (cross-table) | service + `clean()` + consistency check |
 | `Comment` has exactly one parent (`task` XOR `ticket`) | Yes | existing `CHECK` `comment_has_exactly_one_target` (`apps/activity/models.py:139-145`) |
 | `Comment.organization` matches that single parent's organization | No (cross-table) | `add_comment()` at creation + resolver re-check on read (§10.2d) |
+| `Comment.visibility` is a closed enum (`internal` / `client`) | Yes | `CHECK comment_visibility_valid` — separate from `comment_publication_consistent`, which tests publication rather than vocabulary; mirrors `task_visibility_valid` and `notification_audience_valid` (§5.10, plan §7.1) |
 | Assignee holds an active organization membership **and** an active assignment on the responsible team | No (cross-table, time-dependent) | The write paths that introduce or re-validate an assignment: `create_task`, `assign_task`, a team change through `update_task`/`set_task_team` (which re-decides eligibility for an assignee it retains), `TaskForm`, `TaskSerializer` and the admin form. Never `Task.clean()`, so an existing task keeps its lifecycle after the person leaves (migration plan §6.10). |
 | `Task.team` not null | Yes | `NOT NULL` in the final phase |
 | Team cannot be deleted while Tasks reference it | Yes | `on_delete=PROTECT` |
