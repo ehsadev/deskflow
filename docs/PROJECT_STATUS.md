@@ -27,14 +27,16 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 |---|---|---|
 | System checks | `manage.py check` | `System check identified no issues (0 silenced).` |
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
-| Migrations applied | `manage.py migrate` | **Historical**, from the 901-test snapshot: all applied on PostgreSQL 17. The local primary database now reports **26 of 45** applied — the access-control migrations (`access 0001`–`0005`, `tasks 0002`/`0003`, `activity 0002`, `notifications 0002`) are not applied there yet, and the migration chain itself is unchanged |
-| Test suite | `manage.py test tests` | **913 tests, OK** in 1,580.352 s (PostgreSQL 17) at `4e2876f`, 2026-11-23. The 901-test / 1,226.195 s figure in the next row is **historical**: it belongs to the Phase 4 review-fix round before `4e2876f`, not to the current HEAD |
-| Access-control phase 4 review fixes | `manage.py test tests.test_task_team`; 14 related modules; `manage.py test tests` | 120 OK (202 s) focused; 395 OK (711 s) across `test_tasks`, `test_api`, `test_dashboard`, `test_query_counts`, `test_smoke_pages`, `test_admin_ops`, `test_security_regressions`, `test_identifiers`, `test_organizations`, `test_team_permissions`, `test_access`, `test_access_phase3`, `test_legacy_role_compat`, `test_organization_invariants`; 901 OK in 1,226 s full **at that round** (historical, superseded by the 913-test run above). The follow-up commit adds one `update_task` boundary test, verified with `tests.test_tasks` and `test_task_team.TaskUpdateIntegrityTests` (40 OK) instead of repeating the full run. A two-connection `TransactionTestCase` proves the disconnect waits for the task write's project lock |
+| Migrations applied | `manage.py migrate` | **Historical**, from the 901-test snapshot: all applied on PostgreSQL 17. The local primary database now reports **26 of 50** applied — the access-control migrations (`access 0001`–`0005`, `tasks 0002`–`0005`, `activity 0002`–`0004`, `notifications 0002`/`0003`) are not applied there yet. The Phase 5 rehearsal restored that state, migrated it forward and back, and left the primary untouched |
+| Test suite | `manage.py test tests` | **954 tests, OK** in 1,354.455 s (PostgreSQL 17) at `48274e0`, 2026-11-23. The 913-test / 1,580.352 s figure at `4e2876f` and the 901-test / 1,226.195 s figure in the phase 4 row are **historical** |
+| Access-control phase 5 focused tests | `manage.py test tests.test_visibility_schema`; 8 related modules | 41 OK (35.4 s) focused; 305 OK (517.176 s) across `test_tasks`, `test_task_team`, `test_tickets`, `test_notifications`, `test_admin_ops`, `test_api`, `test_query_counts`, `test_smoke_pages` |
+| Access-control phase 5 rehearsal | `pg_dump`, restore into `deskflow_phase5_rehearsal`, `migrate` forward / reverse / forward | 121,140-byte dump (sha256 `8fb9a5cb…`) verified with `pg_restore --list` (29 `TABLE DATA` entries); 26 → 50 → 46 → 50 applied migrations; the one task kept `visibility=internal`, no publication state and an empty client title/summary; every Phase 5 constraint and `task_visibility_idx` present after each forward; the reverse (`tasks 0003`, `activity 0002`) dropped all Phase 5 columns with every row count intact and `Task.team` still set; the disposable database and dump were removed and the primary still reports 26 applied migrations and 1 task |
+| Access-control phase 4 review fixes | `manage.py test tests.test_task_team`; 14 related modules; `manage.py test tests` | 120 OK (202 s) focused; 395 OK (711 s) across `test_tasks`, `test_api`, `test_dashboard`, `test_query_counts`, `test_smoke_pages`, `test_admin_ops`, `test_security_regressions`, `test_identifiers`, `test_organizations`, `test_team_permissions`, `test_access`, `test_access_phase3`, `test_legacy_role_compat`, `test_organization_invariants`; 901 OK in 1,226 s full **at that round** (historical, superseded by every later full run above). The follow-up commit adds one `update_task` boundary test, verified with `tests.test_tasks` and `test_task_team.TaskUpdateIntegrityTests` (40 OK) instead of repeating the full run. A two-connection `TransactionTestCase` proves the disconnect waits for the task write's project lock |
 | Query-count guards | `manage.py test tests.test_query_counts` | 6 tests: 6 views at 4 data shapes, exact counts |
 | Dashboard behaviour | `manage.py test tests.test_dashboard` | 8 tests: every task status, both open counts, tenant isolation |
 | Admin pages | `manage.py test tests.test_admin_ops` | 35 tests: staff-only access, metrics, filters, pagination, empty states, exact query counts |
-| Formatting | `ruff format --check .` | 257 files already formatted |
-| Lint | `ruff check .` | 135 advisory findings on Ruff defaults (RUF012 128, SIM117 3, BLE001 2, SIM102 2); the 7 over the previous 128 are RUF012 on the new models' `Meta` lists and the new migrations' `operations`, the same pattern every existing model and migration has; CI blocks only E9/F63/F7/F82 |
+| Formatting | `ruff format --check .` | 263 files already formatted |
+| Lint | `ruff check .` | 145 advisory findings on Ruff defaults (RUF012 138, SIM117 3, BLE001 2, SIM102 2); the 10 over the previous 135 are RUF012 on the new models' `Meta` lists and the new migrations' `operations`, the same pattern every existing model and migration has; CI blocks only E9/F63/F7/F82, which passes |
 | CI workflow | `.github/workflows/ci.yml` | PostgreSQL 17 service, `contents: read`, checks, `check --deploy`, static collection, migration drift, full suite, Ruff format + blocking subset. The Django job's `timeout-minutes` is **45**, raised from 20 on 2026-11-23 because the verified 1,580.352 s full suite plus dependency install, service startup, Django checks, static collection and Ruff exceeds 20 minutes. Not yet executed by GitHub; each step run locally |
 | Production config validation | `manage.py check --deploy` with CI-style env | Clean. Fail-fast tests cover wildcard hosts, short/low-entropy/prefixed secrets, non-HTTPS site/CSRF origins, console/locmem mail, missing SMTP host, and placeholder sender |
 | Production static | `manage.py collectstatic --noinput`; production `Client` | 161 files copied/post-processed; homepage references hashed `app.<hash>.css` and `home.<hash>.css`; HSTS header present |
@@ -177,7 +179,7 @@ aggregates, task/ticket/notification-delivery reports with filters and
 pagination, and five internal help pages. All are read-only (`GET` only), and
 query counts are asserted exactly at two data volumes.
 
-### Access control migration (phases 1–4) — `TESTED`
+### Access control migration (phases 1–5) — `TESTED` (phase 5 awaiting approval)
 `apps/access` carries the permission catalog, eight system Role templates and one
 provisioned Role instance per organization. Phase 3 adds
 `Membership.membership_type`, `Membership.organization_role` and the
@@ -250,18 +252,39 @@ re-review approved it.
 
 The external-membership gate ships closed: `EXTERNAL_MEMBERSHIP_ROLLOUT` accepts
 only `"enabled"`, and even then `apps.notifications.audience`'
-`NOTIFICATION_CONTRACT_VERSION` must equal 1. Phases 5–8 of
-`ACCESS_CONTROL_MIGRATION_PLAN.md` (visibility and publication, resolver
-enforcement, cleanup) are not implemented, and the middleware does not compare
-`authorization_version` yet.
+`NOTIFICATION_CONTRACT_VERSION` must equal 1. Phases 6–8 of
+`ACCESS_CONTROL_MIGRATION_PLAN.md` (resolver enforcement, publishing services and
+notification authorization, cleanup) are not implemented, and the middleware does
+not compare `authorization_version` yet.
 
-Phase 5's open planning questions are settled in the plan before implementation:
-an assertion-only backfill with no bulk `UPDATE` (§7.2), a comment publication
-`CHECK` that does not test a title column, a separate `CHECK`
-(`comment_visibility_valid`) closing the `Comment.visibility` enum, a database
-`CHECK` on the notification `audience` enum only, and `Activity.client_summary` as
-a non-null blank text field (design §5.10). No Phase 5 column, constraint,
-migration or test exists in the tree yet.
+Phase 5 adds the visibility/publication schema and nothing that reads it (design
+§5.10, migration plan §7). `Task` gains `visibility`
+(`internal`/`project`/`client`, default `internal`), `published_at`,
+`published_by` (`SET_NULL`, `published_tasks`), `client_title` and
+`client_summary`, with `task_visibility_valid`, the paired
+`task_publication_consistent` CHECK and `task_visibility_idx`. `Comment` gains
+`visibility` (`internal`/`client`), `published_at` and `published_by`
+(`published_comments`) with `comment_publication_consistent` and the separate
+`comment_visibility_valid`; `comment_has_exactly_one_target` and
+`comment_body_not_empty` are untouched, and no client-title column is added
+because a comment publishes through its existing `body`. `Activity` gains
+`is_client_visible=False` and a non-null `client_summary` defaulting to `""`.
+`Notification` gains `audience` (`internal`/`client`, default `internal`) with
+`notification_audience_valid`, `object_type` (blank and deliberately
+unconstrained until Phase 7, where `""` means "no reference"), `object_id` and
+`payload_safe=True`; `task`/`ticket` remain lifecycle foreign keys.
+
+The backfill migrations (`tasks/0005`, `activity/0004`) write no rows: they
+assert the schema defaults are the only state that exists and raise with the
+offending counts and sample ids, before the migration is recorded, if any row is
+already client-facing. Their reverse is `RunPython.noop`. Publication state
+(`visibility`, `published_at`, `published_by`) is read-only in `TaskAdmin` and
+`CommentAdmin`, and the activity ledger stays immutable, so the admin offers no
+publishing path. No serializer, view, route, queryset filter or service reads the
+new columns yet, and no existing content was published.
+
+Phase 5 is implemented at `48274e0`; independent review and approval are still
+outstanding, so it is not marked complete here.
 
 ## Partially implemented
 
@@ -273,10 +296,10 @@ migration or test exists in the tree yet.
 
 ## Missing / not started
 
-- Access control migration phases 5–8: visibility and publication columns (Phase
-  5 schema and assertion-only backfill, specified in
-  `ACCESS_CONTROL_MIGRATION_PLAN.md` §7), the resolver enforcement switch, and
-  dropping the compatibility columns.
+- Access control migration phases 6–8: the resolver enforcement switch, the
+  publishing services, notification audience and payload authorization, and
+  dropping the compatibility columns. Phase 5's columns exist but nothing reads
+  them yet.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
@@ -368,13 +391,12 @@ the file is read.
 
 ## Immediate next steps
 
-1. Implement access-control phase 5 — the visibility schema
-   (`tasks/0004_visibility`, `activity/0003_visibility`,
-   `notifications/0003_audience_and_reference`) and the assertion-only backfill —
-   from `ACCESS_CONTROL_MIGRATION_PLAN.md` §7. Phase 4 is approved at `4e2876f`,
-   and the planning decisions are recorded in that plan and design §5.10.
-   `task.assign` enforcement, resolver read-time denial and
-   `tasks/0006_team_not_null` remain later phases.
+1. Review and approve access-control phase 5, then implement phase 6 — the
+   resolver, the queryset policies and the call-site conversion — from
+   `ACCESS_CONTROL_MIGRATION_PLAN.md` §8. Phase 5's schema is inert: nothing
+   filters on `visibility`/`audience` yet, `task.assign` enforcement and resolver
+   read-time denial remain phase 6, and `tasks/0006_team_not_null` remains a
+   later phase.
 2. Verify Telegram and WhatsApp live: register the bot webhook, connect a real
    Telegram account, obtain a Meta test number and approved template, verify a
    real phone number, and observe one notification plus its delivery receipts.
