@@ -6,7 +6,18 @@
 plan last reviewed at `e76a26eeada0132383fa9140b7cc094d3ea55fde` (Phase 23.4.3),
 independently reviewed in Phase 23.5 and corrected in Phase 23.5.1 through
 Phase 23.5.6.
-**Document revision:** 13 — Phase 23.5.6 correction (requires the
+**Document revision:** 14 — Phase 5 closure and Phase 6/7 boundary correction.
+Phase 5 is `COMPLETED` (implementation `48274e0`, documentation `818c774`,
+independent code review with no blocking issues, user approval 2026-11-23; see
+`docs/PROJECT_STATUS.md`). The revision also settles the Phase 6 / Phase 7
+client-surface boundary: Phase 6 owns internal surfaces and Shadow Mode only,
+while the client entry point, client routes, client templates,
+`ClientTaskSerializer`, publishing controls and notification audience
+authorization are Phase 7. Finally, it adds the normative Shadow Mode observation
+and enforcement-evidence requirements in §8.8. Revision 13 remains in force and
+is summarized next.
+
+**Document revision 13** — Phase 23.5.6 correction (requires the
 single-organization helper to prove it is inside the membership transaction before
 it registers anything: Django's `transaction.on_commit` executes the callback
 immediately, instead of raising, when autocommit is on outside an atomic block, so
@@ -63,8 +74,9 @@ stands: System Role templates are not assignable, the rollout gate is enforced b
 the service rather than `Model.clean()`, and activation requires the External
 Membership Readiness Gate in §9.8, for which the notification contract version is
 only a compatibility prerequisite.
-**Status:** plan only. No migration, model, service, template, or test below has
-been written.
+**Status:** plan. Phases 1–5 are implemented and closed (see
+`docs/PROJECT_STATUS.md`); nothing described from Phase 6 onward has been
+written.
 
 This plan is **additive first, destructive last**. Every destructive operation
 is confined to Phase 8, is separated from the release that switches behaviour,
@@ -109,10 +121,12 @@ Phase 4  Task.team + backfill + reconciliation workflow         (expand)
    │
 Phase 5  visibility/publication schema, backfill all-internal   (additive)
    │
-Phase 6  ENFORCEMENT: resolver, querysets, views, API, templates
-   │         (behaviour switch; shadow mode first)
-Phase 7  publishing services/UI + notification authorization
-         (creation, render, dispatch) + external rollout gate
+Phase 6  ENFORCEMENT, internal surfaces only: resolver, querysets,
+   │         internal views/API/templates (behaviour switch; shadow mode
+   │         first). No client routes, serializers or templates.
+Phase 7  client surfaces (entry point, routes, templates,
+         ClientTaskSerializer) + publishing services/UI + notification
+         authorization (creation, render, dispatch) + external rollout gate
    │
 Phase 8  contract: drop legacy columns, remove ROLE_RANK, admin review
 ```
@@ -2006,7 +2020,9 @@ there is no normalization step to reverse.
 Shadow mode is how the narrowing is measured before it is applied. Run it for at
 least one full working cycle per organization, review denials, and distinguish
 (a) expected denials from the new project rule, (b) missing project memberships
-that should be granted, (c) resolver defects.
+that should be granted, (c) resolver defects. §8.8 makes that observation
+operationally precise: it defines the required environment, coverage, duration,
+denial classification, evidence record and enforcement gate.
 
 **No permission caching is introduced at any mode**, so switching modes needs no
 invalidation.
@@ -2076,18 +2092,31 @@ Phase 6 does **not** add the team rule to `Task.clean()`. That rule is
 time-dependent and stays on the assignment write paths (§6.10); the admin form
 covers the ORM/admin surface and the resolver denies at read time.
 
-### 8.4 Templates
+### 8.4 Templates (internal only)
 
-- `base.html:16-38` renders nav from `permission_map` (hide Projects/Tasks/Teams/
-  Organization links the user cannot use; add a client entry point).
+- `base.html:16-38` renders nav from `permission_map` for **internal**
+  functionality: hide Projects/Tasks/Teams/Organization links the user cannot
+  use. Phase 6 adds **no client entry point**; the navigation link to the client
+  surface is Phase 7 work (§9.2), because the routes and templates it points at
+  do not exist until then.
 - `project_detail.html:16,65`, `team_detail.html:26,40,56`,
   `organization_detail.html:38,54,68`, `project_list.html:10`,
   `team_list.html:10` use `permission_map`, not `can_manage`/
   `current_membership.can_manage_members`.
-- New client-facing templates: `projects/client_project.html`,
-  `tasks/client_task_detail.html`. They render only the allowlisted fields
-  (design §10) and never include `task.description`, `task.priority`,
-  `task.assignee`, `Activity.summary`, or `Comment.body` from an internal row.
+- `task_detail.html` reads its activity section from `visible_to`; ordinary task
+  visibility and activity filtering are Phase 6. The publish/unpublish controls
+  and the client-copy editor on that page are Phase 7 (§9.1, §9.2).
+- **No client-facing template is created in Phase 6.**
+  `projects/client_project.html`, `tasks/client_task_detail.html` and
+  `client/base.html` (design §10) render only the allowlisted fields and never
+  include `task.description`, `task.priority`, `task.assignee`,
+  `Activity.summary`, or `Comment.body` from an internal row; all three are
+  Phase 7 (§9.2, §12).
+- **Phase 6 must not expose client-facing routes, serializers or templates.** At
+  the end of Phase 6 there is no `/client/...` URL, no `ClientTaskSerializer` and
+  no template that renders published content. A client has no entry point
+  because nothing behind one has been built; the external-membership denial
+  tests in §8.5 hold on every internal surface regardless.
 - `current_membership.can_manage_members` is kept as a deprecated property for
   one release (it has template call sites), then removed in Phase 8.
 
@@ -2150,8 +2179,12 @@ queryset **and** on the detail path, because they are separate code:
 
 ### 8.6 Acceptance criteria
 
-- Shadow-mode review complete: every denial is classified; unexpected denials are
-  either fixed or fixed by granting the intended `ProjectMembership`.
+- Shadow-mode review complete for every organization in scope, meeting §8.8: the
+  observation ran for at least one full working cycle, every denial is
+  classified, unexpected denials are either fixed or resolved by granting the
+  intended `ProjectMembership`, and the evidence record is complete and approved
+  by the authorized release owner.
+- Enforcement does not start while any §8.8 gate condition still holds.
 - With `enforce`, the full suite (baseline + new tests) passes on PostgreSQL 17.
 - No view compares role strings; grep for `Role.ADMIN`, `role ==`, `role in (` in
   `apps/*/views.py` and `apps/api/*` returns only the resolver and the
@@ -2164,7 +2197,98 @@ queryset **and** on the detail path, because they are separate code:
 
 Set `ACCESS_CONTROL_MODE=legacy`. No schema change, no data change; the resolver
 stops being consulted. This is the primary rollback for the riskiest phase and is
-why the mode flag is read per request rather than at import time.
+why the mode flag is read per request rather than at import time. `legacy` stays
+the immediate rollback for the whole phase, including after enforcement has run.
+
+### 8.8 Shadow Mode observation and enforcement evidence (normative)
+
+§8.1 and §8.6 require Shadow Mode to run for at least one full working cycle per
+organization. This subsection defines what a valid observation is. A cycle that
+does not meet it is not evidence, and enforcement may not start on it.
+
+This is an **operational release record**, not a feature: it needs no database
+model, monitoring service, queue, infrastructure dependency or runtime setting.
+The only runtime setting involved is the existing `ACCESS_CONTROL_MODE`.
+
+**Environment.** Shadow Mode runs in an environment representative of the
+intended deployment, using the production-equivalent authorization code and
+configuration (`ACCESS_CONTROL_MODE=shadow`), representative privacy-safe data,
+and realistic organization, project and team membership structures. External
+membership rollout is **not** enabled merely to perform Shadow Mode: the gate of
+§9.7 stays `"disabled"` throughout, and external-membership scenarios are
+exercised with isolated test or staging fixtures while that gate remains closed.
+
+**Coverage.** The observation covers every organization intended for enforcement
+and the relevant active user/role combinations, including at least:
+
+- owner;
+- admin;
+- ordinary organization member;
+- project lead;
+- project contributor;
+- observer;
+- external membership scenarios, using isolated fixtures where necessary.
+
+It exercises the real application workflows: HTML views, API endpoints, detail
+access, lists, search, dashboards and aggregates. A test suite alone is not a
+substitute for an observed request cycle — it proves code behaviour, not that the
+deployed resolver, middleware and data produce the expected decisions in that
+environment under real request paths and memberships.
+
+**Duration.** At least one complete normal working cycle per organization, with
+the start and end timestamp recorded for each organization. An environment with
+no real deployed organizations or no representative activity has not completed
+the observation: say so, and do not claim the production Shadow Mode requirement
+has been satisfied.
+
+**Denial classification.** Every observed denial is classified as exactly one of:
+
+| # | Class | Handling |
+|---|---|---|
+| 1 | Expected denial under the new access model | Record it; no change |
+| 2 | Missing intended `ProjectMembership` or other explicitly required membership | Grant it deliberately through the existing UI/API, by an administrator |
+| 3 | Resolver or integration defect | Fix it, then observe the corrected code again |
+| 4 | Invalid, stale or revoked membership/session state | Resolve the underlying state; never repair a session entry by copying a value |
+| 5 | Unclassified | Blocks enforcement |
+
+Unexpected denials are either fixed or resolved through an explicit, authorized
+membership grant. No migration, script, command or fixture creates
+`ProjectMembership` or `TeamMembership` rows automatically to make a denial
+disappear; §8.2a's prohibition is part of this gate.
+
+**Evidence record.** Each organization under observation produces one reviewable
+record containing:
+
+- environment and deployed commit;
+- observation start and end;
+- organization identifier;
+- covered user/role categories;
+- the routes and workflows exercised;
+- denial counts by category;
+- representative safe denial codes and object identifiers;
+- the unresolved denial count;
+- corrective changes or approved membership grants;
+- the reviewer and the approval date.
+
+The record never contains object content, secrets, task titles, comment bodies or
+other sensitive payloads. Denial codes and object identifiers are the only object
+detail it carries.
+
+**Enforcement gate.** Switching to `enforce` is blocked while any of the
+following is true:
+
+- any organization in scope has not completed its observation cycle;
+- any observed denial remains unclassified;
+- any unexpected denial remains unresolved;
+- an intended membership grant is still outstanding;
+- the observed code differs from the code proposed for enforcement, with no fresh
+  observation of that code;
+- the evidence record is incomplete.
+
+The authorized release owner explicitly approves the evidence before the mode is
+changed. Passing tests, a successful local run or a manually enabled setting is
+never approval. `legacy` remains the immediate rollback (§8.7): the mode is read
+per request, so reverting needs no schema change and no data change.
 
 ---
 
@@ -2204,9 +2328,27 @@ record the project status in the activity summary.
   `PATCH`; a request that includes them is rejected with a field error naming the
   publish action. This is the defence against "change the string and you are
   published".
+
+**Client-facing surfaces are Phase 7 work in their entirety.** Phase 6 converts
+internal surfaces only and adds no client route, serializer or template (§8.4);
+this phase adds all of them, together with the navigation entry point that leads
+to them:
+
+- Client entry point: the `base.html` navigation link to the client surface,
+  rendered for an external membership with a published project assignment only.
+  Phase 6 keeps `base.html` permission-aware for internal links and ships no
+  client link.
 - Client routes: `client/projects/`, `client/projects/<uuid>/`,
   `client/tasks/<uuid>/` served by the same app, guarded by external membership +
   project assignment, using `ClientTaskSerializer`.
+- Client templates: `client/base.html`, `projects/client_project.html`,
+  `tasks/client_task_detail.html` (design §10), rendering only the allowlisted
+  fields.
+- `ClientTaskSerializer` (design §10) exposes `id`, `client_title`,
+  `client_summary`, `status`, `project.name` and `published_at`. It is the only
+  client representation; no internal serializer gains a client mode.
+- Publishing controls in `task_detail.html`: the publish/unpublish actions and
+  the client-copy editor. Phase 6 adds none of them.
 
 ### 9.3 Notifications
 
@@ -2814,10 +2956,10 @@ recorded explicitly so the release is not mistaken for a reversible one.
 | `Project.teams` | absent | absent | added (list) | Additive |
 | `Task.team` | absent | added, may be null for legacy | same | Additive |
 | Task create without `team` | worked | **400** | 400 | **Breaking**, documented |
-| `Task.visibility` etc. in JSON | absent | absent | read-only in detail; rejected on write | Additive read, restricted write |
-| Publish/unpublish | absent | absent | new POST actions | Additive |
+| `Task.visibility` etc. in JSON | absent | absent | read-only in detail; rejected on write (Phase 7) | Additive read, restricted write |
+| Publish/unpublish | absent | absent | new POST actions (Phase 7) | Additive |
 | `role` write on membership endpoints | n/a (read-only viewset) | n/a | n/a | No change |
-| Client endpoints | absent | absent | new `/client/...` and serializer | Additive |
+| Client endpoints | absent | absent | new `/client/...` routes (Phase 7) and `ClientTaskSerializer` | Additive |
 | List responses | full organization | full organization | viewer-scoped | **Behaviour change**; counts change for non-admin members |
 
 Client-facing token auth is not added in any phase; the API remains
@@ -2829,17 +2971,25 @@ session-authenticated (`config/settings/base.py:250-266`).
 
 | Template | Change | Phase |
 |---|---|---|
-| `base.html` | nav from `permission_map`; client entry point | 6 |
+| `base.html` | nav from `permission_map` for internal links; no client entry point | 6 |
+| `base.html` | client entry point, shown to an external membership with a published project assignment | 7 |
 | `project_detail.html` | `project.team_links` display; permission map | 2, 6 |
 | `project_list.html` | team column from `team_links`; permission map | 2, 6 |
 | `project_form.html` | multi-team selection | 4/7 |
 | `task_form.html` | `team` field | 4 |
-| `task_detail.html` | publish controls; activity from `visible_to` | 6, 7 |
+| `task_detail.html` | activity from `visible_to` | 6 |
+| `task_detail.html` | publish controls and the client copy | 7 |
 | `tasks/task_list.html` | unchanged markup; queryset narrows | 6 |
 | `organization_detail.html` | permission map; "role" shows `role.name` | 3, 6 |
 | `team_detail.html`, `team_list.html` | permission map | 6 |
 | `notifications/notification_list.html` | renders through the current-access policy: fallback text instead of `title`/`body` when the referenced object is no longer readable | 7 |
 | New client templates | `projects/client_project.html`, `tasks/client_task_detail.html`, `client/base.html` | 7 |
+
+Phase 6 owns internal navigation and internal template controls only. Every
+client-facing artefact related to this table — the navigation entry point, the
+client templates, the publishing controls, and the client routes and
+`ClientTaskSerializer` of §9.2 — is Phase 7, because a client surface must not
+exist before the complete client authorization path does.
 
 `{% if can_manage %}` in a template is never the control; every corresponding
 endpoint keeps its server-side check.
@@ -2856,7 +3006,7 @@ endpoint keeps its server-side check.
 | 3 | role mapping per value, FK PROTECT, revocation propagation, external team membership rejection, owner-invitation revocation, both transition directions with `MembershipTransition` and `authorization_version`, template/cross-tenant/wrong-scope/inactive rejection on each assignment path, gate-closed refusal with a `MembershipTransition` count assertion | suite + `test_organizations` (role tests updated from rank to permissions in Phase 6, not here), `test_security_regressions.MembershipRevocationTests` |
 | 4 | backfill 0/1/2 teams, cross-org rejection, `set_task_team`, team-required create, `PROTECT`, reverse via log | suite + `test_tasks`, `test_api.ApiTaskTests` |
 | 5 | publication CHECKs, backfill all-internal, defaults | suite |
-| 6 | audit AC-21 items 1–4, 8, 9–11, 14–15, 19–20; HTML/API parity; permission-without-admission and admission-without-permission denials; query counts; external denial sweep; `report_missing_project_access` | full suite, `test_query_counts`, `test_dashboard`, `test_team_permissions`, `test_api` |
+| 6 | audit AC-21 items 1–4, 8, 9–11, 14–15, 19–20; HTML/API parity; permission-without-admission and admission-without-permission denials; query counts; external denial sweep; `report_missing_project_access`; a repository check that Phase 6 adds no `/client/...` route, `ClientTaskSerializer` or client template; the §8.8 evidence gate | full suite, `test_query_counts`, `test_dashboard`, `test_team_permissions`, `test_api` |
 | 7 | publish/unpublish permissions and audit rows (including denial for the seeded `project_lead`), client serializer key set, comment publication, creation-time refusal for external recipients, payload field-set assertions for the stored row and each provider payload, render-time fallback (`payload_safe`, revoked assignment, unpublish, unknown reference), dispatch-time suppression and provider-call assertions per channel, retry re-check, transition-time pending-delivery suppression, admin read-only, the external rollout gate table in §9.7 (default disabled, malformed value, contract mismatch, every write path refused, external → internal allowed, deactivation command), and the writer-inventory checks of §9.7 rows 14–16 | full suite + `test_notifications` |
 | 8 | each removal lives in the app that owns the field and leaves no dangling reference; `makemigrations --check` reports no pending change; admin forms validate; docs commands verified | full suite + `test_admin_ops` |
 

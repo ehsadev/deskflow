@@ -179,7 +179,12 @@ aggregates, task/ticket/notification-delivery reports with filters and
 pagination, and five internal help pages. All are read-only (`GET` only), and
 query counts are asserted exactly at two data volumes.
 
-### Access control migration (phases 1–5) — `TESTED` (phase 5 awaiting approval)
+### Access control migration (phases 1–5) — `COMPLETED`
+
+Phases 1–5 are complete. Phase 5 was independently code-reviewed with no blocking
+issues and approved for closure by the user on 2026-11-23. The schema is inert
+until Phase 6, so the phase 5 behaviour described here is tested, not deployed.
+
 `apps/access` carries the permission catalog, eight system Role templates and one
 provisioned Role instance per organization. Phase 3 adds
 `Membership.membership_type`, `Membership.organization_role` and the
@@ -283,8 +288,18 @@ already client-facing. Their reverse is `RunPython.noop`. Publication state
 publishing path. No serializer, view, route, queryset filter or service reads the
 new columns yet, and no existing content was published.
 
-Phase 5 is implemented at `48274e0`; independent review and approval are still
-outstanding, so it is not marked complete here.
+Phase 5 is implemented at `48274e0`, and its documentation/status update is
+`818c774`. An independent code review inspected that diff and found no blocking
+issues, and the user approved phase 5 closure on 2026-11-23, so phases 1–5 are
+`COMPLETED`. The evidence above is retained unchanged: the 954-test full suite at
+`48274e0` and the disposable-database rehearsal. Its limitations are unchanged —
+GitHub Actions status was not verified; the independent review inspected the
+GitHub diff but did not rerun the test suite or the migration rehearsal; the
+rehearsal used a disposable restored database, not the primary one; the primary
+local database still reports 26 of 50 applied migrations, so the phase 5
+migrations have not been applied there; and no production migration or
+deployment has been performed. Phase 5 was not deployed, and CI is not claimed
+to have passed.
 
 ## Partially implemented
 
@@ -296,10 +311,11 @@ outstanding, so it is not marked complete here.
 
 ## Missing / not started
 
-- Access control migration phases 6–8: the resolver enforcement switch, the
-  publishing services, notification audience and payload authorization, and
-  dropping the compatibility columns. Phase 5's columns exist but nothing reads
-  them yet.
+- Access control migration phases 6–8, with phases 1–5 complete: phase 6 is the
+  resolver enforcement switch and Shadow Mode (not started); phase 7 is the
+  client surfaces, publishing services, and notification audience and payload
+  authorization; phase 8 drops the compatibility columns. Phase 5's columns exist
+  but nothing reads them yet.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
@@ -391,9 +407,10 @@ the file is read.
 
 ## Immediate next steps
 
-1. Review and approve access-control phase 5, then implement phase 6 — the
-   resolver, the queryset policies and the call-site conversion — from
-   `ACCESS_CONTROL_MIGRATION_PLAN.md` §8. Phase 5's schema is inert: nothing
+1. Implement access-control phase 6 — the resolver, the queryset policies, the
+   call-site conversion and the Shadow Mode observation cycle of §8.8 — from
+   `ACCESS_CONTROL_MIGRATION_PLAN.md` §8, after independent review and explicit
+   approval of this documentation update. Phase 5's schema is inert: nothing
    filters on `visibility`/`audience` yet, `task.assign` enforcement and resolver
    read-time denial remain phase 6, and `tasks/0006_team_not_null` remains a
    later phase.
