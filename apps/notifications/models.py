@@ -47,6 +47,11 @@ class EventType(models.TextChoices):
     CHANNEL_TEST = "channel.test", "Channel test"
 
 
+class Audience(models.TextChoices):
+    INTERNAL = "internal", "Internal"
+    CLIENT = "client", "Client"
+
+
 class NotificationQuerySet(models.QuerySet["Notification"]):
     def for_user(self, user) -> NotificationQuerySet:
         return self.filter(recipient=user)
@@ -77,6 +82,14 @@ class Notification(TimeStampedModel):
         related_name="notifications",
     )
     event_type = models.CharField(max_length=48, choices=EventType.choices)
+    # Inert audience schema (design §10.2, migration plan §7.1). Phase 5 adds
+    # the columns and closes the audience vocabulary; every row is `internal`
+    # until Phase 7 supplies the audience decision.
+    audience = models.CharField(
+        max_length=16,
+        choices=Audience.choices,
+        default=Audience.INTERNAL,
+    )
     title = models.CharField(max_length=200)
     body = models.CharField(max_length=500, blank=True)
     url = models.CharField(max_length=300, blank=True)
@@ -97,6 +110,13 @@ class Notification(TimeStampedModel):
         on_delete=models.CASCADE,
         related_name="notifications",
     )
+    # `object_type` + `object_id` are the authoritative reference for
+    # authorization, rendering and links; the two foreign keys above stay as
+    # lifecycle references only (design §10.2d). `object_type=""` means "no
+    # reference" and is deliberately the only enum not constrained yet.
+    object_type = models.CharField(max_length=32, blank=True)
+    object_id = models.UUIDField(null=True, blank=True)
+    payload_safe = models.BooleanField(default=True)
 
     objects = NotificationQuerySet.as_manager()
 
@@ -106,6 +126,10 @@ class Notification(TimeStampedModel):
             models.CheckConstraint(
                 condition=models.Q(event_type__in=[e.value for e in EventType]),
                 name="notification_event_type_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(audience__in=[a.value for a in Audience]),
+                name="notification_audience_valid",
             ),
         ]
         indexes = [

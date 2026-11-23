@@ -88,4 +88,15 @@ class TaskAdmin(admin.ModelAdmin):
     )
     date_hierarchy = "created_at"
     list_select_related = ("organization", "project", "team", "assignee")
-    readonly_fields = ("completed_at", "created_at", "updated_at")
+    # Publication state is a service operation (design §5.10, plan §10.2). The
+    # admin must not offer a second way to publish a task, so the fields that
+    # decide it are read-only here; `client_title`/`client_summary` stay
+    # editable as content, and the paired CHECK refuses a half-published row.
+    readonly_fields = (
+        "visibility",
+        "published_at",
+        "published_by",
+        "completed_at",
+        "created_at",
+        "updated_at",
+    )

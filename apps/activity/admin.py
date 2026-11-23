@@ -20,6 +20,8 @@ class ActivityAdmin(admin.ModelAdmin):
         "ticket",
         "project",
         "metadata",
+        "is_client_visible",
+        "client_summary",
         "created_at",
         "updated_at",
     )
@@ -41,3 +43,6 @@ class CommentAdmin(admin.ModelAdmin):
     list_display = ("created_at", "author", "organization", "task", "ticket")
     list_filter = ("organization",)
     search_fields = ("body", "author__email")
+    # Publishing a comment is a service operation; the admin offers no path to
+    # it, exactly as for a task (design §5.10).
+    readonly_fields = ("visibility", "published_at", "published_by")

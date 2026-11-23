@@ -34,6 +34,12 @@ class TaskPriority(models.TextChoices):
     URGENT = "urgent", "Urgent"
 
 
+class TaskVisibility(models.TextChoices):
+    INTERNAL = "internal", "Internal"
+    PROJECT = "project", "Project"
+    CLIENT = "client", "Client"
+
+
 class TaskQuerySet(models.QuerySet["Task"]):
     def for_organization(self, organization) -> TaskQuerySet:
         return self.filter(organization=organization)
@@ -111,6 +117,27 @@ class Task(TimeStampedModel):
     due_date = models.DateField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
 
+    # Inert visibility/publication schema (design §5.10, migration plan §7.1).
+    # Phase 5 adds the columns only: no service, endpoint or queryset reads them,
+    # and no surface can publish. `published_at` is the authoritative test for
+    # "a client may see this"; the paired CHECKs make the half-published state
+    # unrepresentable.
+    visibility = models.CharField(
+        max_length=16,
+        choices=TaskVisibility.choices,
+        default=TaskVisibility.INTERNAL,
+    )
+    published_at = models.DateTimeField(null=True, blank=True)
+    published_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="published_tasks",
+    )
+    client_title = models.CharField(max_length=200, blank=True)
+    client_summary = models.TextField(blank=True, default="")
+
     objects = TaskQuerySet.as_manager()
 
     class Meta:
@@ -128,6 +155,21 @@ class Task(TimeStampedModel):
                 condition=~models.Q(title=""),
                 name="task_title_not_empty",
             ),
+            models.CheckConstraint(
+                condition=models.Q(visibility__in=[v.value for v in TaskVisibility]),
+                name="task_visibility_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(visibility="client", published_at__isnull=False)
+                    & ~models.Q(client_title="")
+                )
+                | (
+                    ~models.Q(visibility="client")
+                    & models.Q(published_at__isnull=True, published_by__isnull=True)
+                ),
+                name="task_publication_consistent",
+            ),
         ]
         indexes = [
             models.Index(fields=["organization", "status"], name="task_org_status_idx"),
@@ -137,6 +179,9 @@ class Task(TimeStampedModel):
             ),
             models.Index(fields=["due_date"], name="task_due_date_idx"),
             models.Index(fields=["team", "status"], name="task_team_status_idx"),
+            models.Index(
+                fields=["visibility", "published_at"], name="task_visibility_idx"
+            ),
         ]
 
     def __str__(self) -> str:
