@@ -2206,9 +2206,12 @@ the immediate rollback for the whole phase, including after enforcement has run.
 organization. This subsection defines what a valid observation is. A cycle that
 does not meet it is not evidence, and enforcement may not start on it.
 
-This is an **operational release record**, not a feature: it needs no database
-model, monitoring service, queue, infrastructure dependency or runtime setting.
-The only runtime setting involved is the existing `ACCESS_CONTROL_MODE`.
+This is an **operational release record**, not a feature: it introduces no
+database model, monitoring service, queue, infrastructure dependency or new
+runtime setting. Shadow Mode is controlled by the existing
+`ACCESS_CONTROL_MODE` setting. The existing `EXTERNAL_MEMBERSHIP_ROLLOUT` gate
+must independently remain `"disabled"` throughout the observation, as required
+by §9.7.
 
 **Environment.** Shadow Mode runs in an environment representative of the
 intended deployment, using the production-equivalent authorization code and
