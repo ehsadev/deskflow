@@ -1814,9 +1814,7 @@ published_by = ForeignKey(
     User, null=True, blank=True, on_delete=SET_NULL, related_name="published_comments"
 )
 CheckConstraint(
-    condition=(
-        Q(visibility="client") & Q(published_at__isnull=False)
-    )
+    condition=(Q(visibility="client") & Q(published_at__isnull=False))
     | (
         ~Q(visibility="client")
         & Q(published_at__isnull=True)
