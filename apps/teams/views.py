@@ -21,7 +21,12 @@ from apps.organizations.permissions import organization_required, permissions_fo
 
 from .forms import TeamForm, TeamMemberForm, TeamMembershipRoleForm
 from .models import Team, TeamMembership
-from .services import add_team_member, remove_team_member, set_team_member_role
+from .services import (
+    add_team_member,
+    create_team,
+    remove_team_member,
+    set_team_member_role,
+)
 
 
 @organization_required
@@ -47,13 +52,19 @@ def team_create(request: HttpRequest) -> HttpResponse:
     if request.method == "POST":
         form = TeamForm(request.POST, organization=request.organization)
         if form.is_valid():
-            team = form.save(commit=False)
-            team.organization = request.organization
-            team.created_by = request.user
+            # Creation and the creator's manager row are one transaction in the
+            # service; a team must never exist without someone able to admin it.
             try:
-                team.save()
+                team = create_team(
+                    organization=request.organization,
+                    name=form.cleaned_data["name"],
+                    description=form.cleaned_data["description"],
+                    actor=request.user,
+                )
             except IntegrityError:
                 form.add_error("name", "A team with this name already exists.")
+            except ValidationError as exc:
+                form.add_error(None, "; ".join(exc.messages))
             else:
                 messages.success(request, f"Team “{team.name}” created.")
                 return redirect("teams:detail", pk=team.pk)
