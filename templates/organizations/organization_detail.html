@@ -19,6 +19,7 @@
   </div>
 </div>
 
+{% if permissions.organization_view_members %}
 <div class="card">
   <h2 style="margin-top:0">Members</h2>
   <div class="table-wrap">
@@ -35,7 +36,7 @@
               {% if not item.is_active %}<span class="badge">removed</span>{% endif %}
             </td>
             <td>
-              {% if can_manage and item.is_active and item.membership_type == "internal" %}
+              {% if permissions.organization_manage_members and item.is_active and item.membership_type == "internal" %}
                 <form method="post" action="{% url 'organizations:update_member_role' organization.slug item.pk %}" class="actions">
                   {% csrf_token %}
                   <select name="role" class="input" style="width:auto">
@@ -51,7 +52,7 @@
             </td>
             <td class="small muted">{{ item.created_at|date:"M j, Y" }}</td>
             <td>
-              {% if can_manage and item.is_active and item.pk != membership.pk %}
+              {% if permissions.organization_manage_members and item.is_active and item.pk != membership.pk %}
                 <form method="post" action="{% url 'organizations:remove_member' organization.slug item.pk %}" class="inline">
                   {% csrf_token %}
                   <button type="submit" class="btn btn-sm btn-danger">Remove</button>
@@ -64,8 +65,9 @@
     </table>
   </div>
 </div>
+{% endif %}
 
-{% if can_manage %}
+{% if permissions.organization_manage_members %}
 <div class="grid grid-2">
   <div class="card">
     <h2 style="margin-top:0">Add or invite a member</h2>

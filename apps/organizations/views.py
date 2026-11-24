@@ -8,20 +8,27 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
+from apps.access.integration import (
+    ADMIN,
+    MEMBER,
+    OWNER,
+    decision_for_membership,
+    permission_map,
+)
 from apps.access.models import Role as AccessRole
+from apps.access.services import permission_codes_for_role
 from apps.core.http import safe_redirect_target
 
 from .forms import InvitationForm, MembershipRoleForm, OrganizationForm
 from .middleware import SESSION_KEY
 from .models import Invitation, Membership, Organization
-from .permissions import require_role
-from .roles import Role
 from .services import (
     add_or_invite_member,
     create_organization,
     remove_member,
     set_membership_role,
 )
+from .session import session_authorization_version_matches
 
 
 @login_required
@@ -62,21 +69,45 @@ def organization_create(request: HttpRequest) -> HttpResponse:
     return render(request, "organizations/organization_form.html", {"form": form})
 
 
-@login_required
-def organization_detail(request: HttpRequest, slug: str) -> HttpResponse:
-    organization = get_object_or_404(Organization, slug=slug, is_active=True)
+def _session_membership(request: HttpRequest, organization: Organization):
+    """The caller's active membership, or ``None`` when the session is stale.
+
+    These views resolve the organization from the URL rather than from
+    ``request.organization``, so they must repeat the Phase 6 session gate
+    (design §12 step 2): an entry that is missing, malformed or behind the
+    membership's ``authorization_version`` is not a usable membership here
+    either. Nothing is repaired.
+    """
     membership = (
         Membership.objects.active()
         .filter(organization=organization, user=request.user)
         .first()
     )
+    if membership is None or not session_authorization_version_matches(
+        request.session, membership
+    ):
+        return None
+    return membership
+
+
+@login_required
+def organization_detail(request: HttpRequest, slug: str) -> HttpResponse:
+    organization = get_object_or_404(Organization, slug=slug, is_active=True)
+    membership = _session_membership(request, organization)
     if membership is None:
         raise PermissionDenied("You do not have access to this organization.")
+    if not decision_for_membership(membership, "organization.view", legacy=MEMBER):
+        raise PermissionDenied("You do not have access to this organization.")
 
+    permissions = permission_map(membership=membership)
+    # The member directory is its own permission (design §10): a plain member
+    # holds organization.view, not organization.view_members for every role.
     memberships = (
         Membership.objects.filter(organization=organization)
         .select_related("user")
         .order_by("user__email")
+        if permissions["organization_view_members"]
+        else Membership.objects.none()
     )
     context = {
         "organization": organization,
@@ -90,7 +121,8 @@ def organization_detail(request: HttpRequest, slug: str) -> HttpResponse:
             scope_type="organization",
             is_active=True,
         ).order_by("name"),
-        "can_manage": membership.can_manage_members,
+        "can_manage": permissions["organization_manage_members"],
+        "permissions": permissions,
         "pending_invitations": organization.invitations.pending().filter(
             expires_at__gt=timezone.now()
         ),
@@ -107,6 +139,10 @@ def organization_switch(request: HttpRequest, slug: str) -> HttpResponse:
         organization__slug=slug,
         user=request.user,
     )
+    if not session_authorization_version_matches(request.session, membership):
+        # Selecting a tenant whose session entry is stale would only be undone
+        # by the next request's middleware; refusing here says so once.
+        raise PermissionDenied("Sign in again to use this organization.")
     request.session[SESSION_KEY] = str(membership.organization_id)
     return redirect(
         safe_redirect_target(
@@ -121,12 +157,11 @@ def organization_switch(request: HttpRequest, slug: str) -> HttpResponse:
 @require_POST
 def invite_member(request: HttpRequest, slug: str) -> HttpResponse:
     organization = get_object_or_404(Organization, slug=slug, is_active=True)
-    require_role(
-        Membership.objects.active()
-        .filter(organization=organization, user=request.user)
-        .first(),
-        Role.ADMIN,
-    )
+    membership = _session_membership(request, organization)
+    if not decision_for_membership(
+        membership, "organization.manage_members", legacy=ADMIN
+    ):
+        raise PermissionDenied("Your role does not allow this action.")
 
     form = InvitationForm(request.POST)
     if not form.is_valid():
@@ -159,14 +194,18 @@ def invite_member(request: HttpRequest, slug: str) -> HttpResponse:
 @require_POST
 def update_member_role(request: HttpRequest, slug: str, membership_id) -> HttpResponse:
     organization = get_object_or_404(Organization, slug=slug, is_active=True)
-    acting = require_role(
-        Membership.objects.active()
-        .filter(organization=organization, user=request.user)
-        .first(),
-        Role.ADMIN,
-    )
+    acting = _session_membership(request, organization)
+    if not decision_for_membership(acting, "organization.manage_members", legacy=ADMIN):
+        raise PermissionDenied("Your role does not allow this action.")
     target = get_object_or_404(Membership, pk=membership_id, organization=organization)
-    if target.legacy_role == Role.OWNER and acting.legacy_role != Role.OWNER:
+    # Ownership is the organization.transfer_ownership capability, never a role
+    # string: a member holding it may not be demoted by somebody who does not.
+    target_is_owner = "organization.transfer_ownership" in permission_codes_for_role(
+        target.organization_role
+    )
+    if target_is_owner and not decision_for_membership(
+        acting, "organization.transfer_ownership", legacy=OWNER
+    ):
         raise PermissionDenied("Only an owner can change an owner's role.")
 
     form = MembershipRoleForm(
@@ -195,12 +234,9 @@ def update_member_role(request: HttpRequest, slug: str, membership_id) -> HttpRe
 @require_POST
 def remove_member_view(request: HttpRequest, slug: str, membership_id) -> HttpResponse:
     organization = get_object_or_404(Organization, slug=slug, is_active=True)
-    acting = require_role(
-        Membership.objects.active()
-        .filter(organization=organization, user=request.user)
-        .first(),
-        Role.ADMIN,
-    )
+    acting = _session_membership(request, organization)
+    if not decision_for_membership(acting, "organization.manage_members", legacy=ADMIN):
+        raise PermissionDenied("Your role does not allow this action.")
     target = get_object_or_404(Membership, pk=membership_id, organization=organization)
     try:
         affected = remove_member(membership=target, acting_membership=acting)
