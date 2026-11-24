@@ -32,8 +32,9 @@ Phase 3 adds the two predicates the membership services need and nothing more:
     actor's organization permission set. Never inspects the role's ``key``,
     ``name``, ``is_system`` or a rank.
 
-The authorization resolver, the read-time ``can()`` predicate and the query
-policies belong to Phase 6 and remain absent.
+The authorization resolver and the read-time ``can()`` predicate now live in
+``apps.organizations.permissions`` (Phase 6, step 1). The query policies and the
+call-site conversion remain absent.
 """
 
 from __future__ import annotations

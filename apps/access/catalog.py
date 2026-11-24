@@ -216,3 +216,46 @@ EXTERNAL_PERMISSION_ALLOWLIST: Final[frozenset[str]] = frozenset(
         "activity.view",
     }
 )
+
+#: Codes an external (client) membership must never hold, whatever a role row
+#: says (design §12 step 3). The design states the set as rules, so the rules
+#: are kept here and applied to the catalog instead of hand-copying a second
+#: list that could drift from it:
+#:
+#: * every ``organization``- and ``team``-scoped code — an external membership
+#:   holds no organization role and no team assignment (§5.5, §5.7);
+#: * ``project.manage_*`` — roster and team-link administration;
+#: * ``task.assign`` — assigning colleagues' work;
+#: * every ``report`` and ``visibility`` code — reporting and publication.
+#:
+#: Classification is structural, never name-guessing: scope and category come
+#: from each catalog record, and the two code-shaped rules are listed explicitly.
+#:
+#: This set is defence in depth, not the external boundary.
+#: ``EXTERNAL_PERMISSION_ALLOWLIST`` is the boundary (§7.2, §9.3): a code in
+#: neither set is still refused for an external member by the allowlist, so the
+#: two sets cannot disagree in the permissive direction. They are disjoint, and
+#: a test pins that.
+INTERNAL_ONLY_SCOPES: Final[frozenset[str]] = frozenset({"organization", "team"})
+INTERNAL_ONLY_CATEGORIES: Final[frozenset[str]] = frozenset(
+    {CATEGORY_REPORT, CATEGORY_VISIBILITY}
+)
+INTERNAL_ONLY_CODES: Final[frozenset[str]] = frozenset({"task.assign"})
+INTERNAL_ONLY_CODE_PREFIXES: Final[tuple[str, ...]] = ("project.manage_",)
+
+
+def _is_internal_only(record: PermissionRecord) -> bool:
+    """Whether design §12 step 3 forbids this catalog entry to external members."""
+    code, _description, category, scope_type = record
+    if scope_type in INTERNAL_ONLY_SCOPES:
+        return True
+    if category in INTERNAL_ONLY_CATEGORIES:
+        return True
+    if code in INTERNAL_ONLY_CODES:
+        return True
+    return code.startswith(INTERNAL_ONLY_CODE_PREFIXES)
+
+
+INTERNAL_ONLY_PERMISSIONS: Final[frozenset[str]] = frozenset(
+    record[0] for record in PERMISSIONS if _is_internal_only(record)
+)
