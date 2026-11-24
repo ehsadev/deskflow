@@ -219,6 +219,15 @@ class OrganizationGateTests(TestCase):
 class InvitationAfterVerificationTests(TransactionTestCase):
     """A real commit is required: the session entry is written on_commit.
 
+    ``captureOnCommitCallbacks(execute=True)`` is the right tool when the test
+    calls the service directly and inspects its own ``SessionStore`` (see
+    ``tests.test_access_phase3``). It is the wrong tool for a request: it
+    captures the callback at the test's outer atomic block, which exits *after*
+    ``Client`` has returned and ``SessionMiddleware.process_response`` has
+    already persisted the session. Production commits ``Invitation.accept``'s
+    transaction when the view returns, so the callback mutates the session
+    before it is saved. Only a real commit exercises that order.
+
     ``TransactionTestCase`` truncates between tests, so the catalog and the
     system role templates — normally created by data migrations — are seeded
     again here through the same idempotent functions.
@@ -274,13 +283,25 @@ class InvitationAfterVerificationTests(TransactionTestCase):
         )
 
         self.assertRedirects(response, reverse("dashboard:index"))
-        self.assertTrue(
-            Membership.objects.filter(
-                organization=organization,
-                user__email="new@example.com",
-                is_active=True,
-            ).exists()
+        membership = Membership.objects.get(
+            organization=organization,
+            user__email="new@example.com",
+            is_active=True,
         )
+        # The entry is in the persisted session, not just the request object:
+        # `process_response` saved it after the callback ran. This is the
+        # assertion a rolled-back TestCase cannot make, and the reason a real
+        # commit is required here.
+        self.assertEqual(
+            (self.client.session.get("authorization_versions") or {}).get(
+                str(organization.pk)
+            ),
+            membership.authorization_version,
+        )
+        # The next request lands in the organization without signing in again.
+        landed = self.client.get(reverse("dashboard:index"))
+        self.assertEqual(landed.status_code, 200)
+        self.assertEqual(landed.context["current_organization"], organization)
 
     def test_verified_membership_stays_tenant_scoped(self):
         owner = make_user("owner@example.com")
