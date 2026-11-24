@@ -15,7 +15,7 @@ from django.http import HttpRequest, HttpResponse
 from django.shortcuts import render
 from django.utils import timezone
 
-from apps.activity.models import Activity
+from apps.access.integration import visible_activities, visible_tasks
 from apps.organizations.permissions import organization_required
 from apps.tasks.models import (
     CLOSED_TASK_STATUSES,
@@ -55,9 +55,12 @@ def index(request: HttpRequest) -> HttpResponse:
     user = request.user
     today = timezone.localdate()
 
+    # Every task figure is computed from the authorized queryset, before any
+    # aggregation: a count never describes a row the viewer may not see.
+    tasks = visible_tasks(request)
     # One statement for three task figures, one for three ticket figures. Each
     # `filter=` becomes a `COUNT(...) FILTER (WHERE ...)` inside that statement.
-    task_totals = Task.objects.filter(organization=organization).aggregate(
+    task_totals = tasks.aggregate(
         mine_open=Count(
             "id", filter=Q(assignee=user) & ~Q(status__in=CLOSED_TASK_STATUSES)
         ),
@@ -79,26 +82,19 @@ def index(request: HttpRequest) -> HttpResponse:
         org_open=Count("id", filter=Q(status__in=OPEN_TICKET_STATUSES)),
     )
 
-    my_open_tasks = Task.objects.filter(
-        organization=organization, assignee=user
-    ).exclude(status__in=CLOSED_TASK_STATUSES)
+    my_open_tasks = tasks.filter(assignee=user).exclude(status__in=CLOSED_TASK_STATUSES)
     overdue_tasks = my_open_tasks.filter(due_date__lt=today)
     my_open_tickets = Ticket.objects.filter(
         organization=organization, assignee=user
     ).exclude(status__in=CLOSED_TICKET_STATUSES)
 
     status_breakdown = (
-        Task.objects.filter(organization=organization)
-        .values("status")
-        .annotate(total=Count("id"))
-        .order_by("status")
+        tasks.values("status").annotate(total=Count("id")).order_by("status")
     )
     status_labels = dict(TaskStatus.choices)
 
     recent_activity = (
-        Activity.objects.filter(organization=organization)
-        .select_related("actor")
-        .order_by("-created_at")[:12]
+        visible_activities(request).select_related("actor").order_by("-created_at")[:12]
     )
 
     context = {
