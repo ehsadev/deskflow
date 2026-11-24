@@ -17,12 +17,12 @@
     {% if current_organization %}
       <span class="org-badge" title="Active organization">{{ current_organization.name }}</span>
       <nav class="nav">
-        <a href="{% url 'dashboard:index' %}">Dashboard</a>
-        <a href="{% url 'tasks:list' %}">Tasks</a>
-        <a href="{% url 'tickets:list' %}">Tickets</a>
-        <a href="{% url 'projects:list' %}">Projects</a>
-        <a href="{% url 'teams:list' %}">Teams</a>
-        <a href="{% url 'organizations:detail' current_organization.slug %}">Organization</a>
+        {% if navigation.dashboard %}<a href="{% url 'dashboard:index' %}">Dashboard</a>{% endif %}
+        {% if navigation.tasks %}<a href="{% url 'tasks:list' %}">Tasks</a>{% endif %}
+        {% if navigation.tickets %}<a href="{% url 'tickets:list' %}">Tickets</a>{% endif %}
+        {% if navigation.projects %}<a href="{% url 'projects:list' %}">Projects</a>{% endif %}
+        {% if navigation.teams %}<a href="{% url 'teams:list' %}">Teams</a>{% endif %}
+        {% if navigation.organization %}<a href="{% url 'organizations:detail' current_organization.slug %}">Organization</a>{% endif %}
       </nav>
     {% else %}
       <nav class="nav">
