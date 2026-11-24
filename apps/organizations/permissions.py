@@ -276,6 +276,11 @@ def admitted(ctx: Context | None, scope: Any) -> bool:
     Nothing else admits: not organization membership, not team membership, not
     ``ProjectTeam``, not ``Project.team``, and not a role permission. A scope
     object from another organization is refused before any membership query.
+
+    A team is refused outright to an external membership (requirement 2.2,
+    design §5.7). That member cannot hold a ``TeamMembership`` by contract, so a
+    legacy or manually inserted row is ignored here instead of trusted. This is
+    admission only: no row is created and no state is repaired.
     """
     if not _context_usable(ctx):
         return False
@@ -299,6 +304,8 @@ def admitted(ctx: Context | None, scope: Any) -> bool:
 
     if isinstance(scope, Team):
         if scope.pk is None or scope.organization_id != organization.pk:
+            return False
+        if ctx.membership.membership_type == MembershipType.EXTERNAL:
             return False
         if TeamMembership.objects.filter(
             team_id=scope.pk, user_id=user.pk, is_active=True
@@ -404,7 +411,11 @@ def can(
     argument for the code all return ``False``. ``org_perms`` may satisfy a
     project- or team-scoped code — an organization administrator needs no
     ``ProjectMembership`` — but only after the scope object and ``obj`` have
-    been proved to belong to this tenant and to each other.
+    been proved to belong to this tenant and to each other *and* admission has
+    succeeded. Scope reach decides *what* an actor may do; it never opens a
+    project or team by itself (design §5.4, §8.1). An organization role holding
+    ``project.view`` without ``organization.access_all_projects`` therefore
+    reaches nothing until a scope row admits the actor.
     """
     if not _context_usable(ctx):
         return False
@@ -435,6 +446,10 @@ def can(
             return False
         if obj is not None and getattr(obj, "project_id", None) != project.pk:
             return False
+        # Admission is its own gate, evaluated before any permission is read
+        # (design §8.1): organization reach never substitutes for it.
+        if not admitted(ctx, project):
+            return False
         allowed = code in ctx.org_perms or code in project_perms(ctx, project)
     elif scope == "team":
         if project is not None or team is None:
@@ -444,6 +459,10 @@ def can(
         if team.organization_id != organization.pk:
             return False
         if obj is not None and getattr(obj, "team_id", None) != team.pk:
+            return False
+        # The same gate for a team; ``admitted()`` also refuses an external
+        # membership here, before any ``TeamMembership`` lookup.
+        if not admitted(ctx, team):
             return False
         allowed = code in ctx.org_perms or code in team_perms(ctx, team)
     elif scope == "organization":

@@ -353,6 +353,151 @@ class AdmissionTests(TestCase):
         self.assertFalse(admitted(None, self.project))
 
 
+class ScopedAdmissionGateTests(TestCase):
+    """Admission precedes the action permission at project and team scope.
+
+    Design §5.4: scope *reach* lets an organization role hold project- and
+    team-scoped codes, but "reach alone does not open a project". §8.1 makes
+    admission a separate gate evaluated before any permission. Each test below
+    asserts admission and action independently, so restoring the old
+    ``code in org_perms or ...`` shortcut fails here while every administrator
+    test that relies on ``access_all_*`` keeps passing.
+    """
+
+    def setUp(self):
+        self.owner = make_user("gate-owner@example.com")
+        self.member = make_user("gate-member@example.com")
+        self.external = make_user("gate-client@example.com")
+        self.organization = make_org("Admission gates", self.owner)
+        add_member(self.organization, self.member)
+        self.project = make_project(self.organization, self.owner, name="Gate project")
+        self.team = make_team(self.organization, name="Gate team", creator=self.owner)
+        connect_team(self.project, self.team)
+
+    def context(self, user):
+        return request_context(
+            user, self.organization, membership=membership_of(user, self.organization)
+        )
+
+    def grant_organization_role(self, user, key, codes):
+        """Replace the user's organization role, bypassing the write services."""
+        role = custom_role(self.organization, key, "organization", codes)
+        Membership.objects.filter(pk=membership_of(user, self.organization).pk).update(
+            organization_role=role
+        )
+        return role
+
+    # -- project scope --------------------------------------------------------
+
+    def test_project_reach_without_admission_does_not_open_the_project(self):
+        self.grant_organization_role(self.member, "project_viewer", ["project.view"])
+        ctx = self.context(self.member)
+        self.assertIn("project.view", ctx.org_perms)
+        self.assertFalse(admitted(ctx, self.project))
+        self.assertEqual(project_perms(ctx, self.project), frozenset())
+        self.assertFalse(can(ctx, "project.view", project=self.project))
+        self.assertFalse(can(ctx, "task.view", project=self.project))
+        self.assertEqual(ProjectMembership.objects.filter(user=self.member).count(), 0)
+
+    def test_the_project_action_is_granted_only_after_a_project_row_admits(self):
+        # The row carries no ``project.view``, so the allow can only come from
+        # the organization role — and only once admission has passed.
+        self.grant_organization_role(
+            self.member, "project_viewer_gated", ["project.view"]
+        )
+        task_only = custom_role(
+            self.organization, "project_tasks_only", "project", ["task.view"]
+        )
+        self.assertFalse(
+            can(self.context(self.member), "project.view", project=self.project)
+        )
+
+        ProjectMembership.objects.create(
+            project=self.project, user=self.member, role=task_only, is_active=True
+        )
+        ctx = self.context(self.member)
+        self.assertTrue(admitted(ctx, self.project))
+        self.assertEqual(project_perms(ctx, self.project), frozenset({"task.view"}))
+        self.assertTrue(can(ctx, "project.view", project=self.project))
+        self.assertFalse(can(ctx, "task.update", project=self.project))
+
+    def test_organization_admission_does_not_invent_action_permissions(self):
+        self.grant_organization_role(
+            self.member,
+            "project_admin",
+            ["organization.access_all_projects", "project.view"],
+        )
+        ctx = self.context(self.member)
+        self.assertFalse(
+            ProjectMembership.objects.filter(
+                project=self.project, user=self.member
+            ).exists()
+        )
+        self.assertTrue(admitted(ctx, self.project))
+        self.assertTrue(can(ctx, "project.view", project=self.project))
+        # Admission is not a grant: only the codes the role actually holds pass.
+        self.assertFalse(can(ctx, "task.update", project=self.project))
+        self.assertFalse(can(ctx, "project.manage_members", project=self.project))
+        self.assertFalse(can(ctx, "visibility.publish", project=self.project))
+
+    # -- team scope -----------------------------------------------------------
+
+    def test_team_reach_without_admission_does_not_open_the_team(self):
+        self.grant_organization_role(self.member, "team_viewer", ["team.view"])
+        ctx = self.context(self.member)
+        self.assertIn("team.view", ctx.org_perms)
+        self.assertFalse(admitted(ctx, self.team))
+        self.assertEqual(team_perms(ctx, self.team), frozenset())
+        self.assertFalse(can(ctx, "team.view", team=self.team))
+        self.assertEqual(TeamMembership.objects.filter(user=self.member).count(), 0)
+
+    def test_the_team_action_is_granted_only_after_a_team_row_admits(self):
+        self.grant_organization_role(self.member, "team_viewer_gated", ["team.view"])
+        # An empty team role: admission comes from the row, the action from the
+        # organization role, so neither can be mistaken for the other.
+        silent = custom_role(self.organization, "team_admission_only", "team", [])
+        self.assertFalse(can(self.context(self.member), "team.view", team=self.team))
+
+        TeamMembership.objects.create(
+            team=self.team, user=self.member, role=silent, is_active=True
+        )
+        ctx = self.context(self.member)
+        self.assertTrue(admitted(ctx, self.team))
+        self.assertEqual(team_perms(ctx, self.team), frozenset())
+        self.assertTrue(can(ctx, "team.view", team=self.team))
+        self.assertFalse(can(ctx, "team.delete", team=self.team))
+
+    def test_access_all_teams_admits_without_a_team_membership(self):
+        self.grant_organization_role(
+            self.member,
+            "team_admin",
+            ["organization.access_all_teams", "team.view"],
+        )
+        ctx = self.context(self.member)
+        self.assertFalse(
+            TeamMembership.objects.filter(team=self.team, user=self.member).exists()
+        )
+        self.assertTrue(admitted(ctx, self.team))
+        self.assertTrue(can(ctx, "team.view", team=self.team))
+        self.assertFalse(can(ctx, "team.manage_members", team=self.team))
+
+    def test_an_external_member_is_never_admitted_to_a_team(self):
+        # Written directly on purpose: no service produces this row for an
+        # external member (design §5.7), so the resolver must ignore it.
+        make_external(self.organization, self.external)
+        TeamMembership.objects.create(
+            team=self.team,
+            user=self.external,
+            role=organization_role(self.organization, "team_manager"),
+            is_active=True,
+        )
+        ctx = self.context(self.external)
+        self.assertFalse(admitted(ctx, self.team))
+        self.assertEqual(team_perms(ctx, self.team), frozenset())
+        self.assertFalse(can(ctx, "team.view", team=self.team))
+        self.assertFalse(can(ctx, "team.manage_members", team=self.team))
+
+
 class CanPredicateTests(TestCase):
     """Design §12: the canonical predicate and its eight gates."""
 
@@ -641,7 +786,9 @@ class ExternalMembershipTests(TestCase):
             is_active=True,
         )
         ctx = self.context(self.external)
-        self.assertTrue(admitted(ctx, self.team))
+        # A malformed row must not become an admission path (design §5.7):
+        # external memberships are refused on Team scope before the lookup.
+        self.assertFalse(admitted(ctx, self.team))
         self.assertEqual(team_perms(ctx, self.team), frozenset())
         self.assertFalse(can(ctx, "team.view", team=self.team))
 
