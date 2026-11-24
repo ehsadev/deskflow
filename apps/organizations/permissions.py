@@ -93,6 +93,12 @@ def organization_required(
         membership = getattr(request, "membership", None)
         if organization is None or membership is None:
             return redirect("organizations:list")
+        if membership.membership_type == MembershipType.EXTERNAL:
+            # Design §9.4: an external membership must not reach an internal
+            # surface. The design redirects to a client project picker, but no
+            # client entry point exists in Phase 6 (migration plan §8.4), so the
+            # gate refuses explicitly instead of pointing at a missing route.
+            raise PermissionDenied("This area is for internal members.")
         return view(request, *args, **kwargs)
 
     return _wrapped

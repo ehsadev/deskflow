@@ -21,7 +21,7 @@ from apps.core.http import safe_redirect_target
 
 from .forms import InvitationForm, MembershipRoleForm, OrganizationForm
 from .middleware import SESSION_KEY
-from .models import Invitation, Membership, Organization
+from .models import Invitation, Membership, MembershipType, Organization
 from .services import (
     add_or_invite_member,
     create_organization,
@@ -86,6 +86,10 @@ def _session_membership(request: HttpRequest, organization: Organization):
     if membership is None or not session_authorization_version_matches(
         request.session, membership
     ):
+        return None
+    if membership.membership_type == MembershipType.EXTERNAL:
+        # Organization pages are internal surfaces (design §9.4); the client
+        # entry point that would replace them is Phase 7.
         return None
     return membership
 
