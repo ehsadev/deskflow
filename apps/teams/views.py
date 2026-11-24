@@ -104,6 +104,9 @@ def team_detail(request: HttpRequest, pk) -> HttpResponse:
             "team": team,
             "memberships": memberships,
             "member_form": TeamMemberForm(team=team) if can_manage else None,
+            # Kept as the direct answer for callers (and tests) that want one
+            # boolean instead of the whole map.
+            "can_manage": can_manage,
             "role_options": role_options,
             "permissions": permission_map(
                 permissions_for(request), team=team, request=request

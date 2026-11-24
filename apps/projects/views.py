@@ -138,7 +138,7 @@ def project_detail(request: HttpRequest, pk) -> HttpResponse:
 @organization_required
 def project_update(request: HttpRequest, pk) -> HttpResponse:
     project = _get_project(request, pk)
-    require(request, "project.update", project=project)
+    require(request, "project.update", project=project, legacy=ADMIN)
     if request.method == "POST":
         form = ProjectForm(
             request.POST, instance=project, organization=request.organization
@@ -177,7 +177,7 @@ def project_update(request: HttpRequest, pk) -> HttpResponse:
 @require_POST
 def project_add_member(request: HttpRequest, pk) -> HttpResponse:
     project = _get_project(request, pk)
-    require(request, "project.manage_members", project=project)
+    require(request, "project.manage_members", project=project, legacy=ADMIN)
     form = ProjectMemberForm(request.POST, project=project)
     if form.is_valid():
         try:
@@ -208,7 +208,7 @@ def project_disconnect_team(request: HttpRequest, pk, team_id) -> HttpResponse:
     team, and that refusal is reported, not swallowed.
     """
     project = _get_project(request, pk)
-    require(request, "project.manage_teams", project=project)
+    require(request, "project.manage_teams", project=project, legacy=ADMIN)
     team = get_object_or_404(
         Team.objects.filter(organization=request.organization), pk=team_id
     )
