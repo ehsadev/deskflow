@@ -40,6 +40,14 @@ class ProjectRole(models.TextChoices):
 PROJECT_LEGACY_ROLE_BY_KEY: dict[str, str] = LEGACY_PROJECT_ROLE_BY_KEY
 
 
+class ProjectQuerySet(models.QuerySet["Project"]):
+    def visible_to(self, context) -> ProjectQuerySet:
+        """Projects this authorization context is admitted to (design §8.1)."""
+        from apps.access.policies import apply_project_policy
+
+        return apply_project_policy(self, context)
+
+
 class Project(TimeStampedModel):
     id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
@@ -74,6 +82,8 @@ class Project(TimeStampedModel):
         related_name="projects",
         blank=True,
     )
+
+    objects = ProjectQuerySet.as_manager()
 
     class Meta:
         ordering = ["name"]

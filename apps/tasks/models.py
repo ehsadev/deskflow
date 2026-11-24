@@ -50,12 +50,18 @@ class TaskQuerySet(models.QuerySet["Task"]):
     def with_relations(self) -> TaskQuerySet:
         return self.select_related("project", "team", "assignee", "created_by")
 
-    def visible_to(self, user) -> TaskQuerySet:
-        """Tasks in organizations where `user` holds an active membership."""
-        return self.filter(
-            organization__memberships__user=user,
-            organization__memberships__is_active=True,
-        ).distinct()
+    def visible_to(self, context, project=None) -> TaskQuerySet:
+        """Tasks this authorization context may see (design §8.3, §12).
+
+        The one canonical implementation lives in ``apps.access.policies``; this
+        method only binds it to the manager. The previous filter admitted every
+        task in an organization where the user held a membership, which is not
+        the Phase 6 rule: organization membership is not project admission
+        (§5.4, §8.1). There is no second, competing visibility method.
+        """
+        from apps.access.policies import apply_task_policy
+
+        return apply_task_policy(self, context, project=project)
 
 
 class Task(TimeStampedModel):

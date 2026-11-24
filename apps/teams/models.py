@@ -21,6 +21,14 @@ class TeamRole(models.TextChoices):
 TEAM_LEGACY_ROLE_BY_KEY: dict[str, str] = LEGACY_TEAM_ROLE_BY_KEY
 
 
+class TeamQuerySet(models.QuerySet["Team"]):
+    def visible_to(self, context) -> TeamQuerySet:
+        """Teams this authorization context is admitted to (design §8.1)."""
+        from apps.access.policies import apply_team_policy
+
+        return apply_team_policy(self, context)
+
+
 class Team(TimeStampedModel):
     """A group of colleagues inside one organization."""
 
@@ -39,6 +47,8 @@ class Team(TimeStampedModel):
         on_delete=models.SET_NULL,
         related_name="created_teams",
     )
+
+    objects = TeamQuerySet.as_manager()
 
     class Meta:
         ordering = ["name"]

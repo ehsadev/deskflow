@@ -38,6 +38,14 @@ class CommentVisibility(models.TextChoices):
     CLIENT = "client", "Client"
 
 
+class ActivityQuerySet(models.QuerySet["Activity"]):
+    def visible_to(self, context, task=None) -> ActivityQuerySet:
+        """Activity rows this context may see (design §8.3, §10)."""
+        from apps.access.policies import apply_activity_policy
+
+        return apply_activity_policy(self, context, task=task)
+
+
 class Activity(TimeStampedModel):
     id = models.UUIDField(default=uuid7, editable=False, primary_key=True)
     organization = models.ForeignKey(
@@ -82,6 +90,8 @@ class Activity(TimeStampedModel):
     is_client_visible = models.BooleanField(default=False)
     client_summary = models.TextField(blank=True, default="")
 
+    objects = ActivityQuerySet.as_manager()
+
     class Meta:
         verbose_name_plural = "activity"
         ordering = ["-created_at"]
@@ -105,6 +115,14 @@ class Activity(TimeStampedModel):
 
     def __str__(self) -> str:
         return self.summary
+
+
+class CommentQuerySet(models.QuerySet["Comment"]):
+    def visible_to(self, context, task=None) -> CommentQuerySet:
+        """Comment rows this context may see (design §10 visibility matrix)."""
+        from apps.access.policies import apply_comment_policy
+
+        return apply_comment_policy(self, context, task=task)
 
 
 class Comment(TimeStampedModel):
@@ -150,6 +168,8 @@ class Comment(TimeStampedModel):
         on_delete=models.SET_NULL,
         related_name="published_comments",
     )
+
+    objects = CommentQuerySet.as_manager()
 
     class Meta:
         ordering = ["created_at"]
