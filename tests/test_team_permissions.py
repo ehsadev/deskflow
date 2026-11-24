@@ -99,7 +99,9 @@ class TeamManagerEndpointTests(TeamManagementTestCase):
         )
 
         self.assertEqual(response.status_code, 302)
-        self.assertFalse(TeamMembership.objects.filter(pk=created.pk).exists())
+        # Removal revokes the assignment; the row stays as the record of it.
+        created.refresh_from_db()
+        self.assertFalse(created.is_active)
 
     def test_team_manager_cannot_manage_a_different_team(self):
         self.login(self.manager)

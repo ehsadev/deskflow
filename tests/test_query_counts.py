@@ -32,30 +32,38 @@ from .factories import (
 )
 
 # Measured on PostgreSQL 17; the derivation is in docs/PHASE_REPORTS/PHASE-17.md.
+#
+# Phase 6 adds a constant to every render, not a per-row cost: the sidebar's
+# permission map resolves the active role's code set (one Role read and one
+# RolePermission read) plus the scoped decisions the page itself asks. The
+# numbers below are re-measured with that map in place. They stay exact so the
+# empty/small/large and paging comparisons below still prove the cost does not
+# grow with the number of rows.
 EXPECTED_QUERIES = {
-    "dashboard:index": 11,
-    "tasks:list": 7,
-    "projects:list": 5,
-    "tickets:list": 6,
-    "teams:list": 5,
-    "notifications:list": 6,
+    "dashboard:index": 14,
+    "tasks:list": 12,
+    "projects:list": 10,
+    "tickets:list": 9,
+    "teams:list": 10,
+    "notifications:list": 9,
 }
+
 
 # Django's `Paginator` runs the COUNT, and when it is zero it returns an empty
 # page without executing the row query at all. Measured, not assumed: paginated
 # tenant views cost exactly one query less on an empty organization, while
 # unpaginated views and the dashboard cost the same.
 #
-# `notifications:list` keeps its usual 6 because notifications are scoped to the
+# `notifications:list` keeps its usual 9 because notifications are scoped to the
 # recipient, not to a tenant: switching to an empty organization does not empty
 # the user's inbox.
 EMPTY_ORGANIZATION_QUERIES = {
-    "dashboard:index": 11,
-    "tasks:list": 6,
-    "projects:list": 5,
-    "tickets:list": 5,
-    "teams:list": 5,
-    "notifications:list": 6,
+    "dashboard:index": 14,
+    "tasks:list": 11,
+    "projects:list": 10,
+    "tickets:list": 8,
+    "teams:list": 10,
+    "notifications:list": 9,
 }
 
 

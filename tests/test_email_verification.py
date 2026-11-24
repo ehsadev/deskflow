@@ -6,7 +6,7 @@ import re
 
 from django.contrib.auth.tokens import default_token_generator
 from django.core import mail
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
@@ -216,7 +216,26 @@ class OrganizationGateTests(TestCase):
         self.assertContains(response, "not verified")
 
 
-class InvitationAfterVerificationTests(TestCase):
+class InvitationAfterVerificationTests(TransactionTestCase):
+    """A real commit is required: the session entry is written on_commit.
+
+    ``TransactionTestCase`` truncates between tests, so the catalog and the
+    system role templates — normally created by data migrations — are seeded
+    again here through the same idempotent functions.
+    """
+
+    def setUp(self):
+        import importlib
+
+        from django.apps import apps as django_apps
+
+        importlib.import_module(
+            "apps.access.migrations.0003_seed_permissions"
+        ).seed_permissions(django_apps, None)
+        importlib.import_module(
+            "apps.access.migrations.0004_seed_system_roles"
+        ).seed_system_roles(django_apps, None)
+
     def test_a_newly_verified_user_can_accept_an_invitation(self):
         owner = make_user("owner@example.com")
         organization = make_org("Acme", owner)
@@ -245,15 +264,14 @@ class InvitationAfterVerificationTests(TestCase):
         )
 
         # The new organization's session entry is written from
-        # `transaction.on_commit` (design §9.5). `TestCase` never commits, so the
-        # callback has to be executed explicitly; production commits normally.
-        with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.get(
-                reverse(
-                    "organizations:accept_invitation",
-                    args=[Invitation.objects.get().token],
-                )
+        # `transaction.on_commit` (design §9.5), so this test needs a real commit
+        # rather than the rolled-back transaction `TestCase` provides.
+        response = self.client.get(
+            reverse(
+                "organizations:accept_invitation",
+                args=[Invitation.objects.get().token],
             )
+        )
 
         self.assertRedirects(response, reverse("dashboard:index"))
         self.assertTrue(
