@@ -42,6 +42,7 @@ existence use the policy queryset and raise ``Http404`` before asking this gate.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from functools import wraps
 from typing import Any, Final
@@ -53,6 +54,8 @@ from django.shortcuts import get_object_or_404
 
 from .catalog import PERMISSIONS
 from .mode import ENFORCE, LEGACY, access_control_mode
+
+logger = logging.getLogger("apps.access.shadow")
 
 #: ``code`` → the scope its catalog entry declares. Read once from the one
 #: catalog so a template name can never ask a project code about a team.
@@ -157,6 +160,48 @@ def new_decision(
     return can(permissions_for(request), code, project=project, team=team, obj=obj)
 
 
+def _object_id(*candidates: Any) -> str:
+    """The first usable identifier, as a string. Never any object content."""
+    for candidate in candidates:
+        value = getattr(candidate, "pk", None)
+        if value is not None:
+            return str(value)
+    return "-"
+
+
+def record_shadow_denial(
+    request: Any,
+    code: str,
+    *,
+    resolved: bool,
+    legacy_allowed: bool,
+    legacy_rule: str,
+    project: Any = None,
+    team: Any = None,
+    obj: Any = None,
+) -> None:
+    """Log one safe Shadow Mode record for a denial the new policy makes.
+
+    The record carries identifiers and the permission code only. It never
+    contains a task title, a comment body, an email, a token, a role name or any
+    other object content (design §8.8, migration plan §8.1). Nothing is written
+    to the database and nothing changes the response.
+    """
+    user = getattr(request, "user", None)
+    organization = getattr(request, "organization", None)
+    logger.warning(
+        "authorization_shadow code=%s legacy=%s new=%s user_id=%s "
+        "organization_id=%s object_id=%s legacy_rule=%s",
+        code,
+        "allow" if legacy_allowed else "deny",
+        "allow" if resolved else "deny",
+        _object_id(user),
+        _object_id(organization),
+        _object_id(obj, project, team),
+        legacy_rule,
+    )
+
+
 def decision(
     request: Any,
     code: str,
@@ -165,17 +210,35 @@ def decision(
     team: Any = None,
     obj: Any = None,
     legacy: str = MEMBER,
+    record_denial: bool = True,
 ) -> bool:
-    """The effective answer for this request under the current mode."""
+    """The effective answer for this request under the current mode.
+
+    ``shadow`` computes both answers and returns the legacy one, so no user sees
+    a change; every denial the new policy makes is recorded as one safe line.
+    ``record_denial=False`` is for presentation-only calls (the template map),
+    which ask about many codes per page and would otherwise be the loudest
+    source of the log.
+    """
     mode = access_control_mode()
     if mode == LEGACY:
         return legacy_decision(request, legacy, team=team)
     resolved = new_decision(request, code, project=project, team=team, obj=obj)
     if mode == ENFORCE:
         return resolved
-    # shadow: the legacy response is preserved; the comparison record is added
-    # by Stage 12 without changing this return value.
-    return legacy_decision(request, legacy, team=team)
+    legacy_allowed = legacy_decision(request, legacy, team=team)
+    if record_denial and not resolved:
+        record_shadow_denial(
+            request,
+            code,
+            resolved=resolved,
+            legacy_allowed=legacy_allowed,
+            legacy_rule=legacy,
+            project=project,
+            team=team,
+            obj=obj,
+        )
+    return legacy_allowed
 
 
 def require(
@@ -362,6 +425,7 @@ def permission_map(
             project=scope_project,
             team=scope_team,
             legacy=_LEGACY_TEMPLATE_RULES[code],
+            record_denial=False,
         )
     return answers
 
@@ -470,6 +534,7 @@ __all__ = [
     "new_decision",
     "permission_map",
     "permission_required",
+    "record_shadow_denial",
     "require",
     "visible_activities",
     "visible_comments",
