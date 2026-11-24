@@ -7,7 +7,9 @@
     <h1>Tasks</h1>
     <p class="subtitle">{{ current_organization.name }}</p>
   </div>
-  <a class="btn btn-primary" href="{% url 'tasks:create' %}">New task</a>
+  {% if permissions.task_create %}
+    <a class="btn btn-primary" href="{% url 'tasks:create' %}">New task</a>
+  {% endif %}
 </div>
 
 <div class="card">

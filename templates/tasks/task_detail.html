@@ -13,7 +13,7 @@
     </p>
   </div>
   <div class="actions">
-    <a class="btn" href="{% url 'tasks:update' task.pk %}">Edit</a>
+    {% if permissions.task_update %}<a class="btn" href="{% url 'tasks:update' task.pk %}">Edit</a>{% endif %}
     <a class="btn" href="{% url 'tasks:list' %}">All tasks</a>
   </div>
 </div>
@@ -37,14 +37,16 @@
       <p class="empty">No comments yet.</p>
     {% endfor %}
 
-    <form method="post" action="{% url 'tasks:comment' task.pk %}" style="margin-top:14px">
-      {% csrf_token %}
-      <div class="field">
-        <label for="comment-body">Add a comment</label>
-        <textarea id="comment-body" name="body" rows="3" class="input" required></textarea>
-      </div>
-      <button type="submit" class="btn btn-primary btn-sm">Post comment</button>
-    </form>
+    {% if permissions.comment_create %}
+      <form method="post" action="{% url 'tasks:comment' task.pk %}" style="margin-top:14px">
+        {% csrf_token %}
+        <div class="field">
+          <label for="comment-body">Add a comment</label>
+          <textarea id="comment-body" name="body" rows="3" class="input" required></textarea>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Post comment</button>
+      </form>
+    {% endif %}
   </div>
 
   <div>
@@ -62,6 +64,7 @@
       </table>
     </div>
 
+    {% if permissions.task_change_status %}
     <div class="card">
       <h2 style="margin-top:0">Move task</h2>
       {% if transition_options %}
@@ -78,7 +81,9 @@
         <p class="small muted">No further transitions from this state.</p>
       {% endif %}
     </div>
+    {% endif %}
 
+    {% if permissions.task_update %}
     <div class="card">
       <h2 style="margin-top:0">Responsible team</h2>
       {% if connected_teams %}
@@ -99,7 +104,9 @@
         <p class="empty">Connect a team to this project first.</p>
       {% endif %}
     </div>
+    {% endif %}
 
+    {% if permissions.task_assign %}
     <div class="card">
       <h2 style="margin-top:0">Assign</h2>
       <form method="post" action="{% url 'tasks:assign' task.pk %}" class="actions">
@@ -113,6 +120,7 @@
         <button type="submit" class="btn btn-sm">Assign</button>
       </form>
     </div>
+    {% endif %}
 
     <div class="card">
       <h2 style="margin-top:0">Activity</h2>
