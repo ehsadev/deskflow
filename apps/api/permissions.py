@@ -10,6 +10,7 @@ from rest_framework.permissions import BasePermission
 
 from apps.organizations.models import Membership
 from apps.organizations.roles import Role, role_at_least
+from apps.organizations.session import session_authorization_version_matches
 
 
 class IsOrganizationMember(BasePermission):
@@ -25,6 +26,13 @@ class IsOrganizationMember(BasePermission):
             .first()
         )
         if membership is None:
+            return False
+        # The API uses the same session gate as the middleware (design §9.5):
+        # a stale, missing or malformed per-organization entry is a denial, and
+        # the API must not be the weaker door. Nothing is written back.
+        if not session_authorization_version_matches(
+            getattr(request, "session", None), membership
+        ):
             return False
         request.membership = membership
         return True

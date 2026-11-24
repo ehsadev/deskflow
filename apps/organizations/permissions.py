@@ -40,6 +40,7 @@ from apps.access.services import permission_codes_for_role, usable_role
 
 from .models import Membership, MembershipType, Organization
 from .roles import Role, role_at_least
+from .session import session_authorization_version_matches
 
 
 def get_membership(user: Any, organization: Organization | None) -> Membership | None:
@@ -245,23 +246,50 @@ def _context_usable(ctx: Any) -> bool:
 def permissions_for(request: Any) -> Context | None:
     """The request's authorization context, or ``None`` (deny).
 
-    Reads only the organization and membership ``CurrentOrganizationMiddleware``
-    resolved for this request. It performs no second tenant lookup and accepts
-    no tenant from the request payload, so the active organization cannot be
-    redirected by a body or query string (§14.1). A request that never passed
-    the middleware has no membership attribute and is denied; that state is not
-    repaired here.
+    Reads only what ``CurrentOrganizationMiddleware`` resolved for this request,
+    plus the session map that middleware wrote at authentication: the active
+    organization, the membership and its per-organization
+    ``authorization_version`` entry (design §12 step 2). It performs no second
+    tenant lookup and accepts no tenant from the request payload, so the active
+    organization cannot be redirected by a body or query string (§14.1). A
+    request that never passed the middleware has no membership attribute and is
+    denied; that state is not repaired here.
 
-    **Not enforced in this step:** the per-organization
-    ``authorization_version`` session comparison (design §12 step 2, §9.5).
-    This function reads no session, so a stale session is not detected yet; the
-    comparison belongs to the enforcement step that owns middleware and session
-    behaviour.
+    A membership whose session entry is missing, malformed or different is not a
+    context at all. The comparison lives here as well as in the middleware and
+    the API permission class because the resolver is also called with a
+    hand-built request: every entry point into the one engine enforces the same
+    gate, and none of them writes a version back.
     """
+    membership = getattr(request, "membership", None)
+    if membership is not None and not session_authorization_version_matches(
+        getattr(request, "session", None), membership
+    ):
+        return None
     return _build_context(
         user=getattr(request, "user", None),
         organization=getattr(request, "organization", None),
-        membership=getattr(request, "membership", None),
+        membership=membership,
+    )
+
+
+def context_for_membership(membership: Membership | None) -> Context | None:
+    """A :class:`Context` built from an already-resolved membership.
+
+    For a view that resolves its organization from the URL instead of from
+    ``request.organization``: the caller must have proved the session's
+    per-organization ``authorization_version`` entry first (that is
+    ``session_authorization_version_matches``), and this function then builds
+    the same context the request path would have built — same tenant checks,
+    same organization permissions, nothing repaired. It is a construction
+    helper, not a second resolver, and it never writes.
+    """
+    if membership is None:
+        return None
+    return _build_context(
+        user=membership.user,
+        organization=membership.organization,
+        membership=membership,
     )
 
 
@@ -495,8 +523,10 @@ def has_permission(
     delegates to :func:`can`. The organization must come from the caller's
     already-authorized context, never from request input.
 
-    As with :func:`permissions_for`, the session ``authorization_version``
-    comparison is not part of this step, so no session is read here either.
+    There is no session to compare here, so this adapter answers from the
+    membership row alone. Request paths use :func:`permissions_for`, which also
+    enforces the per-organization ``authorization_version`` entry; a service
+    called from such a path has already passed that gate.
     """
     ctx = _build_context(
         user=user,
@@ -511,6 +541,7 @@ __all__ = [
     "Role",
     "admitted",
     "can",
+    "context_for_membership",
     "get_membership",
     "has_permission",
     "is_organization_member",

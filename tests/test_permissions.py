@@ -96,11 +96,21 @@ EXPECTED_UNCLASSIFIED = frozenset(
 
 
 def request_context(user, organization, *, membership):
-    """``permissions_for()`` over a request shaped like the middleware's output."""
+    """``permissions_for()`` over a request shaped like the middleware's output.
+
+    The session holds the current version for that organization, which is what a
+    real sign-in writes; the resolver's staleness gate is exercised directly in
+    ``tests/test_authorization_versions.py`` rather than being disabled here.
+    """
     request = HttpRequest()
     request.user = user
     request.organization = organization
     request.membership = membership
+    request.session = {}
+    if membership is not None and organization is not None:
+        request.session["authorization_versions"] = {
+            str(organization.pk): membership.authorization_version
+        }
     return permissions_for(request)
 
 

@@ -244,11 +244,16 @@ class InvitationAfterVerificationTests(TestCase):
             {"username": "new@example.com", "password": "a-very-long-passphrase"},
         )
 
-        response = self.client.get(
-            reverse(
-                "organizations:accept_invitation", args=[Invitation.objects.get().token]
+        # The new organization's session entry is written from
+        # `transaction.on_commit` (design §9.5). `TestCase` never commits, so the
+        # callback has to be executed explicitly; production commits normally.
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.get(
+                reverse(
+                    "organizations:accept_invitation",
+                    args=[Invitation.objects.get().token],
+                )
             )
-        )
 
         self.assertRedirects(response, reverse("dashboard:index"))
         self.assertTrue(

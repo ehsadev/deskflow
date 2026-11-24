@@ -22,13 +22,15 @@ Two operations exist and they are **not** interchangeable:
     preserved byte for byte.
 
 No operation repairs a missing or stale entry: that is a mismatch by design and
-only a fresh authentication rebuilds the mapping. ``convert_membership_type``
-writes nothing here — it increments the database value, which is what makes a
-stored entry stale.
+only a fresh authentication rebuilds the mapping. ``convert_membership_type`` and
+``remove_member`` write nothing here — they increment the database value, which
+is what makes a stored entry stale.
 
-Phase 3 ships the write side. The comparison that turns a mismatch into a denial
-is the Phase 6 enforcement switch (migration plan §8.1); the middleware therefore
-does not read this mapping yet.
+:func:`session_authorization_version_matches` is the read-time half: the Phase 6
+enforcement switch (design §12 step 2, §9.5) that turns a missing, malformed or
+different entry into a denial for that tenant. The middleware, the resolver and
+the API permission class all ask this one function, so the HTML and API paths
+cannot disagree about whether a session is current.
 """
 
 from __future__ import annotations
@@ -93,6 +95,43 @@ def establish_authorization_versions(session: Any, user: Any) -> None:
         ).only("organization_id", "authorization_version")
     }
     session[AUTHORIZATION_VERSIONS_KEY] = mapping
+
+
+def session_authorization_version_matches(
+    session: Any, membership: Membership | None
+) -> bool:
+    """Whether ``session`` carries this membership's current version.
+
+    The read-time half of design §9.5, fail-closed on every abnormal shape: no
+    session, no membership, a missing mapping, a mapping that is not a ``dict``,
+    a missing key, a value that is not an ``int`` (``bool`` is excluded even
+    though Python makes it an ``int`` subclass) and a value that differs from
+    the membership's ``authorization_version`` are all mismatches.
+
+    Nothing is repaired, defaulted to ``0`` or written back. A stale entry stays
+    stale until a real authentication calls
+    :func:`establish_authorization_versions`; a membership with no entry at all
+    is simply not usable in this session. An organization the user holds no
+    membership in is never consulted, so one organization's entry cannot deny
+    another's.
+    """
+    if membership is None or membership.organization_id is None:
+        return False
+    if session is None:
+        return False
+    try:
+        mapping = session.get(AUTHORIZATION_VERSIONS_KEY)
+    except AttributeError:
+        return False
+    if not isinstance(mapping, dict):
+        return False
+    stored = mapping.get(str(membership.organization_id))
+    if isinstance(stored, bool) or not isinstance(stored, int):
+        return False
+    current = membership.authorization_version
+    if isinstance(current, bool) or not isinstance(current, int):
+        return False
+    return stored == current
 
 
 def _write_authorization_version(session: Any, key: str, version: int) -> None:

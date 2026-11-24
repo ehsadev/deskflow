@@ -235,7 +235,13 @@ def remove_member(
     }
 
     locked.is_active = False
-    locked.save(update_fields=["is_active", "updated_at"])
+    # Revocation invalidates the tenant's authorization context (design §9.5,
+    # requirement 11): the increment makes every session entry for this
+    # organization stale, so a session that was open when the membership was
+    # removed cannot be reused even if its ``is_active`` flag were flipped back
+    # without a fresh sign-in. The counter is written with the state change.
+    locked.authorization_version = F("authorization_version") + 1
+    locked.save(update_fields=["is_active", "authorization_version", "updated_at"])
     # Revocation touches assignment flags only; the rows stay for audit and the
     # historical grant is never resurrected by a later re-invitation.
     ProjectMembership.objects.filter(
