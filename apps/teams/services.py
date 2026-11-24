@@ -91,3 +91,39 @@ def set_team_member_role(*, membership: TeamMembership, role, actor) -> TeamMemb
     locked.legacy_role = _legacy_value(resolved)
     locked.save(update_fields=["role", "legacy_role", "updated_at"])
     return locked
+
+
+@transaction.atomic
+def remove_team_member(*, membership: TeamMembership, actor) -> TeamMembership:
+    """Revoke one team assignment instead of deleting its history.
+
+    Design §5.3/§11.3: a team assignment is a record, so removal is a flag. The
+    row is re-read under a lock so a concurrent write cannot slip an assignment
+    in after the check.
+
+    Open work on the team blocks removal (design §8.4): deactivating the row
+    would leave a task assigned to someone with no team role and no authorized
+    path to reassign it. The caller reports the refusal; nothing is deleted.
+    """
+    from apps.tasks.models import OPEN_TASK_STATUSES, Task
+
+    locked = (
+        TeamMembership.objects.select_for_update()
+        .select_related("team", "user")
+        .get(pk=membership.pk)
+    )
+    has_open_work = Task.objects.filter(
+        team_id=locked.team_id,
+        assignee_id=locked.user_id,
+        status__in=OPEN_TASK_STATUSES,
+    ).exists()
+    if has_open_work:
+        raise ValidationError(
+            "Reassign this person's open tasks on the team before removing them.",
+            code="open_tasks",
+        )
+    if not locked.is_active:
+        return locked
+    locked.is_active = False
+    locked.save(update_fields=["is_active", "updated_at"])
+    return locked
