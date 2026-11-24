@@ -2886,6 +2886,7 @@ admitted(ctx, scope):
                or "organization.access_all_projects" in ctx.org_perms
     if scope is a Team:
         if scope.organization_id != ctx.O.pk: return False
+        if ctx.M.membership_type == "external": return False   # design §5.7
         return active TeamMembership(scope, ctx.U).exists() \
                or "organization.access_all_teams" in ctx.org_perms
     return False
@@ -2930,12 +2931,17 @@ can(ctx, code, *, project=None, team=None, obj=None):
         if team is not None: return False                 # wrong scope argument
         if obj is not None and getattr(obj, "project_id", None) != project.pk:
             return False
+        if not admitted(ctx, project): return False       # §8.1 gate, evaluated
+                                                          # before any permission
         return perm in ctx.org_perms or perm in project_perms(ctx, project)
     if perm.scope == "team":
         if team is None or team.organization_id != ctx.O.pk: return False
         if project is not None: return False              # wrong scope argument
         if obj is not None and getattr(obj, "team_id", None) != team.pk:
             return False
+        if not admitted(ctx, team): return False           # §8.1 gate, before any
+                                                          # permission; refuses an
+                                                          # external membership
         return perm in ctx.org_perms or perm in team_perms(ctx, team)
     if perm.scope == "organization":
         if project is not None or team is not None: return False   # wrong scope object
@@ -2969,8 +2975,12 @@ scope and tenant checks first:
 
 `ctx.org_perms` may still satisfy a project- or team-scoped code — an organization
 administrator holds those capabilities without a `ProjectMembership` — but only
-**after** the supplied object has been proved to be in `ctx.O`. The grant widens
-*what* the actor may do inside the tenant, never *which* tenant.
+**after** the scope object is admitted by `ADMITTED` (§8.1) and the supplied
+object has been proved to be in `ctx.O`. Admission is its own gate: a role that
+holds `project.view` at organization reach but not
+`organization.access_all_projects` opens nothing until a membership row does. The
+grant widens *what* the actor may do inside the tenant, never *which* tenant, and
+never substitutes for admission.
 
 The `obj` comparison is what makes the previous paragraph true in practice. An
 organization administrator in Organization A who holds
