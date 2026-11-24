@@ -23,7 +23,7 @@
               <div class="small muted">{{ item.user.email }}</div>
             </td>
             <td>
-              {% if can_manage %}
+              {% if permissions.team_manage_members %}
                 <form method="post" action="{% url 'teams:update_member' team.pk item.pk %}" class="actions">
                   {% csrf_token %}
                   <select name="role" class="input" style="width:auto">
@@ -38,7 +38,7 @@
               {% endif %}
             </td>
             <td>
-              {% if can_manage %}
+              {% if permissions.team_manage_members %}
                 <form method="post" action="{% url 'teams:remove_member' team.pk item.pk %}" class="inline">
                   {% csrf_token %}
                   <button type="submit" class="btn btn-sm btn-danger">Remove</button>
@@ -54,7 +54,7 @@
   </div>
 </div>
 
-{% if can_manage %}
+{% if permissions.team_manage_members %}
 <div class="card">
   <h2 style="margin-top:0">Add an organization member</h2>
   <form method="post" action="{% url 'teams:add_member' team.pk %}" novalidate>

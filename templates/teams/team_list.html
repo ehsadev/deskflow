@@ -7,7 +7,7 @@
     <h1>Teams</h1>
     <p class="subtitle">Groups inside {{ current_organization.name }}.</p>
   </div>
-  {% if current_membership.can_manage_members %}
+  {% if permissions.organization_manage_teams %}
     <a class="btn btn-primary" href="{% url 'teams:create' %}">New team</a>
   {% endif %}
 </div>

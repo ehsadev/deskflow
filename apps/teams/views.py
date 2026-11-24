@@ -1,58 +1,49 @@
 from __future__ import annotations
 
 from django.contrib import messages
-from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.db.models import Count
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
-from apps.organizations.permissions import organization_required, require_role
-from apps.organizations.roles import Role, role_at_least
+from apps.access.integration import (
+    ADMIN,
+    ADMIN_OR_TEAM_MANAGER,
+    decision,
+    permission_map,
+    permission_required,
+    require,
+    visible_teams,
+)
+from apps.organizations.permissions import organization_required, permissions_for
 
 from .forms import TeamForm, TeamMemberForm, TeamMembershipRoleForm
 from .models import Team, TeamMembership
-from .services import add_team_member, set_team_member_role
-
-
-def can_manage_team(request: HttpRequest, team: Team) -> bool:
-    """Whether the caller may manage this specific team's membership.
-
-    Organization administrators manage every team in their organization; a
-    team manager manages only the team where they hold that role. This is the
-    single predicate behind both the rendered controls and the endpoints, so
-    the two cannot disagree. It never grants organization-wide powers.
-    """
-    if role_at_least(request.membership.role, Role.ADMIN):
-        return True
-    return TeamMembership.objects.filter(
-        team=team,
-        user=request.user,
-        role__key="team_manager",
-        is_active=True,
-    ).exists()
-
-
-def require_team_manager(request: HttpRequest, team: Team) -> None:
-    """Reject callers who cannot manage this team (403, never a redirect)."""
-    if not can_manage_team(request, team):
-        raise PermissionDenied("Your role does not allow managing this team.")
+from .services import add_team_member, remove_team_member, set_team_member_role
 
 
 @organization_required
 def team_list(request: HttpRequest) -> HttpResponse:
     teams = (
-        Team.objects.filter(organization=request.organization)
+        visible_teams(request)
         .annotate(member_count=Count("memberships"))
         .order_by("name")
     )
-    return render(request, "teams/team_list.html", {"teams": teams})
+    return render(
+        request,
+        "teams/team_list.html",
+        {
+            "teams": teams,
+            "permissions": permission_map(permissions_for(request), request=request),
+        },
+    )
 
 
 @organization_required
+@permission_required("organization.manage_teams", legacy=ADMIN)
 def team_create(request: HttpRequest) -> HttpResponse:
-    require_role(request.membership, Role.ADMIN)
     if request.method == "POST":
         form = TeamForm(request.POST, organization=request.organization)
         if form.is_valid():
@@ -68,11 +59,20 @@ def team_create(request: HttpRequest) -> HttpResponse:
                 return redirect("teams:detail", pk=team.pk)
     else:
         form = TeamForm(organization=request.organization)
-    return render(request, "teams/team_form.html", {"form": form})
+    return render(
+        request,
+        "teams/team_form.html",
+        {
+            "form": form,
+            "permissions": permission_map(permissions_for(request), request=request),
+        },
+    )
 
 
 def _get_team(request: HttpRequest, pk) -> Team:
-    team = get_object_or_404(Team, pk=pk, organization=request.organization)
+    """A team the caller is admitted to, or 404 (design §8.1, §14.1)."""
+    team = get_object_or_404(visible_teams(request), pk=pk)
+    require(request, "team.view", team=team)
     return team
 
 
@@ -81,6 +81,9 @@ def team_detail(request: HttpRequest, pk) -> HttpResponse:
     from apps.access.models import Role
 
     team = _get_team(request, pk)
+    can_manage = decision(
+        request, "team.manage_members", team=team, legacy=ADMIN_OR_TEAM_MANAGER
+    )
     memberships = (
         team.memberships.select_related("user", "role")
         .filter(is_active=True)
@@ -100,9 +103,11 @@ def team_detail(request: HttpRequest, pk) -> HttpResponse:
         {
             "team": team,
             "memberships": memberships,
-            "member_form": TeamMemberForm(team=team),
-            "can_manage": can_manage_team(request, team),
+            "member_form": TeamMemberForm(team=team) if can_manage else None,
             "role_options": role_options,
+            "permissions": permission_map(
+                permissions_for(request), team=team, request=request
+            ),
         },
     )
 
@@ -111,7 +116,13 @@ def team_detail(request: HttpRequest, pk) -> HttpResponse:
 @require_POST
 def team_add_member(request: HttpRequest, pk) -> HttpResponse:
     team = _get_team(request, pk)
-    require_team_manager(request, team)
+    require(
+        request,
+        "team.manage_members",
+        team=team,
+        legacy=ADMIN_OR_TEAM_MANAGER,
+        message="Your role does not allow managing this team.",
+    )
     form = TeamMemberForm(request.POST, team=team)
     if form.is_valid():
         try:
@@ -134,7 +145,13 @@ def team_add_member(request: HttpRequest, pk) -> HttpResponse:
 @require_POST
 def team_update_member(request: HttpRequest, pk, membership_id) -> HttpResponse:
     team = _get_team(request, pk)
-    require_team_manager(request, team)
+    require(
+        request,
+        "team.manage_members",
+        team=team,
+        legacy=ADMIN_OR_TEAM_MANAGER,
+        message="Your role does not allow managing this team.",
+    )
     membership = get_object_or_404(TeamMembership, pk=membership_id, team=team)
     form = TeamMembershipRoleForm(request.POST, team=team)
     if form.is_valid():
@@ -157,8 +174,18 @@ def team_update_member(request: HttpRequest, pk, membership_id) -> HttpResponse:
 @require_POST
 def team_remove_member(request: HttpRequest, pk, membership_id) -> HttpResponse:
     team = _get_team(request, pk)
-    require_team_manager(request, team)
+    require(
+        request,
+        "team.manage_members",
+        team=team,
+        legacy=ADMIN_OR_TEAM_MANAGER,
+        message="Your role does not allow managing this team.",
+    )
     membership = get_object_or_404(TeamMembership, pk=membership_id, team=team)
-    membership.delete()
-    messages.success(request, "Team member removed.")
+    try:
+        remove_team_member(membership=membership, actor=request.user)
+    except ValidationError as exc:
+        messages.error(request, "; ".join(exc.messages))
+    else:
+        messages.success(request, "Team member removed.")
     return redirect("teams:detail", pk=team.pk)
