@@ -12,8 +12,8 @@
     </p>
   </div>
   <div class="actions">
-    <a class="btn" href="{% url 'tasks:create' %}">New task</a>
-    {% if can_manage %}
+    {% if permissions.task_create %}<a class="btn" href="{% url 'tasks:create' %}">New task</a>{% endif %}
+    {% if permissions.project_update %}
       <a class="btn" href="{% url 'projects:update' project.pk %}">Edit</a>
     {% endif %}
   </div>
@@ -48,47 +48,51 @@
 </div>
 
 <div class="grid grid-2">
-  <div class="card">
-    <h2 style="margin-top:0">Members</h2>
-    <ul class="timeline">
-      {% for item in memberships %}
-        <li class="row-between">
-          <span>{{ item.user.display_name }} <span class="small muted">{{ item.user.email }}</span></span>
-          <span class="badge">{{ item.get_role_display }}</span>
-        </li>
-      {% empty %}
-        <li class="empty">No members.</li>
-      {% endfor %}
-    </ul>
-  </div>
+  {% if permissions.project_view_members %}
+    <div class="card">
+      <h2 style="margin-top:0">Members</h2>
+      <ul class="timeline">
+        {% for item in memberships %}
+          <li class="row-between">
+            <span>{{ item.user.display_name }} <span class="small muted">{{ item.user.email }}</span></span>
+            <span class="badge">{{ item.get_role_display }}</span>
+          </li>
+        {% empty %}
+          <li class="empty">No members.</li>
+        {% endfor %}
+      </ul>
+    </div>
+  {% endif %}
 
-  {% if can_manage %}
-  <div class="card">
-    <h2 style="margin-top:0">Connected teams</h2>
-    <ul class="timeline">
-      {% for link in team_links %}
-        <li class="row-between">
-          <span>{{ link.team.name }}</span>
-          <form method="post" action="{% url 'projects:disconnect_team' project.pk link.team.pk %}" class="inline">
-            {% csrf_token %}
-            <button type="submit" class="btn btn-sm">Disconnect</button>
-          </form>
-        </li>
-      {% empty %}
-        <li class="empty">No teams connected.</li>
-      {% endfor %}
-    </ul>
-    <p class="small muted">A team with tasks on this project cannot be disconnected; move those tasks to another team first.</p>
-  </div>
+  {% if permissions.project_manage_teams %}
+    <div class="card">
+      <h2 style="margin-top:0">Connected teams</h2>
+      <ul class="timeline">
+        {% for link in team_links %}
+          <li class="row-between">
+            <span>{{ link.team.name }}</span>
+            <form method="post" action="{% url 'projects:disconnect_team' project.pk link.team.pk %}" class="inline">
+              {% csrf_token %}
+              <button type="submit" class="btn btn-sm">Disconnect</button>
+            </form>
+          </li>
+        {% empty %}
+          <li class="empty">No teams connected.</li>
+        {% endfor %}
+      </ul>
+      <p class="small muted">A team with tasks on this project cannot be disconnected; move those tasks to another team first.</p>
+    </div>
+  {% endif %}
 
-  <div class="card">
-    <h2 style="margin-top:0">Add a member</h2>
-    <form method="post" action="{% url 'projects:add_member' project.pk %}" novalidate>
-      {% csrf_token %}
-      {% include "partials/form_fields.html" with form=member_form %}
-      <button type="submit" class="btn btn-primary">Add member</button>
-    </form>
-  </div>
+  {% if permissions.project_manage_members and member_form %}
+    <div class="card">
+      <h2 style="margin-top:0">Add a member</h2>
+      <form method="post" action="{% url 'projects:add_member' project.pk %}" novalidate>
+        {% csrf_token %}
+        {% include "partials/form_fields.html" with form=member_form %}
+        <button type="submit" class="btn btn-primary">Add member</button>
+      </form>
+    </div>
   {% endif %}
 </div>
 {% endblock %}

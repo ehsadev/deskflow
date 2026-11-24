@@ -8,9 +8,17 @@ from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
+from apps.access.integration import (
+    ADMIN,
+    MEMBER,
+    decision,
+    permission_map,
+    permission_required,
+    require,
+    visible_projects,
+)
 from apps.access.services import role_instance_for_key
-from apps.organizations.permissions import organization_required, require_role
-from apps.organizations.roles import Role
+from apps.organizations.permissions import organization_required, permissions_for
 from apps.teams.models import Team
 
 from .forms import ProjectForm, ProjectMemberForm
@@ -21,7 +29,7 @@ from .services import add_project_member, disconnect_team_from_project
 @organization_required
 def project_list(request: HttpRequest) -> HttpResponse:
     projects = (
-        Project.objects.filter(organization=request.organization)
+        visible_projects(request)
         .select_related("team")
         .annotate(
             task_count=Count("tasks", distinct=True),
@@ -44,13 +52,14 @@ def project_list(request: HttpRequest) -> HttpResponse:
             "projects": projects,
             "statuses": ProjectStatus.choices,
             "selected_status": status,
+            "permissions": permission_map(permissions_for(request), request=request),
         },
     )
 
 
 @organization_required
+@permission_required("organization.manage_projects", legacy=ADMIN)
 def project_create(request: HttpRequest) -> HttpResponse:
-    require_role(request.membership, Role.ADMIN)
     if request.method == "POST":
         form = ProjectForm(request.POST, organization=request.organization)
         if form.is_valid():
@@ -73,20 +82,41 @@ def project_create(request: HttpRequest) -> HttpResponse:
             return redirect("projects:detail", pk=project.pk)
     else:
         form = ProjectForm(organization=request.organization)
-    return render(request, "projects/project_form.html", {"form": form})
+    return render(
+        request,
+        "projects/project_form.html",
+        {
+            "form": form,
+            "permissions": permission_map(permissions_for(request), request=request),
+        },
+    )
 
 
 def _get_project(request: HttpRequest, pk) -> Project:
-    return get_object_or_404(
-        Project.objects.select_related("team"), pk=pk, organization=request.organization
-    )
+    """A project the caller is admitted to, or 404 (design §8.1, §14.1).
+
+    Admission is decided by the policy queryset *before* the action permission,
+    so a caller outside the project cannot distinguish it from a missing one.
+    """
+    project = get_object_or_404(visible_projects(request).select_related("team"), pk=pk)
+    require(request, "project.view", project=project)
+    return project
 
 
 @organization_required
 def project_detail(request: HttpRequest, pk) -> HttpResponse:
     project = _get_project(request, pk)
     tasks = project.tasks.select_related("assignee").order_by("-created_at")[:25]
-    memberships = project.memberships.select_related("user").order_by("user__email")
+    # The member roster is its own permission (design §10): a project contributor
+    # does not see colleagues' addresses just because they may see the project.
+    show_members = decision(
+        request, "project.view_members", project=project, legacy=MEMBER
+    )
+    memberships = (
+        project.memberships.select_related("user").order_by("user__email")
+        if show_members
+        else project.memberships.none()
+    )
     return render(
         request,
         "projects/project_detail.html",
@@ -97,16 +127,18 @@ def project_detail(request: HttpRequest, pk) -> HttpResponse:
             "team_links": project.team_links.select_related("team").order_by(
                 "team__name"
             ),
-            "member_form": ProjectMemberForm(project=project),
-            "can_manage": request.membership.role in (Role.OWNER, Role.ADMIN),
+            "member_form": ProjectMemberForm(project=project) if show_members else None,
+            "permissions": permission_map(
+                permissions_for(request), project=project, request=request
+            ),
         },
     )
 
 
 @organization_required
 def project_update(request: HttpRequest, pk) -> HttpResponse:
-    require_role(request.membership, Role.ADMIN)
     project = _get_project(request, pk)
+    require(request, "project.update", project=project)
     if request.method == "POST":
         form = ProjectForm(
             request.POST, instance=project, organization=request.organization
@@ -116,7 +148,7 @@ def project_update(request: HttpRequest, pk) -> HttpResponse:
                 with transaction.atomic():
                     # The compatibility mirror is written by `save()`, and the
                     # project lock is the same one the task writes and the
-                    # disconnect service take (migration plan §6.10).
+                    # disconnect service take (migration plan §10.10).
                     Project.objects.select_for_update().get(pk=project.pk)
                     form.save()
             except ValidationError as exc:
@@ -129,15 +161,23 @@ def project_update(request: HttpRequest, pk) -> HttpResponse:
     else:
         form = ProjectForm(instance=project, organization=request.organization)
     return render(
-        request, "projects/project_form.html", {"form": form, "project": project}
+        request,
+        "projects/project_form.html",
+        {
+            "form": form,
+            "project": project,
+            "permissions": permission_map(
+                permissions_for(request), project=project, request=request
+            ),
+        },
     )
 
 
 @organization_required
 @require_POST
 def project_add_member(request: HttpRequest, pk) -> HttpResponse:
-    require_role(request.membership, Role.ADMIN)
     project = _get_project(request, pk)
+    require(request, "project.manage_members", project=project)
     form = ProjectMemberForm(request.POST, project=project)
     if form.is_valid():
         try:
@@ -161,15 +201,14 @@ def project_add_member(request: HttpRequest, pk) -> HttpResponse:
 def project_disconnect_team(request: HttpRequest, pk, team_id) -> HttpResponse:
     """Remove a team's participation from a project (migration plan §6.10).
 
-    The only surface for ``disconnect_team_from_project()``: organization-admin
-    only, POST plus CSRF, the team resolved inside the active organization and
-    the link resolved through this project. A team from another organization, or
-    one this project is not connected to, is a 404 rather than a hint. The
-    service refuses while a task of the project still references the team, and
-    that refusal is reported, not swallowed.
+    The project is resolved through the policy and the team inside the active
+    organization; the link is resolved through this project. A team from another
+    organization, or one this project is not connected to, is a 404 rather than a
+    hint. The service refuses while a task of the project still references the
+    team, and that refusal is reported, not swallowed.
     """
-    require_role(request.membership, Role.ADMIN)
     project = _get_project(request, pk)
+    require(request, "project.manage_teams", project=project)
     team = get_object_or_404(
         Team.objects.filter(organization=request.organization), pk=team_id
     )

@@ -7,7 +7,7 @@
     <h1>Projects</h1>
     <p class="subtitle">{{ current_organization.name }}</p>
   </div>
-  {% if current_membership.can_manage_members %}
+  {% if permissions.organization_manage_projects %}
     <a class="btn btn-primary" href="{% url 'projects:create' %}">New project</a>
   {% endif %}
 </div>
