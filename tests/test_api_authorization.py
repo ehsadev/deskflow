@@ -214,12 +214,16 @@ class ApiAuthorizationTests(TestCase):
         ).update(organization_role=role, legacy_role=None)
         self.client.force_login(self.member)
         self.assertEqual(
-            self.client.get(api("api-v1:membership-list", self.organization)).status_code,
+            self.client.get(
+                api("api-v1:membership-list", self.organization)
+            ).status_code,
             403,
         )
         self.client.force_login(self.owner)
         self.assertEqual(
-            self.client.get(api("api-v1:membership-list", self.organization)).status_code,
+            self.client.get(
+                api("api-v1:membership-list", self.organization)
+            ).status_code,
             200,
         )
 
@@ -277,7 +281,9 @@ class ApiAuthorizationTests(TestCase):
         foreign = make_task(other, foreign_project, other_owner)
         self.client.force_login(self.owner)
         self.assertEqual(
-            self.client.get(api("api-v1:task-detail", self.organization, foreign.pk)).status_code,
+            self.client.get(
+                api("api-v1:task-detail", self.organization, foreign.pk)
+            ).status_code,
             404,
         )
         self.assertFalse(

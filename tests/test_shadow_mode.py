@@ -35,7 +35,9 @@ class ShadowModeTests(TestCase):
         self.organization = make_org("Shadow", self.owner)
         add_member(self.organization, self.member)
         add_member(self.organization, self.contributor)
-        self.project = make_project(self.organization, self.owner, name="Shadow project")
+        self.project = make_project(
+            self.organization, self.owner, name="Shadow project"
+        )
         self.team = make_team(self.organization, name="Shadow team", creator=self.owner)
         connect_team(self.project, self.team)
         self.task = make_task(
@@ -97,7 +99,9 @@ class ShadowModeTests(TestCase):
         with self.settings(ACCESS_CONTROL_MODE="enforce"):
             self.client.force_login(self.member)
             self.assertEqual(
-                self.client.get(reverse("tasks:detail", args=[self.task.pk])).status_code,
+                self.client.get(
+                    reverse("tasks:detail", args=[self.task.pk])
+                ).status_code,
                 404,
             )
 

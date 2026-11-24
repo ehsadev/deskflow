@@ -73,7 +73,9 @@ class DashboardAuthorizationTests(TestCase):
 
     def test_the_organization_grant_counts_every_task(self):
         other = make_project(self.organization, self.owner, name="Second")
-        other_team = make_team(self.organization, name="Second team", creator=self.owner)
+        other_team = make_team(
+            self.organization, name="Second team", creator=self.owner
+        )
         connect_team(other, other_team)
         make_task(self.organization, other, self.owner, title="Second task")
         self.client.force_login(self.owner)

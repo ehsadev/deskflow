@@ -29,7 +29,9 @@ class ProjectHtmlAuthorizationTests(TestCase):
         add_member(self.organization, self.lead)
         add_member(self.organization, self.observer)
         self.project = make_project(self.organization, self.owner, name="The project")
-        self.team = make_team(self.organization, name="Project team", creator=self.owner)
+        self.team = make_team(
+            self.organization, name="Project team", creator=self.owner
+        )
         connect_team(self.project, self.team)
         self.task = make_task(self.organization, self.project, self.owner)
         add_project_member(self.project, self.lead, role="project_lead")
@@ -50,7 +52,11 @@ class ProjectHtmlAuthorizationTests(TestCase):
     def test_an_unadmitted_member_cannot_create_edit_or_manage(self):
         self.client.force_login(self.member)
         self.assertEqual(self.client.get(reverse("projects:create")).status_code, 403)
-        for name in ("projects:update", "projects:add_member", "projects:disconnect_team"):
+        for name in (
+            "projects:update",
+            "projects:add_member",
+            "projects:disconnect_team",
+        ):
             with self.subTest(name=name):
                 args = (
                     [self.project.pk, self.team.pk]

@@ -107,7 +107,9 @@ class ReportMissingProjectAccessTests(TestCase):
 
     def test_comment_history_also_counts(self):
         second = make_project(self.organization, self.owner, name="Commented")
-        second_team = make_team(self.organization, name="Commented team", creator=self.owner)
+        second_team = make_team(
+            self.organization, name="Commented team", creator=self.owner
+        )
         connect_team(second, second_team)
         task = make_task(self.organization, second, self.owner, title="Commented work")
         Comment.objects.create(

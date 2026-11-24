@@ -257,7 +257,9 @@ class CommentAndActivityPolicyTests(PolicyTestCase):
         # exact count matters less than that nothing is filtered out.
         visible = Activity.objects.visible_to(ctx, task=self.task)
         self.assertIn(self.activity.pk, visible.values_list("pk", flat=True))
-        self.assertEqual(visible.count(), Activity.objects.filter(task=self.task).count())
+        self.assertEqual(
+            visible.count(), Activity.objects.filter(task=self.task).count()
+        )
 
     def test_an_unadmitted_member_sees_neither(self):
         ctx = self.ctx(self.member)

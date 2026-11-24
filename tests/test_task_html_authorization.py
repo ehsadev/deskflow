@@ -75,7 +75,9 @@ class TaskHtmlAuthorizationTests(TestCase):
         ):
             with self.subTest(name=name):
                 self.assertEqual(
-                    self.client.post(reverse(name, args=[self.task.pk]), data).status_code,
+                    self.client.post(
+                        reverse(name, args=[self.task.pk]), data
+                    ).status_code,
                     404,
                 )
 
@@ -103,9 +105,7 @@ class TaskHtmlAuthorizationTests(TestCase):
         detail = self.client.get(reverse("tasks:detail", args=[self.task.pk]))
         self.assertEqual(detail.status_code, 200)
         self.assertEqual(
-            self.client.get(
-                reverse("tasks:update", args=[self.task.pk])
-            ).status_code,
+            self.client.get(reverse("tasks:update", args=[self.task.pk])).status_code,
             200,
         )
         response = self.client.post(
@@ -133,7 +133,9 @@ class TaskHtmlAuthorizationTests(TestCase):
         ):
             with self.subTest(name=name):
                 self.assertEqual(
-                    self.client.post(reverse(name, args=[self.task.pk]), data).status_code,
+                    self.client.post(
+                        reverse(name, args=[self.task.pk]), data
+                    ).status_code,
                     403,
                 )
 
@@ -144,7 +146,9 @@ class TaskHtmlAuthorizationTests(TestCase):
         foreign_task = make_task(other, foreign_project, other_owner)
         self.client.force_login(self.owner)
         self.assertEqual(
-            self.client.get(reverse("tasks:detail", args=[foreign_task.pk])).status_code,
+            self.client.get(
+                reverse("tasks:detail", args=[foreign_task.pk])
+            ).status_code,
             404,
         )
 
@@ -171,9 +175,7 @@ class TaskHtmlAuthorizationTests(TestCase):
 
     def test_the_task_list_never_shows_another_projects_task(self):
         other_project = make_project(self.organization, self.owner, name="Other")
-        other_team = make_team(
-            self.organization, name="Other team", creator=self.owner
-        )
+        other_team = make_team(self.organization, name="Other team", creator=self.owner)
         connect_team(other_project, other_team)
         other_task = make_task(
             self.organization, other_project, self.owner, title="Other work"

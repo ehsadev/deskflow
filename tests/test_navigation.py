@@ -59,7 +59,14 @@ class NavigationTests(TestCase):
     def test_the_administrator_sees_every_link(self):
         self.client.force_login(self.owner)
         navigation = self.client.get(reverse("dashboard:index")).context["navigation"]
-        for key in ("dashboard", "tasks", "tickets", "projects", "teams", "organization"):
+        for key in (
+            "dashboard",
+            "tasks",
+            "tickets",
+            "projects",
+            "teams",
+            "organization",
+        ):
             self.assertTrue(navigation[key], key)
 
     def test_hidden_navigation_is_not_the_boundary(self):
@@ -72,7 +79,9 @@ class NavigationTests(TestCase):
             404,
         )
         self.assertEqual(
-            self.client.get(reverse("projects:detail", args=[self.project.pk])).status_code,
+            self.client.get(
+                reverse("projects:detail", args=[self.project.pk])
+            ).status_code,
             404,
         )
         self.assertEqual(
@@ -83,6 +92,15 @@ class NavigationTests(TestCase):
     def test_legacy_mode_keeps_the_existing_layout(self):
         with self.settings(ACCESS_CONTROL_MODE="legacy"):
             self.client.force_login(self.member)
-            navigation = self.client.get(reverse("dashboard:index")).context["navigation"]
-            for key in ("dashboard", "tasks", "tickets", "projects", "teams", "organization"):
+            navigation = self.client.get(reverse("dashboard:index")).context[
+                "navigation"
+            ]
+            for key in (
+                "dashboard",
+                "tasks",
+                "tickets",
+                "projects",
+                "teams",
+                "organization",
+            ):
                 self.assertTrue(navigation[key], key)
