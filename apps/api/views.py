@@ -17,14 +17,23 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.access.integration import (
+    ADMIN,
+    MEMBER,
+    require,
+    visible_comments,
+    visible_projects,
+    visible_tasks,
+    visible_teams,
+)
+from apps.access.mode import ENFORCE, access_control_mode
+from apps.access.policies import users_admitted_to_project
 from apps.access.services import role_instance_for_key
 from apps.accounts.models import User
 from apps.activity.services import add_comment
 from apps.notifications.models import Notification
 from apps.organizations.models import Membership, Organization
-from apps.projects.models import Project
 from apps.projects.services import add_project_member
-from apps.tasks.models import Task
 from apps.tasks.services import (
     assign_task,
     change_task_status,
@@ -32,7 +41,6 @@ from apps.tasks.services import (
     update_task,
 )
 from apps.tasks.transitions import allowed_targets as task_allowed_targets
-from apps.teams.models import Team
 from apps.tickets.models import Ticket
 from apps.tickets.services import (
     change_ticket_status,
@@ -41,7 +49,7 @@ from apps.tickets.services import (
 )
 from apps.tickets.transitions import allowed_targets as ticket_allowed_targets
 
-from .permissions import IsOrganizationAdmin, IsOrganizationMember, IsRecipient
+from .permissions import HasPermission, IsOrganizationMember, IsRecipient
 from .serializers import (
     CommentSerializer,
     MembershipSerializer,
@@ -56,6 +64,10 @@ from .serializers import (
 
 class OrganizationScopedViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsOrganizationMember]
+
+    def django_request(self):
+        """The underlying Django request the one gate reads."""
+        return getattr(self.request, "_request", self.request)
 
     def get_organization(self) -> Organization:
         if not hasattr(self, "_organization"):
@@ -92,6 +104,15 @@ class MembershipViewSet(OrganizationScopedViewSet):
     serializer_class = MembershipSerializer
     http_method_names = ["get", "head", "options"]
 
+    def get_permissions(self):
+        # The roster is its own permission code (design \u00a710), not a
+        # consequence of being an organization member.
+        return [
+            IsAuthenticated(),
+            IsOrganizationMember(),
+            HasPermission("organization.view_members", legacy=MEMBER),
+        ]
+
     def get_queryset(self):
         return (
             Membership.objects.filter(organization=self.get_organization())
@@ -105,15 +126,39 @@ class TeamViewSet(OrganizationScopedViewSet):
 
     def get_queryset(self):
         return (
-            Team.objects.filter(organization=self.get_organization())
+            visible_teams(self.django_request())
             .annotate(member_count=Count("memberships"))
             .order_by("name")
         )
 
     def get_permissions(self):
-        if self.request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            return [IsAuthenticated(), IsOrganizationAdmin()]
+        if self.request.method == "POST":
+            return [
+                IsAuthenticated(),
+                IsOrganizationMember(),
+                HasPermission("organization.manage_teams", legacy=ADMIN),
+            ]
         return [IsAuthenticated(), IsOrganizationMember()]
+
+    def update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        require(
+            self.django_request(),
+            "team.update",
+            team=instance,
+            legacy=ADMIN,
+        )
+        return super().update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        require(
+            self.django_request(),
+            "team.delete",
+            team=instance,
+            legacy=ADMIN,
+        )
+        return super().destroy(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         serializer.save(
@@ -125,18 +170,33 @@ class ProjectViewSet(OrganizationScopedViewSet):
     serializer_class = ProjectSerializer
 
     def get_queryset(self):
-        qs = Project.objects.filter(
-            organization=self.get_organization()
-        ).select_related("team")
+        qs = visible_projects(self.django_request()).select_related("team")
         status_filter = self.request.query_params.get("status")
         if status_filter:
             qs = qs.filter(status=status_filter)
         return qs.order_by("name")
 
     def get_permissions(self):
-        if self.request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            return [IsAuthenticated(), IsOrganizationAdmin()]
+        if self.request.method == "POST":
+            return [
+                IsAuthenticated(),
+                IsOrganizationMember(),
+                HasPermission("organization.manage_projects", legacy=ADMIN),
+            ]
+        if self.request.method == "DELETE":
+            # There is no project.delete code in the catalog: removing a project
+            # stays an organization-management capability.
+            return [
+                IsAuthenticated(),
+                IsOrganizationMember(),
+                HasPermission("organization.manage_projects", legacy=ADMIN),
+            ]
         return [IsAuthenticated(), IsOrganizationMember()]
+
+    def update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        require(self.django_request(), "project.update", project=instance, legacy=ADMIN)
+        return super().update(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         # The project and its lead membership are one unit: a failure while
@@ -162,7 +222,7 @@ class TaskViewSet(OrganizationScopedViewSet):
 
     def get_queryset(self):
         qs = (
-            Task.objects.filter(organization=self.get_organization())
+            visible_tasks(self.django_request())
             .select_related("project", "team", "assignee")
             .order_by("-created_at")
         )
@@ -181,6 +241,7 @@ class TaskViewSet(OrganizationScopedViewSet):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        require(self.django_request(), "task.create", project=data["project"])
         task = create_task(
             organization=self.get_organization(),
             project=data["project"],
@@ -198,6 +259,12 @@ class TaskViewSet(OrganizationScopedViewSet):
         """Route PATCH through the same service the HTML edit form uses."""
         partial = kwargs.pop("partial", False)
         instance = self.get_object()
+        require(
+            self.django_request(),
+            "task.update",
+            project=instance.project,
+            obj=instance,
+        )
         serializer = self.get_serializer(instance, data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
         try:
@@ -215,6 +282,12 @@ class TaskViewSet(OrganizationScopedViewSet):
     def comments(self, request, org_slug: str, pk: str | None = None):
         task = self.get_object()
         if request.method == "POST":
+            require(
+                self.django_request(),
+                "comment.create",
+                project=task.project,
+                obj=task,
+            )
             serializer = CommentSerializer(data=request.data)
             serializer.is_valid(raise_exception=True)
             try:
@@ -230,12 +303,20 @@ class TaskViewSet(OrganizationScopedViewSet):
             return Response(
                 CommentSerializer(comment).data, status=status.HTTP_201_CREATED
             )
-        queryset = task.comments.select_related("author").order_by("created_at")
+        queryset = visible_comments(self.django_request(), task=task).select_related(
+            "author"
+        )
         return Response(CommentSerializer(queryset, many=True).data)
 
     @action(detail=True, methods=["post"], url_path="transition")
     def transition(self, request, org_slug: str, pk: str | None = None):
         task = self.get_object()
+        require(
+            self.django_request(),
+            "task.change_status",
+            project=task.project,
+            obj=task,
+        )
         new_status = request.data.get("status")
         if new_status not in task_allowed_targets(task.status) + [task.status]:
             return Response(
@@ -252,6 +333,12 @@ class TaskViewSet(OrganizationScopedViewSet):
     @action(detail=True, methods=["post"], url_path="assign")
     def assign(self, request, org_slug: str, pk: str | None = None):
         task = self.get_object()
+        require(
+            self.django_request(),
+            "task.assign",
+            project=task.project,
+            obj=task,
+        )
         assignee_id = request.data.get("assignee_id")
         assignee = None
         if assignee_id is not None:
@@ -266,6 +353,11 @@ class TaskViewSet(OrganizationScopedViewSet):
                 people = people.filter(
                     team_memberships__team_id=task.team_id,
                     team_memberships__is_active=True,
+                )
+            if access_control_mode() == ENFORCE:
+                # The assignee must be able to open the task they are given.
+                people = people.filter(
+                    pk__in=users_admitted_to_project(task.project).values("pk")
                 )
             assignee = get_object_or_404(people.distinct(), pk=assignee_id)
         task = assign_task(task=task, assignee=assignee, actor=request.user)
