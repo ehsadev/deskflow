@@ -22,7 +22,7 @@ import json
 
 from django.core.management.base import BaseCommand, CommandError
 
-from apps.access.models import RolePermission
+from apps.access.services import permission_codes_for_role, usable_role
 from apps.activity.models import Comment
 from apps.organizations.models import Membership, MembershipType, Organization
 from apps.projects.models import ProjectMembership
@@ -58,11 +58,22 @@ class Command(BaseCommand):
         if not organization.is_active:
             raise CommandError(f"Organization {slug!r} is inactive.")
 
-        grant_role_ids = set(
-            RolePermission.objects.filter(
-                permission_id=ACCESS_ALL_PROJECTS
-            ).values_list("role_id", flat=True)
-        )
+        # A RolePermission row is not a grant on its own: the resolver admits
+        # through a *usable* organization role, so the worklist asks the same
+        # read-time predicate instead of trusting the link. A deactivated,
+        # foreign, wrong-scope or global-template role therefore suppresses
+        # nothing here either. ``usable_role`` never raises, and like the rest
+        # of this command it never writes.
+        grant_cache: dict[object, bool] = {}
+
+        def role_admits_everything(role) -> bool:
+            if role is None or role.pk is None:
+                return False
+            if role.pk not in grant_cache:
+                grant_cache[role.pk] = usable_role(
+                    role, organization=organization, scope_type="organization"
+                ) and ACCESS_ALL_PROJECTS in permission_codes_for_role(role)
+            return grant_cache[role.pk]
 
         admitted: dict[object, set] = {}
         for user_id, project_id in ProjectMembership.objects.filter(
@@ -106,7 +117,7 @@ class Command(BaseCommand):
             if membership is None:
                 # Not an active internal member: nothing to provision.
                 continue
-            if membership.organization_role_id in grant_role_ids:
+            if role_admits_everything(membership.organization_role):
                 # The organization-wide grant already admits them.
                 continue
             if project_id in admitted.get(user_id, set()):

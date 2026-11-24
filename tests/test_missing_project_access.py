@@ -161,3 +161,128 @@ class ReportMissingProjectAccessTests(TestCase):
                 self.organization.slug,
                 stdout=io.StringIO(),
             )
+
+
+class ReportMissingProjectAccessRoleValidityTests(TestCase):
+    """A ``RolePermission`` link alone never suppresses a finding.
+
+    The worklist answers the same question as the resolver's
+    ``organization.access_all_projects`` arm, so it delegates to
+    ``usable_role()``: the role must also be tenant-owned, organization-scoped,
+    active and a real instance rather than a global template.
+    """
+
+    def setUp(self):
+        self.owner = make_user("diag-role-owner@example.com")
+        self.member = make_user("diag-role-member@example.com")
+        self.organization = make_org("Diagnostic roles", self.owner)
+        add_member(self.organization, self.member)
+        self.project = make_project(self.organization, self.owner, name="Role work")
+        self.team = make_team(self.organization, name="Role team", creator=self.owner)
+        connect_team(self.project, self.team)
+        task = make_task(
+            self.organization, self.project, self.owner, title="Assigned work"
+        )
+        task.assignee = self.member
+        task.save(update_fields=["assignee"])
+
+    def assign(self, role):
+        Membership.objects.filter(
+            organization=self.organization, user=self.member
+        ).update(organization_role=role, legacy_role=None)
+
+    def granting_role(self, **overrides):
+        values = {
+            "organization": self.organization,
+            "key": "all_projects_custom",
+            "name": "All projects",
+            "scope_type": "organization",
+            "is_system": False,
+        }
+        values.update(overrides)
+        role = Role.objects.create(**values)
+        RolePermission.objects.create(
+            role=role, permission_id="organization.access_all_projects"
+        )
+        return role
+
+    def assert_reported(self):
+        self.assertIn(f"user_id={self.member.pk}", run(self.organization))
+
+    def test_an_active_tenant_owned_role_is_respected(self):
+        self.assign(self.granting_role())
+        self.assertNotIn(f"user_id={self.member.pk}", run(self.organization))
+
+    def test_an_inactive_role_does_not_suppress_the_finding(self):
+        role = self.granting_role()
+        self.assign(role)
+        Role.objects.filter(pk=role.pk).update(is_active=False)
+        self.assert_reported()
+
+    def test_a_role_from_another_organization_is_not_accepted(self):
+        other_owner = make_user("diag-role-other@example.com")
+        other = make_org("Diagnostic other", other_owner)
+        self.assign(self.granting_role(organization=other))
+        self.assert_reported()
+
+    def test_a_global_role_template_is_not_accepted(self):
+        self.assign(
+            self.granting_role(
+                organization=None,
+                is_system=True,
+                key="global_all_projects",
+            )
+        )
+        self.assert_reported()
+
+    def test_a_wrong_scope_role_is_not_accepted(self):
+        role = Role.objects.create(
+            organization=self.organization,
+            key="project_all_projects",
+            name="Project all projects",
+            scope_type="project",
+            is_system=False,
+        )
+        # ``RolePermission.clean()`` refuses this reach (an organization-scoped
+        # permission on a project-scoped role); ``bulk_create`` is how such an
+        # invalid row could exist, and the diagnostic must survive it read-only.
+        RolePermission.objects.bulk_create(
+            [
+                RolePermission(
+                    role=role, permission_id="organization.access_all_projects"
+                )
+            ]
+        )
+        self.assign(role)
+        self.assert_reported()
+
+    def test_invalid_role_assignments_are_not_repaired(self):
+        role = self.granting_role()
+        self.assign(role)
+        Role.objects.filter(pk=role.pk).update(is_active=False)
+        before = (
+            counts(),
+            Role.objects.count(),
+            RolePermission.objects.count(),
+            Membership.objects.get(
+                organization=self.organization, user=self.member
+            ).organization_role_id,
+        )
+
+        run(self.organization)
+
+        membership = Membership.objects.get(
+            organization=self.organization, user=self.member
+        )
+        self.assertEqual(
+            (
+                counts(),
+                Role.objects.count(),
+                RolePermission.objects.count(),
+                membership.organization_role_id,
+            ),
+            before,
+        )
+        self.assertTrue(membership.is_active)
+        role.refresh_from_db()
+        self.assertFalse(role.is_active)
