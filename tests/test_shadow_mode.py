@@ -7,12 +7,15 @@ is exercised here through a settings override in the test, never operationally.
 
 from __future__ import annotations
 
+from django.conf import settings
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from apps.access.integration import decision
 from apps.organizations.models import Membership
+from apps.organizations.rollout import external_membership_enabled
 from apps.projects.models import ProjectMembership
+from apps.teams.models import TeamMembership
 
 from .factories import (
     add_member,
@@ -86,6 +89,51 @@ class ShadowModeTests(TestCase):
                 project=self.project, user=self.member
             ).exists()
         )
+
+    def test_shadow_never_creates_a_team_membership(self):
+        self.client.force_login(self.member)
+        before = (
+            Membership.objects.count(),
+            ProjectMembership.objects.count(),
+            TeamMembership.objects.count(),
+        )
+        with self.assertLogs("apps.access.shadow", level="WARNING"):
+            response = self.client.get(reverse("teams:detail", args=[self.team.pk]))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            (
+                Membership.objects.count(),
+                ProjectMembership.objects.count(),
+                TeamMembership.objects.count(),
+            ),
+            before,
+        )
+        self.assertFalse(
+            TeamMembership.objects.filter(team=self.team, user=self.member).exists()
+        )
+
+    def test_shadow_keeps_a_legacy_denial_denied(self):
+        membership = Membership.objects.get(
+            organization=self.organization, user=self.member
+        )
+        request = type(
+            "Request",
+            (),
+            {
+                "user": self.member,
+                "organization": self.organization,
+                "membership": membership,
+            },
+        )()
+        with self.assertLogs("apps.access.shadow", level="WARNING") as logs:
+            allowed = decision(request, "organization.manage_members", legacy="admin")
+        self.assertFalse(allowed)
+        self.assertIn("legacy=deny", logs.output[0])
+        self.assertIn("classification=expected", logs.output[0])
+
+    def test_external_membership_rollout_stays_disabled(self):
+        self.assertEqual(settings.EXTERNAL_MEMBERSHIP_ROLLOUT, "disabled")
+        self.assertFalse(external_membership_enabled())
 
     def test_an_invalid_mode_falls_back_to_legacy(self):
         with self.settings(ACCESS_CONTROL_MODE="enforced-ish"):

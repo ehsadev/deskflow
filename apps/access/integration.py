@@ -43,6 +43,7 @@ existence use the policy queryset and raise ``Http404`` before asking this gate.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from functools import wraps
 from typing import Any, Final
@@ -73,6 +74,19 @@ OWNER: Final = "owner"
 _LEGACY_RULES: Final[frozenset[str]] = frozenset(
     {MEMBER, ADMIN, ADMIN_OR_TEAM_MANAGER, OWNER}
 )
+
+#: A safe workflow identifier: the resolved view name (``tasks:detail``,
+#: ``api:project-list``). Application-controlled, never request content.
+_WORKFLOW_RE: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")
+
+
+def _workflow(request: Any) -> str:
+    """The matched view name, or ``-`` when the request has no router match."""
+    match = getattr(request, "resolver_match", None)
+    name = getattr(match, "view_name", None)
+    if not isinstance(name, str) or not _WORKFLOW_RE.fullmatch(name):
+        return "-"
+    return name
 
 
 def _legacy_membership(request: Any):
@@ -182,16 +196,36 @@ def record_shadow_denial(
 ) -> None:
     """Log one safe Shadow Mode record for a denial the new policy makes.
 
-    The record carries identifiers and the permission code only. It never
-    contains a task title, a comment body, an email, a token, a role name or any
-    other object content (design §8.8, migration plan §8.1). Nothing is written
-    to the database and nothing changes the response.
+    The record carries identifiers, the permission code and the §8.8 denial
+    class only. It never contains a task title, a comment body, an email, a token,
+    a role name or any other object content (design §8.8, migration plan §8.1).
+    Nothing is written to the database and nothing changes the response.
+
+    The class is advisory evidence, not a second decision: classification is
+    read-only and any failure is recorded as ``unclassified`` so a denial that
+    could not be explained stays visible instead of being dropped.
     """
+    classification = "unclassified"
+    try:
+        from .observation import classify_denial
+
+        classification = classify_denial(
+            request,
+            code,
+            legacy_allowed=legacy_allowed,
+            project=project,
+            team=team,
+            obj=obj,
+        )
+    except Exception:  # pragma: no cover - classify_denial never raises
+        classification = "unclassified"
+
     user = getattr(request, "user", None)
     organization = getattr(request, "organization", None)
     logger.warning(
         "authorization_shadow code=%s legacy=%s new=%s user_id=%s "
-        "organization_id=%s object_id=%s legacy_rule=%s",
+        "organization_id=%s object_id=%s legacy_rule=%s workflow=%s "
+        "classification=%s",
         code,
         "allow" if legacy_allowed else "deny",
         "allow" if resolved else "deny",
@@ -199,6 +233,8 @@ def record_shadow_denial(
         _object_id(organization),
         _object_id(obj, project, team),
         legacy_rule,
+        _workflow(request),
+        classification,
     )
 
 
