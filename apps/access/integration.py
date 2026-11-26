@@ -43,7 +43,6 @@ existence use the policy queryset and raise ``Http404`` before asking this gate.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Callable
 from functools import wraps
 from typing import Any, Final
@@ -75,18 +74,12 @@ _LEGACY_RULES: Final[frozenset[str]] = frozenset(
     {MEMBER, ADMIN, ADMIN_OR_TEAM_MANAGER, OWNER}
 )
 
-#: A safe workflow identifier: the resolved view name (``tasks:detail``,
-#: ``api:project-list``). Application-controlled, never request content.
-_WORKFLOW_RE: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")
-
 
 def _workflow(request: Any) -> str:
     """The matched view name, or ``-`` when the request has no router match."""
-    match = getattr(request, "resolver_match", None)
-    name = getattr(match, "view_name", None)
-    if not isinstance(name, str) or not _WORKFLOW_RE.fullmatch(name):
-        return "-"
-    return name
+    from .observation import workflow_name
+
+    return workflow_name(request)
 
 
 def _legacy_membership(request: Any):
@@ -262,6 +255,13 @@ def decision(
     resolved = new_decision(request, code, project=project, team=team, obj=obj)
     if mode == ENFORCE:
         return resolved
+    if project is not None or team is not None:
+        # A project- or team-scoped question is where the actor's assignment role
+        # is exercised, so the §8.8 coverage record is written from here. It is
+        # categorical, deduplicated and read-only; the response is unaffected.
+        from .observation import record_shadow_coverage
+
+        record_shadow_coverage(request, project=project, team=team)
     legacy_allowed = legacy_decision(request, legacy, team=team)
     if record_denial and not resolved:
         record_shadow_denial(

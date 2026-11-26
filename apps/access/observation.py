@@ -7,41 +7,57 @@ authorization rule of its own:
   the same predicates the gate used (:func:`permissions_for`, ``admitted``,
   ``project_perms``, ``team_perms``). The effective decision stays the gate's;
   nothing here can grant, deny, repair or write.
-* :func:`parse_record` and :func:`build_evidence` turn the safe
-  ``authorization_shadow`` log lines into one reviewable evidence record per
-  organization, and :func:`evidence_problems` says whether that record meets
-  §8.8. An incomplete or unreviewed record is never "rollout ready".
+* :func:`record_shadow_coverage` writes one safe categorical line when a request
+  in ``shadow`` mode exercises a workflow, so role and workflow coverage is
+  *observed* rather than declared by an operator.
+* :func:`parse_record`, :func:`parse_coverage` and :func:`build_evidence` turn
+  the safe ``authorization_shadow`` log lines into one reviewable evidence record
+  for one verified organization, and :func:`evidence_problems` says whether that
+  record meets §8.8. An incomplete, unattributed or unapproved record is never
+  "rollout ready".
 
 The classification is deliberately conservative: a denial is called expected
 only when the new model itself explains it. Anything a reviewer would have to
-interpret stays visible — either as a named class or as ``unclassified``,
-which blocks enforcement.
+interpret stays visible — either as a named class or as ``unclassified``, which
+blocks enforcement. An absent admission is separated from a membership row that
+exists but was revoked or deactivated, because only the first is an unintended
+access gap.
 
-Evidence has three explicit stages, so a generated skeleton can never be
-mistaken for reviewed evidence:
+Evidence has four explicit stages, so a generated skeleton cannot be mistaken for
+reviewed evidence:
 
 ``template``
     A blank skeleton with the mandatory fields and the problems that are still
     open. It proves nothing and is never rollout-ready.
 ``populated``
     A record built from actual captured observations, not yet reviewed.
+``reviewed``
+    The same record with a reviewer and review date. Still not approved.
 ``approved``
-    The same record, explicitly marked reviewed by the named release owner.
-    Only this stage can become rollout-ready, and only when every other §8.8
-    condition holds.
+    A record carrying a release-owner approval that verifies against an explicit
+    trust source. Only this stage can become rollout-ready, and only when every
+    other §8.8 condition holds.
+
+This project has no configured release-owner identity or signing trust anchor
+(see :mod:`apps.access.approval`). Approval is therefore unverifiable here and
+:func:`evidence_problems` reports that as an explicit blocker instead of
+accepting a self-declared reviewer string.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any, Final
 
+from .approval import NO_TRUST_SOURCE, verify_approval
 from .catalog import INTERNAL_ONLY_PERMISSIONS, PERMISSIONS
 
-logger = logging.getLogger("apps.access.observation")
+logger = logging.getLogger("apps.access.shadow")
 
 EXPECTED: Final = "expected"
 MISSING_INTENDED_MEMBERSHIP: Final = "missing_intended_membership"
@@ -58,11 +74,12 @@ CLASSIFICATIONS: Final[tuple[str, ...]] = (
     UNCLASSIFIED,
 )
 
-#: The three evidence stages. Only ``approved`` can be rollout-ready.
+#: The four evidence stages. Only ``approved`` can be rollout-ready.
 TEMPLATE: Final = "template"
 POPULATED: Final = "populated"
+REVIEWED: Final = "reviewed"
 APPROVED: Final = "approved"
-RECORD_STATUSES: Final[tuple[str, ...]] = (TEMPLATE, POPULATED, APPROVED)
+RECORD_STATUSES: Final[tuple[str, ...]] = (TEMPLATE, POPULATED, REVIEWED, APPROVED)
 
 #: The role categories §8.8 requires the observation to cover.
 REQUIRED_ROLE_CATEGORIES: Final[tuple[str, ...]] = (
@@ -75,21 +92,38 @@ REQUIRED_ROLE_CATEGORIES: Final[tuple[str, ...]] = (
     "external",
 )
 
+#: A role that is observed but is outside the required set. It never satisfies a
+#: required category; it is recorded so the reviewer can see what was exercised.
+OTHER_ROLE_CATEGORY: Final = "other"
+
+#: Every role category a coverage record may carry.
+ROLE_CATEGORIES: Final[frozenset[str]] = frozenset(REQUIRED_ROLE_CATEGORIES) | {
+    OTHER_ROLE_CATEGORY
+}
+
 #: The workflow categories §8.8 requires the observation to exercise.
+HTML_VIEWS: Final = "html_views"
+API_ENDPOINTS: Final = "api_endpoints"
+DETAIL_ACCESS: Final = "detail_access"
+LISTS: Final = "lists"
+SEARCH: Final = "search"
+DASHBOARDS: Final = "dashboards"
+
 REQUIRED_WORKFLOWS: Final[tuple[str, ...]] = (
-    "html_views",
-    "api_endpoints",
-    "detail_access",
-    "lists",
-    "search",
-    "dashboards",
+    HTML_VIEWS,
+    API_ENDPOINTS,
+    DETAIL_ACCESS,
+    LISTS,
+    SEARCH,
+    DASHBOARDS,
 )
 
 RECORD_PREFIX: Final = "authorization_shadow"
+COVERAGE_PREFIX: Final = "authorization_shadow_coverage"
 
-#: Every field a shadow log line may carry. Anything else is refused rather than
-#: ignored, so a record that somebody extended with object content cannot reach
-#: the evidence file.
+#: Every field a shadow denial line may carry. Anything else is refused rather
+#: than ignored, so a record that somebody extended with object content cannot
+#: reach the evidence file.
 RECORD_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "code",
@@ -104,9 +138,15 @@ RECORD_FIELDS: Final[frozenset[str]] = frozenset(
     }
 )
 
+#: Every field a coverage line may carry: categorical metadata only.
+COVERAGE_FIELDS: Final[frozenset[str]] = frozenset(
+    {"organization_id", "role_category", "workflow_category", "workflow"}
+)
+
 #: The operational fields an evidence record must carry (§8.8).
 REQUIRED_EVIDENCE_FIELDS: Final[tuple[str, ...]] = (
     "organization",
+    "organization_id",
     "environment",
     "deployed_commit",
     "observation_start",
@@ -114,6 +154,7 @@ REQUIRED_EVIDENCE_FIELDS: Final[tuple[str, ...]] = (
     "role_categories",
     "workflow_categories",
     "workflows_observed",
+    "coverage_observations",
     "denial_counts",
     "denials_observed",
     "safe_denial_codes",
@@ -130,12 +171,22 @@ REQUIRED_EVIDENCE_FIELDS: Final[tuple[str, ...]] = (
 
 #: Everything an evidence record may contain, including the derived fields.
 EVIDENCE_FIELDS: Final[frozenset[str]] = frozenset(
-    set(REQUIRED_EVIDENCE_FIELDS) | {"organization_id", "rollout_ready", "problems"}
+    set(REQUIRED_EVIDENCE_FIELDS) | {"approval", "rollout_ready", "problems"}
+)
+
+#: The fields excluded from an approval digest: the stage and the derived
+#: verdict, which change when a record is approved, are not content.
+DIGEST_EXCLUDED: Final[frozenset[str]] = frozenset(
+    {"approval", "rollout_ready", "problems", "record_status"}
 )
 
 _COMMIT_RE: Final = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _CODE_RE: Final = re.compile(r"^[a-z][a-z0-9_.]{0,63}$")
 _ID_RE: Final = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_UUID_RE: Final = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 _RULE_RE: Final = re.compile(r"^[a-z_]{1,32}$")
 _WORKFLOW_RE: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")
 
@@ -143,18 +194,40 @@ _SCOPE_BY_CODE: Final[dict[str, str]] = {
     code: scope_type for code, _description, _category, scope_type in PERMISSIONS
 }
 
-#: Fields whose absence makes an evidence record merely a template.
-_TEXT_EVIDENCE_FIELDS: Final[tuple[str, ...]] = (
-    "organization",
-    "environment",
-    "deployed_commit",
-    "observation_start",
-    "observation_end",
-    "reviewer",
-    "review_date",
-    "access_control_mode",
-    "record_status",
+#: The seeded role keys that satisfy a §8.8 role category.
+_ROLE_CATEGORY_BY_KEY: Final[dict[str, str]] = {
+    "owner": "owner",
+    "admin": "admin",
+    "member": "member",
+    "project_lead": "project_lead",
+    "project_contributor": "project_contributor",
+    "observer": "observer",
+}
+
+#: View-name suffixes that open or change an existing object.
+_OBJECT_SUFFIXES: Final[tuple[str, ...]] = (
+    ":detail",
+    ":update",
+    ":change_status",
+    ":assign",
+    ":comment",
+    ":set_team",
+    ":disconnect_team",
+    ":add_member",
+    ":remove_member",
+    ":update_member",
+    ":open",
+    ":read",
+    ":test",
 )
+
+# Volume control only: coverage is written once per distinct tuple per process.
+# Nothing here is a permission cache; the set never decides an authorization.
+_COVERAGE_LIMIT: Final = 1024
+_COVERAGE_SEEN: set[tuple[str, str, str, str]] = set()
+_SCOPE_SEEN: set[tuple[str, str, str, str]] = set()
+
+# --- Classification -----------------------------------------------------------
 
 
 def classify_denial(
@@ -175,17 +248,22 @@ def classify_denial(
     * no usable context (missing, stale or revoked session/membership) →
       ``invalid_stale_or_revoked_membership_or_session``;
     * a project or team the actor is not admitted to →
-      ``missing_intended_membership``, the class an administrator resolves with
-      an explicit grant;
+      ``missing_intended_membership`` when no assignment row exists at all, and
+      ``invalid_stale_or_revoked_membership_or_session`` when the row exists but
+      is inactive (a revocation, not an access gap an administrator should
+      "fix" by adding a second row);
+    * an external membership asking for a team or an internal-only code →
+      ``expected``, because the model intends that denial;
     * the code is absent from the actor's effective permission set →
       ``expected`` (the role never held it);
-    * the resolver denied something its own inputs grant, or the call site passed
-      a scope object/``obj`` that does not belong to it →
+    * the resolver denied something its own inputs grant, a scope object from
+      another tenant, or a mismatched scope argument →
       ``resolver_or_integration_defect``.
 
     Never raises: any unexpected failure is ``unclassified``, which blocks
     enforcement rather than being mistaken for an expected denial. Nothing is
-    classified as expected merely because the answer is unclear.
+    classified as expected merely because the answer is unclear, and nothing is
+    repaired or created.
     """
     try:
         return _classify_denial(
@@ -224,13 +302,12 @@ def _classify_denial(
     if ctx is None:
         return INVALID_MEMBERSHIP_OR_SESSION
 
+    external = ctx.membership.membership_type == "external"
+
     if obj is not None and getattr(obj, "organization_id", None) != ctx.organization.pk:
         return RESOLVER_OR_INTEGRATION_DEFECT
 
-    if (
-        ctx.membership.membership_type == "external"
-        and code in INTERNAL_ONLY_PERMISSIONS
-    ):
+    if external and code in INTERNAL_ONLY_PERMISSIONS:
         return EXPECTED
 
     try:
@@ -242,24 +319,36 @@ def _classify_denial(
         return RESOLVER_OR_INTEGRATION_DEFECT
 
     if scope == "project":
+        if team is not None:
+            return RESOLVER_OR_INTEGRATION_DEFECT
         if (
             project is None
             or getattr(project, "pk", None) is None
             or project.organization_id != ctx.organization.pk
         ):
             return RESOLVER_OR_INTEGRATION_DEFECT
+        if obj is not None and getattr(obj, "project_id", None) != project.pk:
+            return RESOLVER_OR_INTEGRATION_DEFECT
         if not admitted(ctx, project):
-            return MISSING_INTENDED_MEMBERSHIP
+            return _admission_class(ctx, project=project)
         perms = ctx.org_perms | project_perms(ctx, project)
     elif scope == "team":
+        if project is not None:
+            return RESOLVER_OR_INTEGRATION_DEFECT
         if (
             team is None
             or getattr(team, "pk", None) is None
             or team.organization_id != ctx.organization.pk
         ):
             return RESOLVER_OR_INTEGRATION_DEFECT
+        if obj is not None and getattr(obj, "team_id", None) != team.pk:
+            return RESOLVER_OR_INTEGRATION_DEFECT
+        if external:
+            # The model intends that an external membership never reaches a
+            # team, so this is not an access gap or a revoked assignment.
+            return EXPECTED
         if not admitted(ctx, team):
-            return MISSING_INTENDED_MEMBERSHIP
+            return _admission_class(ctx, team=team)
         perms = ctx.org_perms | team_perms(ctx, team)
     elif scope == "organization":
         if project is not None or team is not None:
@@ -271,10 +360,237 @@ def _classify_denial(
     return RESOLVER_OR_INTEGRATION_DEFECT if code in perms else EXPECTED
 
 
-def parse_record(line: str) -> dict[str, str] | None:
-    """Parse one ``authorization_shadow`` log line, or return ``None``.
+def _admission_class(ctx: Any, *, project: Any = None, team: Any = None) -> str:
+    """Explain a failed admission from the assignment rows, read-only.
 
-    ``None`` means the line is not a shadow record and is skipped. A line that
+    ``absent`` is the class an administrator resolves with a deliberate grant;
+    ``revoked`` means the row exists and is inactive, so the state is the problem,
+    not a missing grant. An active row that still fails admission is a resolver
+    inconsistency, never a user outcome.
+    """
+    state = _admission_state(ctx, project=project, team=team)
+    if state == "active":
+        return RESOLVER_OR_INTEGRATION_DEFECT
+    if state == "revoked":
+        return INVALID_MEMBERSHIP_OR_SESSION
+    return MISSING_INTENDED_MEMBERSHIP
+
+
+def _admission_state(ctx: Any, *, project: Any = None, team: Any = None) -> str:
+    """``absent``, ``revoked`` or ``active`` for the actor's assignment rows."""
+    if project is not None:
+        from apps.projects.models import ProjectMembership
+
+        rows = ProjectMembership.objects.filter(
+            project_id=project.pk, user_id=ctx.user.pk
+        ).values_list("is_active", flat=True)
+    elif team is not None:
+        from apps.teams.models import TeamMembership
+
+        rows = TeamMembership.objects.filter(
+            team_id=team.pk, user_id=ctx.user.pk
+        ).values_list("is_active", flat=True)
+    else:
+        return "absent"
+
+    states = list(rows)
+    if not states:
+        return "absent"
+    return "active" if any(states) else "revoked"
+
+
+# --- Workflow and role categories (observed coverage) -------------------------
+
+
+def workflow_name(request: Any) -> str:
+    """The matched view name, or ``-`` when the request has no router match."""
+    match = getattr(request, "resolver_match", None)
+    name = getattr(match, "view_name", None)
+    if not isinstance(name, str) or not _WORKFLOW_RE.fullmatch(name):
+        return "-"
+    return name
+
+
+def workflow_category(view_name: str, *, searching: bool = False) -> str | None:
+    """The §8.8 workflow category for a resolved view name, or ``None``.
+
+    The view name is application-controlled. Search is a filter on the list
+    surface rather than a route of its own, so a list request that carries a
+    non-empty ``q`` is the ``search`` workflow; the query text is never read.
+    """
+    if not isinstance(view_name, str) or view_name == "-":
+        return None
+    if not _WORKFLOW_RE.fullmatch(view_name):
+        return None
+    namespace = view_name.split(":", 1)[0]
+    if namespace in {"api", "api-v1"}:
+        return API_ENDPOINTS
+    if "search" in view_name:
+        return SEARCH
+    if namespace == "dashboard" or "dashboard" in view_name:
+        return DASHBOARDS
+    if view_name.endswith(":list") or view_name.endswith("-list"):
+        return SEARCH if searching else LISTS
+    if view_name.endswith(_OBJECT_SUFFIXES):
+        return DETAIL_ACCESS
+    return HTML_VIEWS
+
+
+def organization_role_category(membership: Any) -> str:
+    """The actor's organization-level category, from its role key only."""
+    if membership is None:
+        return OTHER_ROLE_CATEGORY
+    if getattr(membership, "membership_type", None) == "external":
+        return "external"
+    role = getattr(membership, "organization_role", None)
+    key = getattr(role, "key", None)
+    if not isinstance(key, str):
+        return OTHER_ROLE_CATEGORY
+    return _ROLE_CATEGORY_BY_KEY.get(key, OTHER_ROLE_CATEGORY)
+
+
+def role_category_for_scope(user: Any, *, project: Any = None, team: Any = None) -> str:
+    """The category of the actor's active assignment on this project or team."""
+    if project is not None:
+        from apps.projects.models import ProjectMembership
+
+        assignment = (
+            ProjectMembership.objects.filter(
+                project_id=project.pk, user_id=user.pk, is_active=True
+            )
+            .select_related("role")
+            .first()
+        )
+    elif team is not None:
+        from apps.teams.models import TeamMembership
+
+        assignment = (
+            TeamMembership.objects.filter(
+                team_id=team.pk, user_id=user.pk, is_active=True
+            )
+            .select_related("role")
+            .first()
+        )
+    else:
+        return OTHER_ROLE_CATEGORY
+
+    if assignment is None:
+        return OTHER_ROLE_CATEGORY
+    key = getattr(assignment.role, "key", None)
+    if not isinstance(key, str):
+        return OTHER_ROLE_CATEGORY
+    return _ROLE_CATEGORY_BY_KEY.get(key, OTHER_ROLE_CATEGORY)
+
+
+def _is_searching(request: Any) -> bool:
+    params = getattr(request, "GET", None)
+    try:
+        value = params.get("q") if params is not None else None
+    except Exception:
+        return False
+    return isinstance(value, str) and bool(value.strip())
+
+
+def record_shadow_coverage(
+    request: Any, *, project: Any = None, team: Any = None
+) -> None:
+    """Log one safe coverage line for an observed workflow and role category.
+
+    Called by the tenant middleware (organization role) and by the gate when it
+    is asked a project- or team-scoped question (scope role). The line carries
+    the organization id, a role category, a workflow category and the view name:
+    categorical, application-controlled metadata only. It never contains a task
+    title, comment body, email address, token, query text or object content, and
+    it writes nothing to the database.
+
+    Never raises: coverage must not change a response. A failure here can only
+    leave coverage missing, which keeps evidence incomplete rather than making
+    it look complete.
+    """
+    try:
+        _record_shadow_coverage(request, project=project, team=team)
+    except Exception:
+        return
+
+
+def _record_shadow_coverage(request: Any, *, project: Any, team: Any) -> None:
+    from .mode import SHADOW, access_control_mode
+
+    if access_control_mode() != SHADOW:
+        return
+
+    user = getattr(request, "user", None)
+    membership = getattr(request, "membership", None)
+    if user is None or not getattr(user, "is_authenticated", False):
+        return
+    if membership is None or not getattr(membership, "is_active", False):
+        return
+
+    organization_id = getattr(membership, "organization_id", None)
+    if organization_id is None:
+        return
+    request_organization = getattr(request, "organization", None)
+    if (
+        request_organization is not None
+        and getattr(request_organization, "pk", None) != organization_id
+    ):
+        # The membership and the routed tenant disagree; attributing the event to
+        # either would be a guess. Leave it unobserved.
+        return
+
+    view_name = workflow_name(request)
+    category = workflow_category(view_name, searching=_is_searching(request))
+    if category is None:
+        return
+
+    if project is not None or team is not None:
+        scope = project if project is not None else team
+        scope_kind = "project" if project is not None else "team"
+        scope_key = (
+            str(organization_id),
+            scope_kind,
+            str(getattr(scope, "pk", "-")),
+            str(getattr(user, "pk", "-")),
+        )
+        if _remember(_SCOPE_SEEN, scope_key):
+            return
+        role_category = role_category_for_scope(user, project=project, team=team)
+    else:
+        role_category = organization_role_category(membership)
+
+    key = (str(organization_id), role_category, category, view_name)
+    if _remember(_COVERAGE_SEEN, key):
+        return
+
+    logger.info(
+        "authorization_shadow_coverage organization_id=%s role_category=%s "
+        "workflow_category=%s workflow=%s",
+        organization_id,
+        role_category,
+        category,
+        view_name,
+    )
+
+
+def _remember(
+    store: set[tuple[str, str, str, str]], key: tuple[str, str, str, str]
+) -> bool:
+    """Whether this tuple was already logged (or the volume cap is reached)."""
+    if key in store:
+        return True
+    if len(store) >= _COVERAGE_LIMIT:
+        return True
+    store.add(key)
+    return False
+
+
+# --- Parsing ------------------------------------------------------------------
+
+
+def parse_record(line: str) -> dict[str, str] | None:
+    """Parse one ``authorization_shadow`` denial line, or return ``None``.
+
+    ``None`` means the line is not a denial record and is skipped. A line that
     carries the marker but is malformed — an unknown or duplicated field, a
     missing field, an unknown class, an invalid identifier shape — raises
     ``ValueError``. The message names the field, never its value, so a tampered
@@ -321,6 +637,46 @@ def parse_record(line: str) -> dict[str, str] | None:
     return fields
 
 
+def parse_coverage(line: str) -> dict[str, str] | None:
+    """Parse one ``authorization_shadow_coverage`` line, or return ``None``.
+
+    Coverage is categorical metadata produced by the gate, not by an operator. A
+    marker line with an unexpected, duplicated or missing field, an unknown
+    category or a malformed workflow raises ``ValueError`` naming the field only.
+    """
+    marker = COVERAGE_PREFIX + " "
+    start = line.find(marker)
+    if start < 0:
+        return None
+
+    fields: dict[str, str] = {}
+    for token in line[start + len(marker) :].split():
+        key, separator, value = token.partition("=")
+        if not separator or not key:
+            raise ValueError("malformed coverage field")
+        if key not in COVERAGE_FIELDS:
+            raise ValueError(f"unexpected coverage field {key!r}")
+        if key in fields:
+            raise ValueError(f"duplicate coverage field {key!r}")
+        fields[key] = value
+
+    missing = COVERAGE_FIELDS - set(fields)
+    if missing:
+        raise ValueError("missing coverage field(s): " + ", ".join(sorted(missing)))
+    if not _UUID_RE.match(fields["organization_id"]):
+        raise ValueError("malformed coverage organization_id")
+    if fields["role_category"] not in ROLE_CATEGORIES:
+        raise ValueError("unknown coverage role category")
+    if fields["workflow_category"] not in REQUIRED_WORKFLOWS:
+        raise ValueError("unknown coverage workflow category")
+    if not _WORKFLOW_RE.match(fields["workflow"]):
+        raise ValueError("malformed coverage workflow")
+    return fields
+
+
+# --- Evidence -----------------------------------------------------------------
+
+
 def _as_list(values: Iterable[str]) -> list[str]:
     return [str(value) for value in values]
 
@@ -328,46 +684,62 @@ def _as_list(values: Iterable[str]) -> list[str]:
 def build_evidence(
     *,
     organization: str,
+    organization_id: str,
     environment: str,
     deployed_commit: str,
     observation_start: str,
     observation_end: str,
-    role_categories: Iterable[str],
-    workflow_categories: Iterable[str],
+    coverage: Iterable[dict[str, str]],
     records: Iterable[dict[str, str]],
     reviewer: str,
     review_date: str,
     access_control_mode: str,
     record_status: str = POPULATED,
-    organization_id: str | None = None,
+    approval: dict[str, Any] | None = None,
+    trust_source: Callable[[str], bool] | None = None,
     unresolved_denials: int = 0,
     corrective_actions: Iterable[str] = (),
     membership_grants: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Assemble one §8.8 evidence record from parsed shadow records.
+    """Assemble one §8.8 evidence record for one verified organization.
 
-    Counts are derived from the records alone, so the evidence cannot claim a
-    denial distribution its own log does not show. ``unresolved_denials`` is
-    never allowed below the unclassified count: an unclassified denial stays
-    visible and cannot be rounded away.
+    Every denial and coverage record must carry the requested ``organization_id``;
+    a record with no identifier, a foreign identifier or a mix of tenants is
+    refused rather than re-labelled or silently dropped. Counts and the observed
+    role/workflow coverage are derived from the captured records alone, so the
+    record cannot claim a distribution or a coverage its own log does not show.
+    ``unresolved_denials`` is never allowed below the unclassified count.
 
-    ``record_status`` is explicit rather than inferred: a caller must say
-    ``approved`` to produce evidence that could ever be rollout-ready.
+    ``record_status`` is explicit: a caller must say ``reviewed`` or ``approved``
+    to produce evidence past the populated stage, and readiness additionally
+    needs an approval that :func:`apps.access.approval.verify_approval` accepts.
 
-    Raises ``ValueError`` when the records are not usable as evidence at all
-    (one organization per record, known classes only).
+    Raises ``ValueError`` when the records are not usable as evidence at all.
     """
     if record_status not in RECORD_STATUSES:
         raise ValueError("unknown evidence record status")
+    if not isinstance(organization_id, str) or not _UUID_RE.match(organization_id):
+        raise ValueError(
+            "organization_id must be the organization's UUID; a resolved tenant "
+            "identity is required"
+        )
 
-    parsed = list(records)
+    parsed_records = list(records)
+    parsed_coverage = list(coverage)
+
+    for record in parsed_records:
+        _require_same_organization(record, organization_id, "denial record")
+    for event in parsed_coverage:
+        _require_same_organization(event, organization_id, "coverage record")
+
     counts = {classification: 0 for classification in CLASSIFICATIONS}
     codes: set[str] = set()
     identifiers: set[str] = set()
     workflows: set[str] = set()
-    organization_ids: set[str] = set()
+    role_categories: set[str] = set()
+    workflow_categories: set[str] = set()
 
-    for record in parsed:
+    for record in parsed_records:
         classification = record.get("classification")
         if classification not in CLASSIFICATIONS:
             raise ValueError("a record carries an unknown denial classification")
@@ -377,33 +749,34 @@ def build_evidence(
             identifiers.add(record["object_id"])
         if record.get("workflow", "-") != "-":
             workflows.add(record["workflow"])
-        if record.get("organization_id", "-") != "-":
-            organization_ids.add(record["organization_id"])
 
-    if len(organization_ids) > 1:
-        raise ValueError("records span more than one organization")
-    observed_organization_id = next(iter(organization_ids), None)
-    if (
-        organization_id is not None
-        and observed_organization_id is not None
-        and organization_id != observed_organization_id
-    ):
-        raise ValueError("records belong to a different organization")
+    for event in parsed_coverage:
+        role_category = event.get("role_category")
+        workflow_category_value = event.get("workflow_category")
+        if role_category not in ROLE_CATEGORIES:
+            raise ValueError("a coverage record carries an unknown role category")
+        if workflow_category_value not in REQUIRED_WORKFLOWS:
+            raise ValueError("a coverage record carries an unknown workflow category")
+        role_categories.add(role_category)
+        workflow_categories.add(workflow_category_value)
+        if event.get("workflow", "-") != "-":
+            workflows.add(event["workflow"])
 
-    denials_observed = len(parsed)
+    denials_observed = len(parsed_records)
     unclassified = counts[UNCLASSIFIED]
     unresolved = max(int(unresolved_denials or 0), unclassified)
 
     evidence: dict[str, Any] = {
         "organization": organization,
-        "organization_id": organization_id or observed_organization_id,
+        "organization_id": organization_id,
         "environment": environment,
         "deployed_commit": deployed_commit,
         "observation_start": observation_start,
         "observation_end": observation_end,
-        "role_categories": _as_list(role_categories),
-        "workflow_categories": _as_list(workflow_categories),
+        "role_categories": sorted(role_categories),
+        "workflow_categories": sorted(workflow_categories),
         "workflows_observed": sorted(workflows)[:50],
+        "coverage_observations": len(parsed_coverage),
         "denial_counts": counts,
         "denials_observed": denials_observed,
         "safe_denial_codes": sorted(codes),
@@ -416,11 +789,33 @@ def build_evidence(
         "review_date": review_date,
         "access_control_mode": access_control_mode,
         "record_status": record_status,
+        "approval": approval,
     }
-    problems = evidence_problems(evidence)
+    problems = evidence_problems(evidence, trust_source=trust_source)
     evidence["rollout_ready"] = not problems
     evidence["problems"] = problems
     return evidence
+
+
+def _require_same_organization(
+    event: dict[str, Any], organization_id: str, kind: str
+) -> None:
+    """Refuse an unattributed or foreign record; never re-label or drop it."""
+    value = event.get("organization_id")
+    if not isinstance(value, str) or not _UUID_RE.match(value):
+        raise ValueError(
+            f"a {kind} carries no organization identifier; "
+            "capture the observation per organization"
+        )
+    if value != organization_id:
+        raise ValueError(f"a {kind} belongs to a different organization")
+
+
+def evidence_digest(record: dict[str, Any]) -> str:
+    """The SHA-256 of an evidence record's content, excluding stage and verdict."""
+    body = {key: value for key, value in record.items() if key not in DIGEST_EXCLUDED}
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _missing_text(record: dict[str, Any], field: str) -> bool:
@@ -428,12 +823,15 @@ def _missing_text(record: dict[str, Any], field: str) -> bool:
     return not isinstance(value, str) or not value.strip()
 
 
-def evidence_problems(record: dict[str, Any]) -> list[str]:
+def evidence_problems(
+    record: dict[str, Any], *, trust_source: Callable[[str], bool] | None = None
+) -> list[str]:
     """Return every reason this evidence record is not rollout-ready.
 
     Empty means complete and approved. Never raises, so a saved record can be
-    re-checked. A ``template`` or merely ``populated`` record always has at
-    least one problem: only an explicitly ``approved`` record can pass.
+    re-checked. A ``template``, ``populated`` or merely ``reviewed`` record always
+    has at least one problem: only an ``approved`` record can pass, and only when
+    the approval verifies against a trust source.
     """
     problems: list[str] = []
 
@@ -446,6 +844,7 @@ def evidence_problems(record: dict[str, Any]) -> list[str]:
             "role_categories",
             "workflow_categories",
             "workflows_observed",
+            "coverage_observations",
             "denial_counts",
             "denials_observed",
             "safe_denial_codes",
@@ -460,11 +859,22 @@ def evidence_problems(record: dict[str, Any]) -> list[str]:
         if _missing_text(record, field):
             problems.append(f"{field} is required")
 
+    organization_id = record.get("organization_id")
+    if isinstance(organization_id, str) and organization_id:
+        if not _UUID_RE.match(organization_id):
+            problems.append("organization_id must be the organization's UUID")
+
     status = record.get("record_status")
     if status not in RECORD_STATUSES:
-        problems.append("record_status must be template, populated or approved")
+        problems.append(
+            "record_status must be template, populated, reviewed or approved"
+        )
     elif status != APPROVED:
         problems.append("evidence has not been reviewed and approved")
+    else:
+        problems.extend(
+            verify_approval(record, record.get("approval"), trust_source=trust_source)
+        )
 
     commit = record.get("deployed_commit")
     if isinstance(commit, str) and commit and not _COMMIT_RE.match(commit):
@@ -497,7 +907,9 @@ def evidence_problems(record: dict[str, Any]) -> list[str]:
             if category not in categories
         ]
         if missing:
-            problems.append("role_categories missing: " + ", ".join(sorted(missing)))
+            problems.append(
+                "role_categories not observed: " + ", ".join(sorted(missing))
+            )
     else:
         problems.append("role_categories must be a list")
 
@@ -508,10 +920,18 @@ def evidence_problems(record: dict[str, Any]) -> list[str]:
         ]
         if missing:
             problems.append(
-                "workflow_categories missing: " + ", ".join(sorted(missing))
+                "workflow_categories not observed: " + ", ".join(sorted(missing))
             )
     else:
         problems.append("workflow_categories must be a list")
+
+    observations = record.get("coverage_observations")
+    if (
+        isinstance(observations, bool)
+        or not isinstance(observations, int)
+        or observations < 1
+    ):
+        problems.append("coverage_observations must be a positive integer")
 
     observed = record.get("workflows_observed")
     if not isinstance(observed, list):
@@ -583,6 +1003,8 @@ def evidence_problems(record: dict[str, Any]) -> list[str]:
             problems.append("unresolved_denials cannot exceed denials_observed")
         if isinstance(unclassified_field, int) and unresolved < unclassified_field:
             problems.append("unclassified denials must remain counted as unresolved")
+        if unresolved > 0:
+            problems.append("unresolved_denials must be zero")
 
     for field, pattern in (
         ("safe_denial_codes", _CODE_RE),
@@ -631,12 +1053,21 @@ def is_rollout_ready(record: dict[str, Any]) -> bool:
 
 
 __all__ = [
+    "API_ENDPOINTS",
     "APPROVED",
     "CLASSIFICATIONS",
+    "COVERAGE_FIELDS",
+    "COVERAGE_PREFIX",
+    "DASHBOARDS",
+    "DETAIL_ACCESS",
     "EVIDENCE_FIELDS",
     "EXPECTED",
+    "HTML_VIEWS",
     "INVALID_MEMBERSHIP_OR_SESSION",
+    "LISTS",
     "MISSING_INTENDED_MEMBERSHIP",
+    "NO_TRUST_SOURCE",
+    "OTHER_ROLE_CATEGORY",
     "POPULATED",
     "RECORD_FIELDS",
     "RECORD_PREFIX",
@@ -645,11 +1076,21 @@ __all__ = [
     "REQUIRED_ROLE_CATEGORIES",
     "REQUIRED_WORKFLOWS",
     "RESOLVER_OR_INTEGRATION_DEFECT",
+    "REVIEWED",
+    "ROLE_CATEGORIES",
+    "SEARCH",
     "TEMPLATE",
     "UNCLASSIFIED",
     "build_evidence",
     "classify_denial",
+    "evidence_digest",
     "evidence_problems",
     "is_rollout_ready",
+    "organization_role_category",
+    "parse_coverage",
     "parse_record",
+    "record_shadow_coverage",
+    "role_category_for_scope",
+    "workflow_category",
+    "workflow_name",
 ]

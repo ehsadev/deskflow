@@ -69,4 +69,13 @@ class CurrentOrganizationMiddleware:
                 request.organization = selected.organization
                 request.organization_role = selected.role
 
-        return self.get_response(request)
+        response = self.get_response(request)
+        if request.membership is not None and request.organization is not None:
+            # §8.8 workflow coverage: one categorical line per (organization,
+            # role, workflow) when the mode is ``shadow``. Read-only, never
+            # raises, and no content is recorded. Wrapped after the response so
+            # the resolved view name is available.
+            from apps.access.observation import record_shadow_coverage
+
+            record_shadow_coverage(request)
+        return response

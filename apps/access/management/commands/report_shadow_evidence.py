@@ -1,23 +1,34 @@
 """Build one Shadow Mode observation evidence record (migration plan §8.8).
 
-The command reads a captured log file, keeps the ``authorization_shadow`` lines
-and their denial classes, and emits the reviewable record §8.8 requires for one
-organization. It never writes to the database, never repairs a membership and
-never touches ``ACCESS_CONTROL_MODE``: the mode is read, and evidence built in
-anything other than ``shadow`` is refused outright.
+The command reads a captured log file, keeps the ``authorization_shadow`` denial
+lines and the ``authorization_shadow_coverage`` lines, and emits the reviewable
+record §8.8 requires for one verified organization. It never writes to the
+database, never repairs a membership and never touches ``ACCESS_CONTROL_MODE``:
+the mode is read, and evidence built in anything other than ``shadow`` is refused
+outright.
 
-Three stages are explicit, so a skeleton is never mistaken for reviewed
-evidence:
+Identity and coverage are not operator declarations:
+
+* the organization is resolved from ``--organization-id`` against the
+  ``Organization`` table, and every denial and coverage line must carry that
+  identifier. A missing, foreign or mixed tenant is refused, never re-labelled or
+  silently dropped;
+* covered role and workflow categories are derived from the coverage lines the
+  gate actually wrote. The command has no option to declare them.
+
+Four stages are explicit, so a skeleton is never mistaken for reviewed evidence:
 
 * ``--template`` emits a blank record with the open problems (``template``);
 * a normal run emits a populated record (``populated``) that is not yet ready;
-* ``--approve`` records the named reviewer's approval (``approved``), which is
-  the only stage that can become rollout-ready.
+* ``--review`` records the reviewer and date (``reviewed``), still not approved;
+* ``--approval`` attaches a release-owner approval document (``approved``). It is
+  verified against a trust source; this project has none, so the record reports
+  that absence as a blocking problem rather than treating the file as approval.
 
 An unclassified denial is counted as unresolved, so it stays visible and keeps
 ``--require-ready`` failing. Nothing is inferred from object content: only the
-permission code, the denial class, the workflow name and the recorded identifiers
-reach the record.
+permission code, the denial class, the role and workflow categories and the
+recorded identifiers reach the record.
 """
 
 from __future__ import annotations
@@ -25,24 +36,24 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
 
 from apps.access.mode import SHADOW, access_control_mode
 from apps.access.observation import (
     APPROVED,
     POPULATED,
-    REQUIRED_ROLE_CATEGORIES,
-    REQUIRED_WORKFLOWS,
+    REVIEWED,
     TEMPLATE,
     build_evidence,
+    parse_coverage,
     parse_record,
 )
+from apps.organizations.models import Organization
 
 
-def _split(value: str | None) -> list[str]:
-    if not value:
-        return []
-    return [item.strip() for item in value.split(",") if item.strip()]
+def _normalize(value: str | None) -> str:
+    return (value or "").strip()
 
 
 class Command(BaseCommand):
@@ -54,9 +65,11 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser) -> None:
         parser.add_argument(
-            "--organization",
+            "--organization-id",
             required=True,
-            help="Organization identifier written into the record (slug or id).",
+            dest="organization_id",
+            help="The organization's UUID, resolved against the Organization "
+            "table. A label or a slug is not an identity.",
         )
         parser.add_argument(
             "--environment",
@@ -78,20 +91,13 @@ class Command(BaseCommand):
             help="Observation end, ISO 8601.",
         )
         parser.add_argument(
-            "--roles",
-            help="Comma-separated covered role categories, e.g. "
-            + ",".join(REQUIRED_ROLE_CATEGORIES),
-        )
-        parser.add_argument(
-            "--workflows",
-            help="Comma-separated workflow categories exercised, e.g. "
-            + ",".join(REQUIRED_WORKFLOWS),
-        )
-        parser.add_argument(
             "--records",
             help="Path to the captured log file. Required unless --template.",
         )
-        parser.add_argument("--reviewer")
+        parser.add_argument(
+            "--reviewer",
+            help="The release owner who reviewed the record.",
+        )
         parser.add_argument("--review-date", dest="review_date")
         parser.add_argument(
             "--unresolved",
@@ -120,10 +126,16 @@ class Command(BaseCommand):
             help="Emit a blank evidence skeleton instead of a populated record.",
         )
         parser.add_argument(
-            "--approve",
+            "--review",
             action="store_true",
-            help="Record the reviewer's approval. Only an approved, complete "
-            "record is rollout-ready.",
+            help="Record the reviewer's review. A reviewed record is not "
+            "approved and is never rollout-ready.",
+        )
+        parser.add_argument(
+            "--approval",
+            help="Path to a release-owner approval document. It is verified "
+            "against a trust source; this project has none, so the record "
+            "reports the missing verification as a blocker.",
         )
         parser.add_argument(
             "--output",
@@ -144,21 +156,28 @@ class Command(BaseCommand):
             )
 
         template = options["template"]
-        if template and options["approve"]:
-            raise CommandError("A template cannot be approved.")
+        review = options["review"]
+        approval_path = _normalize(options["approval"])
+
+        if template and (review or approval_path or options["records"]):
+            raise CommandError(
+                "A template cannot be reviewed, approved or built from records."
+            )
+        if review and approval_path:
+            raise CommandError("Use --review or --approval, not both.")
+
+        organization = self.resolve_organization(options["organization_id"])
 
         required = (
             "environment",
             "deployed_commit",
             "observation_start",
             "observation_end",
-            "roles",
-            "workflows",
             "reviewer",
             "review_date",
         )
-        missing = [name for name in required if not options.get(name)]
-        if not template and not options["records"]:
+        missing = [name for name in required if not _normalize(options.get(name))]
+        if not template and not _normalize(options["records"]):
             missing.append("records")
         if missing and not template:
             raise CommandError(
@@ -167,6 +186,7 @@ class Command(BaseCommand):
             )
 
         records = []
+        coverage = []
         if not template:
             path = Path(options["records"])
             if not path.is_file():
@@ -174,33 +194,43 @@ class Command(BaseCommand):
             with path.open(encoding="utf-8", errors="replace") as handle:
                 for number, line in enumerate(handle, start=1):
                     try:
-                        parsed = parse_record(line)
+                        event = parse_coverage(line)
+                        parsed = None if event is not None else parse_record(line)
                     except ValueError as exc:
                         raise CommandError(f"{path}: line {number}: {exc}") from exc
-                    if parsed is not None:
+                    if event is not None:
+                        coverage.append(event)
+                    elif parsed is not None:
                         records.append(parsed)
+
+        approval = None
+        if approval_path:
+            approval = self.load_approval(Path(approval_path))
 
         if template:
             record_status = TEMPLATE
-        elif options["approve"]:
+        elif approval is not None:
             record_status = APPROVED
+        elif review:
+            record_status = REVIEWED
         else:
             record_status = POPULATED
 
         try:
             evidence = build_evidence(
-                organization=options["organization"],
-                environment=options["environment"] or "",
-                deployed_commit=options["deployed_commit"] or "",
-                observation_start=options["observation_start"] or "",
-                observation_end=options["observation_end"] or "",
-                role_categories=_split(options["roles"]),
-                workflow_categories=_split(options["workflows"]),
+                organization=organization.slug,
+                organization_id=str(organization.pk),
+                environment=_normalize(options["environment"]),
+                deployed_commit=_normalize(options["deployed_commit"]),
+                observation_start=_normalize(options["observation_start"]),
+                observation_end=_normalize(options["observation_end"]),
+                coverage=coverage,
                 records=records,
-                reviewer=options["reviewer"] or "",
-                review_date=options["review_date"] or "",
+                reviewer=_normalize(options["reviewer"]),
+                review_date=_normalize(options["review_date"]),
                 access_control_mode=mode,
                 record_status=record_status,
+                approval=approval,
                 unresolved_denials=options["unresolved"],
                 corrective_actions=options["corrective_actions"],
                 membership_grants=options["membership_grants"],
@@ -223,3 +253,33 @@ class Command(BaseCommand):
             raise CommandError(
                 "evidence is not rollout-ready: " + "; ".join(evidence["problems"])
             )
+
+    def resolve_organization(self, value: str | None) -> Organization:
+        """The organization whose UUID was given, or a hard error."""
+        identifier = _normalize(value)
+        if not identifier:
+            raise CommandError("--organization-id is required.")
+        try:
+            organization = Organization.objects.get(pk=identifier)
+        except (Organization.DoesNotExist, ValidationError, ValueError):
+            raise CommandError(
+                "No organization matches --organization-id; give the "
+                "organization's UUID."
+            ) from None
+        if not organization.is_active:
+            raise CommandError(
+                "The organization is inactive, so it cannot be observed."
+            )
+        return organization
+
+    def load_approval(self, path: Path) -> dict:
+        if not path.is_file():
+            raise CommandError(f"No approval document at {path}.")
+        try:
+            with path.open(encoding="utf-8", errors="replace") as handle:
+                approval = json.load(handle)
+        except ValueError as exc:
+            raise CommandError(f"{path}: approval document is not valid JSON") from exc
+        if not isinstance(approval, dict):
+            raise CommandError(f"{path}: approval document must be a JSON object")
+        return approval
