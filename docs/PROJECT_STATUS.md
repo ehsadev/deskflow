@@ -3,7 +3,7 @@
 > **Single source of truth.** If this file and any other document disagree, this
 > file is correct. Update it at the end of every phase.
 
-**Last updated:** 2026-11-23
+**Last updated:** 2026-11-26
 **Version:** 0.1.0
 **Current phase:** 00–17, 19 and 20 complete; 18 has every application-level item
 complete with deployment verification still outstanding (see `ROADMAP.md`)
@@ -29,6 +29,9 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | **Historical**, from the 901-test snapshot: all applied on PostgreSQL 17. The local primary database now reports **26 of 50** applied — the access-control migrations (`access 0001`–`0005`, `tasks 0002`–`0005`, `activity 0002`–`0004`, `notifications 0002`/`0003`) are not applied there yet. The Phase 5 rehearsal restored that state, migrated it forward and back, and left the primary untouched |
 | Test suite | `manage.py test tests` | **954 tests, OK** in 1,354.455 s (PostgreSQL 17) at `48274e0`, 2026-11-23. The 913-test / 1,580.352 s figure at `4e2876f` and the 901-test / 1,226.195 s figure in the phase 4 row are **historical** |
+| Phase 6 shadow observation (corrective) | `manage.py test tests.test_shadow_observation` | **88 tests, OK** in 86.673 s, exit 0. Covers organization binding, foreign/mixed tenant refusal, observed coverage, approval verification and revoked-membership classification |
+| Phase 6 authorization modules (corrective) | `manage.py test tests.test_shadow_mode tests.test_authorization_integration tests.test_access_control_settings tests.test_organization_html_authorization tests.test_internal_surfaces tests.test_api_authorization` | **64 tests, OK** in 121.475 s, exit 0 |
+| Full suite (corrective) | `manage.py test tests --noinput` | **1273 tests, OK** in 1,998.421 s at `01fbec4`, exit 0. Local execution only — GitHub Actions has not been checked, so this is not CI evidence |
 | Access-control phase 5 focused tests | `manage.py test tests.test_visibility_schema`; 8 related modules | 41 OK (35.4 s) focused; 305 OK (517.176 s) across `test_tasks`, `test_task_team`, `test_tickets`, `test_notifications`, `test_admin_ops`, `test_api`, `test_query_counts`, `test_smoke_pages` |
 | Access-control phase 5 rehearsal | `pg_dump`, restore into `deskflow_phase5_rehearsal`, `migrate` forward / reverse / forward | 121,140-byte dump (sha256 `8fb9a5cb…`) verified with `pg_restore --list` (29 `TABLE DATA` entries); 26 → 50 → 46 → 50 applied migrations; the one task kept `visibility=internal`, no publication state and an empty client title/summary; every Phase 5 constraint and `task_visibility_idx` present after each forward; the reverse (`tasks 0003`, `activity 0002`) dropped all Phase 5 columns with every row count intact and `Task.team` still set; the disposable database and dump were removed and the primary still reports 26 applied migrations and 1 task |
 | Access-control phase 4 review fixes | `manage.py test tests.test_task_team`; 14 related modules; `manage.py test tests` | 120 OK (202 s) focused; 395 OK (711 s) across `test_tasks`, `test_api`, `test_dashboard`, `test_query_counts`, `test_smoke_pages`, `test_admin_ops`, `test_security_regressions`, `test_identifiers`, `test_organizations`, `test_team_permissions`, `test_access`, `test_access_phase3`, `test_legacy_role_compat`, `test_organization_invariants`; 901 OK in 1,226 s full **at that round** (historical, superseded by every later full run above). The follow-up commit adds one `update_task` boundary test, verified with `tests.test_tasks` and `test_task_team.TaskUpdateIntegrityTests` (40 OK) instead of repeating the full run. A two-connection `TransactionTestCase` proves the disconnect waits for the task write's project lock |
@@ -257,10 +260,12 @@ re-review approved it.
 
 The external-membership gate ships closed: `EXTERNAL_MEMBERSHIP_ROLLOUT` accepts
 only `"enabled"`, and even then `apps.notifications.audience`'
-`NOTIFICATION_CONTRACT_VERSION` must equal 1. Phases 6–8 of
-`ACCESS_CONTROL_MIGRATION_PLAN.md` (resolver enforcement, publishing services and
-notification authorization, cleanup) are not implemented, and the middleware does
-not compare `authorization_version` yet.
+`NOTIFICATION_CONTRACT_VERSION` must equal 1. Phase 6 of
+`ACCESS_CONTROL_MIGRATION_PLAN.md` (resolver, the middleware's
+`authorization_version` comparison, call-site conversion, queryset policies and
+Shadow Mode) **is** implemented — see "Access control migration phase 6" below.
+Phases 7–8 (publishing services, notification authorization, cleanup) are not.
+`ACCESS_CONTROL_MODE` remains `legacy` and no observation cycle has run.
 
 Phase 5 adds the visibility/publication schema and nothing that reads it (design
 §5.10, migration plan §7). `Task` gains `visibility`
@@ -301,6 +306,49 @@ migrations have not been applied there; and no production migration or
 deployment has been performed. Phase 5 was not deployed, and CI is not claimed
 to have passed.
 
+### Access control migration phase 6 — `IMPLEMENTED`, not operationally observed
+
+Phase 6's code exists and is tested: the one resolver
+(`apps/organizations/permissions.py`), the per-request mode switch
+(`apps/access/mode.py`), the tenant middleware that compares
+`authorization_version` (`apps/organizations/middleware.py`), call-site
+conversion through the single gate (`apps/access/integration.py`), the queryset
+policies, and Shadow Mode with denial classification and observation-evidence
+tooling (`apps/access/observation.py`, `report_shadow_evidence`). It was
+committed as `a8b4928` (implementation), `b36fa08` (runbook), and corrected by
+the review-fix commits in "Latest commits".
+
+Operationally, **nothing has been observed**. No real Shadow Mode cycle has run
+against deployed data, so `ACCESS_CONTROL_MODE` remains `legacy` and
+`EXTERNAL_MEMBERSHIP_ROLLOUT` remains `disabled`. Shadow Mode returns the legacy
+decision at every converted call site, so no user's access has changed, no
+membership was created and no session was repaired.
+
+The evidence workflow is hardened where the first implementation was too
+trusting:
+
+- evidence is bound to an organization resolved from its UUID, and a missing,
+  foreign or mixed tenant is refused rather than re-labelled;
+- covered role and workflow categories are derived from the
+  `authorization_shadow_coverage` lines the middleware and the gate actually
+  wrote, not from `--roles`/`--workflows` declarations (those options are gone);
+- an absent `ProjectMembership`/`TeamMembership` is classified
+  `missing_intended_membership`, while an inactive (revoked) row, an inactive
+  organization membership or a stale session version is
+  `invalid_stale_or_revoked_membership_or_session`;
+- `--review` records a review but never approves. An approval document is bound
+  to the evidence digest and deployed commit, and still needs a release-owner
+  trust source; this project has none, so a claimed approval is reported as
+  "release-owner approval cannot be verified" and `rollout_ready` stays false.
+
+Test evidence: the previous round's full suite was reported by the executing
+agent as `Ran 1224 tests ... OK`. That is an execution report, **not
+independently verified CI evidence**, and GitHub Actions has not been checked.
+The corrective round's counts are in the verification snapshot. Known limits: no
+CI run, no deployed observation, no release-owner approval, and readiness is
+blocked until the project defines an approval trust anchor. Phase 7 remains out
+of scope.
+
 ## Partially implemented
 
 | Feature | State | What is missing |
@@ -314,10 +362,12 @@ to have passed.
 - Access control migration phases 6–8, with phases 1–5 complete: phase 6's
   resolver, queryset policies, call-site conversion and Shadow Mode are
   implemented and tested, but no Shadow Mode observation cycle (§8.8) has been
-  run, so `ACCESS_CONTROL_MODE` remains `legacy`; phase 7 is the client surfaces,
-  publishing services, and notification audience and payload authorization;
-  phase 8 drops the compatibility columns. Phase 5's columns exist but nothing
-  reads them yet.
+  run, and its evidence cannot become rollout-ready until the project defines a
+  release-owner approval trust source and observes the required role and
+  workflow categories, so `ACCESS_CONTROL_MODE` remains `legacy`; phase 7 is the
+  client surfaces, publishing services, and notification audience and payload
+  authorization; phase 8 drops the compatibility columns. Phase 5's columns
+  exist but nothing reads them yet.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
@@ -399,6 +449,9 @@ Implementation history of this version:
 
 | Commit | Message |
 |---|---|
+| `01fbec4` | `fix(access): bind shadow evidence to its tenant and observed coverage` |
+| `b36fa08` | `docs(access): add Phase 6 shadow observation runbook` |
+| `a8b4928` | `feat(access): classify shadow denials and build observation evidence` |
 | `4e2876f` | `fix(tasks): revalidate both eligibility conditions on a team change` |
 | `04a8e1b` | `fix(tasks): keep refusing an explicit null project in update_task` |
 | `19be3f5` | `fix(access): enforce assignee eligibility on assignment and serialize team writes` |
@@ -409,13 +462,15 @@ the file is read.
 
 ## Immediate next steps
 
-1. Run the access-control phase 6 Shadow Mode observation cycle of §8.8 with
-   representative deployed data, following
+1. Decide and implement the release-owner approval trust anchor: without one,
+   `report_shadow_evidence` reports every claimed approval as unverifiable and
+   `rollout_ready` stays false. Then run the access-control phase 6 Shadow Mode
+   observation cycle of §8.8 with representative deployed data, following
    `RUNBOOKS/PHASE6_SHADOW_OBSERVATION.md`: every organization and role category,
-   one full working cycle, classified denials and one complete evidence record
-   per organization. Enforcement stays out of scope until the authorized release
-   owner approves that evidence. `tasks/0006_team_not_null` remains a later
-   phase.
+   every required workflow, one full working cycle, classified denials and one
+   complete evidence record per organization. Enforcement stays out of scope
+   until the authorized release owner approves that evidence.
+   `tasks/0006_team_not_null` remains a later phase.
 2. Verify Telegram and WhatsApp live: register the bot webhook, connect a real
    Telegram account, obtain a Meta test number and approved template, verify a
    real phone number, and observe one notification plus its delivery receipts.

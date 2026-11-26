@@ -11,8 +11,8 @@ procedure that satisfies it; where the two disagree, §8.8 wins.
 ## What Shadow Mode does and does not do
 
 - `shadow` computes the new resolver decision and the legacy decision, records
-  one safe line per denial the new decision makes, and **returns the legacy
-  decision**. No user sees a change.
+  one safe denial line and one safe coverage line per observed workflow, and
+  **returns the legacy decision**. No user sees a change.
 - Shadow Mode never grants access, never creates a `ProjectMembership` or
   `TeamMembership`, never repairs a session `authorization_version` entry and
   never writes the database.
@@ -36,9 +36,10 @@ procedure that satisfies it; where the two disagree, §8.8 wins.
       per-request hack, and the process has restarted since it was set.
 - [ ] `EXTERNAL_MEMBERSHIP_ROLLOUT=disabled` is confirmed in the same
       environment.
-- [ ] The `apps.access.shadow` logger at `WARNING` reaches durable, access-
-      controlled storage that covers the whole observation window. One line per
-      denial is the raw evidence.
+- [ ] The `apps.access.shadow` logger reaches durable, access-controlled storage
+      at **`INFO`**, not only `WARNING`: denial lines are warnings and coverage
+      lines are informational. A handler that drops `INFO` silently removes the
+      coverage evidence and keeps the record incomplete.
 - [ ] `legacy` remains available as the rollback (§8.7); no migration or data
       change accompanies the mode switch.
 
@@ -54,7 +55,7 @@ python manage.py shell -c "from django.conf import settings; print(settings.ACCE
   organizations, projects with and without linked teams, and the full role set.
 - Do not copy production payloads into a lower environment. Task titles, comment
   bodies and notification text are not needed for this exercise; denial codes,
-  identifiers and role categories are.
+  identifiers and categorical metadata are.
 - External-membership scenarios are exercised with **isolated fixtures while the
   gate stays `disabled`**. Never enable `EXTERNAL_MEMBERSHIP_ROLLOUT` to create a
   scenario. If an external scenario cannot be staged with the gate closed, record
@@ -79,15 +80,18 @@ completed the observation. Say so in the evidence; do not claim §8.8 coverage.
    is class 4 evidence; resolving it is a follow-up action recorded in the
    evidence, not a silent fix.
 5. Record `observation_end` after the last request of the cycle.
+6. Capture the log lines from all application processes that served the cycle.
+   Coverage is deduplicated per process, so two workers each contribute their own
+   lines; one process's log alone may not show the whole cycle.
 
 A test suite, a local `runserver` smoke test or a single request is **not** an
 observation cycle. This step must run against the deployed environment and its
 real data.
 
-## 3. Required coverage
+## 3. Required coverage — observed, never declared
 
-Every organization intended for enforcement, and for each of these role
-categories (the evidence record names them):
+Every organization intended for enforcement must show observed activity for each
+of these role categories:
 
 | Category | Key |
 |---|---|
@@ -99,7 +103,7 @@ categories (the evidence record names them):
 | Project observer | `observer` |
 | External membership scenario (isolated fixtures) | `external` |
 
-Workflows exercised, and named in the evidence record:
+and for each of these workflows:
 
 | Workflow | Key |
 |---|---|
@@ -110,7 +114,61 @@ Workflows exercised, and named in the evidence record:
 | Search | `search` |
 | Dashboards and aggregates | `dashboards` |
 
-## 4. Reading a denial record
+### How coverage is observed
+
+Two read-only emission points write a coverage line, and only in `shadow`:
+
+- `CurrentOrganizationMiddleware` writes the **organization role** category for
+  every authenticated tenant request, after the response, using the resolved
+  view name. This is what covers lists, search, dashboards and org pages that
+  never ask the policy a question.
+- The authorization gate writes the **project or team assignment** category when
+  it is asked a project- or team-scoped question, so `project_lead`,
+  `project_contributor` and `observer` are observed from the scopes those roles
+  actually use.
+
+The line is categorical and application-controlled:
+
+```
+authorization_shadow_coverage organization_id=<uuid> role_category=member workflow_category=detail_access workflow=tasks:detail
+```
+
+A role key outside the required set (for example a team role or a custom role) is
+recorded as `role_category=other`: it is visible to the reviewer but never
+satisfies a required category. Search is a filter on the list surface rather than
+a route; a list request carrying a non-empty `q` is recorded as `search`, and the
+query text is never read or written.
+
+Coverage is deduplicated per process for volume control. That is not a permission
+cache and never changes an authorization decision.
+
+`report_shadow_evidence` derives the covered categories from these lines alone.
+It has no option to declare them, so a list of category names typed on the
+command line cannot produce coverage.
+
+### Known coverage boundaries
+
+- A category that no request exercised remains **uncovered** and blocks
+  readiness. Do not describe it as covered because the code path exists.
+- Organization pages that resolve the tenant from the URL evaluate through
+  `decision_for_membership`, which does not emit a *denial* record, and the
+  render-time `permission_map` deliberately records nothing (it asks about many
+  codes per page). Their *workflow* is still observed by the middleware, and
+  their legacy outcome is unchanged; narrowing evidence comes from project, team,
+  task and API routes, which do record denials.
+- List, search and dashboard querysets apply the policy only in `enforce`; in
+  `shadow` they return the legacy tenant queryset. Their workflow coverage is
+  observed, but a row the new policy would hide is discovered by opening its
+  detail route with the same actor, which does record and classify the denial.
+  Exercise detail access for each listed object whose visibility matters.
+- Work that does not pass through the tenant middleware (management commands,
+  scripts, background jobs) emits neither denial nor coverage lines. It is not
+  part of an observed request cycle.
+- Records written before the classification or coverage fields existed are
+  refused by the evidence command (a missing field is not guessed). Collect the
+  cycle with the observed commit, not with older log lines.
+
+## 4. Reading the records
 
 Each denial the new decision makes writes one line to `apps.access.shadow`:
 
@@ -120,28 +178,13 @@ authorization_shadow code=task.view legacy=allow new=deny user_id=<uuid> organiz
 
 Identifiers, the permission code, the class and the matched workflow only —
 never a title, comment body, email address, token or role name. `workflow` is
-the resolved view name (`tasks:detail`, `api:project-list`), an
+the resolved view name (`tasks:detail`, `api-v1:task-list`), an
 application-controlled identifier; a request without a router match logs `-`.
 `new=deny` is the resolver's answer; `legacy=...` is what the user actually
 received, because `shadow` returns the legacy decision.
 
-### Known coverage boundaries
-
-- Organization pages that resolve the tenant from the URL evaluate through
-  `decision_for_membership`, which does not emit a shadow record, and the
-  render-time `permission_map` deliberately records nothing (it asks about many
-  codes per page). Those surfaces keep their legacy outcome and are not a source
-  of access narrowing; the narrowing evidence comes from project, team, task and
-  API routes, which do record.
-- List, search and dashboard querysets apply the policy only in `enforce`; in
-  `shadow` they return the legacy tenant queryset, because the switch is
-  deliberately not consulted outside enforcement. A row the new policy would
-  hide is therefore discovered by opening its detail route with the same actor,
-  which does record and classify the denial. Exercise detail access for each
-  listed object whose visibility matters to the review.
-- Records written before the classification field existed are refused by the
-  evidence command (a missing class is not guessed). Collect the cycle with the
-  observed commit, not with older log lines.
+Coverage lines are described in §3. Both kinds carry the organization id, so a
+log can always be attributed to exactly one tenant or refused.
 
 ## 5. Denial classification
 
@@ -150,16 +193,16 @@ Classify **every** observed denial as exactly one of:
 | Class | Meaning | Action |
 |---|---|---|
 | `expected` | The new access model intends this denial, or the legacy answer was a denial too, so the user's outcome does not change. | Record it. No change. |
-| `missing_intended_membership` | The actor is not admitted to the project/team (no active assignment and no `access_all_projects`/`access_all_teams`). | An administrator grants the intended `ProjectMembership`/`TeamMembership` through the existing UI or API, deliberately and per row. Never by migration, script or fixture. |
-| `resolver_or_integration_defect` | The resolver denied something its own inputs grant, or a call site passed a foreign/mismatched scope object. | Fix the code, then observe the corrected code again with a fresh cycle. |
-| `invalid_stale_or_revoked_membership_or_session` | Missing, stale or revoked session `authorization_version`, or an unusable membership. | Resolve the underlying state (re-authenticate, restore the membership through the approved path). Never copy the database version into the session. |
+| `missing_intended_membership` | No assignment row exists at all for the project/team (and no `access_all_projects`/`access_all_teams`). | An administrator grants the intended `ProjectMembership`/`TeamMembership` through the existing UI or API, deliberately and per row. Never by migration, script or fixture. |
+| `resolver_or_integration_defect` | The resolver denied something its own inputs grant, a scope object belongs to another tenant, or a call site passed a mismatched scope/object. | Fix the code, then observe the corrected code again with a fresh cycle. |
+| `invalid_stale_or_revoked_membership_or_session` | The `ProjectMembership`/`TeamMembership` row exists but is inactive (revoked), the organization membership is inactive, or the session `authorization_version` is missing/stale/malformed. | Resolve the underlying state (re-authenticate, restore the membership through the approved path). Never copy the database version into the session, and never add a second row to paper over a revoked one. |
 | `unclassified` | The classifier could not explain the denial, or the reviewer has not decided yet. | Investigate. **Blocks enforcement** and is always counted as unresolved. |
 
 Unexpected denials are either fixed or resolved by an explicit, authorized grant.
 An unclassified denial is never discarded, rounded away or relabelled to make the
 record look complete. The classifier is rule-based and conservative: it never
-labels an ambiguous denial `expected` — anything it cannot explain stays
-`unclassified` for a reviewer to decide.
+labels an ambiguous denial `expected`, and an active assignment that still fails
+admission is reported as a resolver defect rather than a user outcome.
 
 `report_missing_project_access --organization SLUG` remains the read-only
 worklist for finding members whose history sits in projects they are not admitted
@@ -167,75 +210,104 @@ to. It writes nothing; grants stay manual.
 
 ## 6. Evidence collection
 
-One record per organization. The record has three explicit stages, so a
-skeleton can never be presented as reviewed evidence:
+One record per organization. The record has four explicit stages, so a skeleton
+can never be presented as reviewed evidence:
 
 | Stage | Produced by | Meaning |
 |---|---|---|
 | `template` | `--template` | Blank skeleton with the open problems. Proves nothing; never rollout-ready. |
 | `populated` | a normal run | Built from actual captured observations, not yet reviewed. Never rollout-ready. |
-| `approved` | the same run with `--approve` | Reviewed and approved by the named release owner. Only this stage can become rollout-ready. |
+| `reviewed` | the same run with `--review` | The named reviewer and date are recorded. Still **not** approved and never rollout-ready. |
+| `approved` | the same run with `--approval FILE` | Carries a release-owner approval document. Readiness additionally needs that approval to verify against a trust source — see below. |
+
+The organization is identified by UUID and resolved against the `Organization`
+table; a slug, a display name or a free-text label is not an identity and is
+refused. Every denial and coverage line must carry that same organization id: a
+missing, foreign or mixed tenant is refused, never re-labelled or silently
+dropped.
 
 Build the skeleton before the cycle, if useful:
 
 ```bash
-python manage.py report_shadow_evidence --organization acme --template
+python manage.py report_shadow_evidence --organization-id <organization-uuid> --template
 ```
 
-After the cycle, build the populated record, then re-run it with `--approve` at
-review time:
+After the cycle, build the populated record, then re-run it with `--review` at
+review time (same arguments plus the reviewer and date):
 
 ```bash
 python manage.py report_shadow_evidence \
-  --organization acme \
+  --organization-id 8b1c…-… \
   --environment staging \
   --commit <deployed-commit-sha> \
   --start 2026-11-23T08:00:00+00:00 \
   --end 2026-11-24T08:00:00+00:00 \
-  --roles owner,admin,member,project_lead,project_contributor,observer,external \
-  --workflows html_views,api_endpoints,detail_access,lists,search,dashboards \
   --records /var/log/deskflow/shadow.log \
   --reviewer "Release owner" \
   --review-date 2026-11-24 \
   --unresolved 0 \
   --grant "project 9f2…: granted project_contributor to 41c…" \
   --fix "resolver: scope project before admission (commit abc1234)" \
-  --output shadow-evidence-acme.json \
-  --approve \
-  --require-ready
+  --output shadow-evidence-8b1c.json \
+  --review
 ```
 
 What the command guarantees:
 
 - It runs only while `ACCESS_CONTROL_MODE=shadow`; in `legacy` or `enforce` it
   refuses, and it never changes the setting.
-- Denial counts come from the log alone, so the record cannot claim a
-  distribution the log does not show.
-- Records from more than one organization are refused: one record, one tenant.
+- The organization is resolved from the database, and every captured line must
+  belong to it. One record, one verified tenant.
+- Denial counts come from the log alone, and the covered role and workflow
+  categories are derived from the captured coverage lines, not from an operator's
+  list. The command has no `--roles`, `--workflows` or `--approve` option.
 - Unclassified denials are added to `unresolved_denials`; they cannot be set to
-  zero by hand.
+  zero by hand, and any remaining unresolved denial blocks readiness.
 - A log line with an unexpected field is refused, and the error names the field
   but never its value, so pasted content cannot leak into a terminal or the file.
 - `--require-ready` exits non-zero while any §8.8 condition fails; the JSON is
   still written so the reviewer can see exactly what is missing.
 - It is read-only: no membership, role, session or setting is written.
 
-The record contains: organization identifier, environment, deployed commit,
-observation start/end, covered role categories, declared workflow categories,
-the workflow identifiers actually observed, total denials, denial counts by
-class, the unclassified count, representative safe denial codes, object
-identifiers, unresolved count, corrective actions, approved membership grants,
-reviewer, review date, the mode it was collected in, the record stage, and
-`rollout_ready` with its `problems` list.
+The record contains: the verified organization identity (uuid and slug),
+environment, deployed commit, observation start/end, observed role categories,
+observed workflow categories, the workflow identifiers actually observed, the
+coverage-observation count, total denials, denial counts by class, the
+unclassified count, representative safe denial codes, object identifiers,
+unresolved count, corrective actions, approved membership grants, reviewer, review
+date, the mode it was collected in, the record stage, the approval document (if
+any), and `rollout_ready` with its `problems` list.
 
-`rollout_ready` is true only for an `approved` record. A populated record, a
-skeleton, any unclassified denial or any missing field keeps it false, and the
-`problems` list names each reason.
+`rollout_ready` is true only for an `approved` record whose approval verifies. A
+populated or reviewed record, a skeleton, any unobserved role or workflow, any
+unclassified denial, any unresolved denial or any missing field keeps it false,
+and the `problems` list names each reason.
 
 `--grant` and `--fix` are free-text notes written into the record. Keep them to
 the action, the decision and safe identifiers (project/team/membership ids);
 never paste a task title, comment body, email address or other content into
 them. Each entry must be a short single line.
+
+### Approval is not self-declaration
+
+`--review` records a review; it does not approve. `--approval FILE` attaches a
+JSON approval document naming the reviewer, organization, deployed commit, review
+date and the SHA-256 of the evidence content, so the approval is bound to the
+exact record and commit and any later edit invalidates it.
+
+That document only counts if the reviewer can be checked against a **trust
+source** — a deployment-controlled answer to "is this person an authorized
+release owner". This project has none: there is no release-owner directory,
+signing key, attestation service or identity binding, and §8.8 forbids inventing
+an attestation service for this gate. The external-membership readiness gate
+(§9.8) is likewise a written release artefact, not a verified identity.
+
+So `report_shadow_evidence` reports **every** claimed approval with the blocking
+problem `release-owner approval cannot be verified: this project has no configured
+trust source for release-owner identity`, and `rollout_ready` stays false. This is
+deliberate: an approval entered by the same operator who produced the evidence is
+not an authorized release approval. Resolving it is a project decision about the
+trust anchor, not a flag.
 
 ## 7. Reviewer responsibilities
 
@@ -243,9 +315,13 @@ The authorized release owner, not the operator:
 
 - [ ] Confirmed the environment and commit match the code proposed for
       enforcement.
-- [ ] Confirmed the cycle covered every organization in scope, every required
-      role category and every required workflow, for a complete working cycle.
-- [ ] Read every non-`expected` denial and agreed with its class.
+- [ ] Confirmed the organization in the record is the organization observed, and
+      that no evidence from another tenant is present.
+- [ ] Confirmed the cycle covered every organization in scope, and that the
+      record's observed role and workflow categories are the ones actually
+      exercised.
+- [ ] Read every non-`expected` denial and agreed with its class; confirmed a
+      revoked membership was classified as state, not as a missing grant.
 - [ ] Confirmed every `missing_intended_membership` was granted deliberately,
       or is counted as unresolved.
 - [ ] Confirmed every `resolver_or_integration_defect` was fixed and
@@ -254,22 +330,28 @@ The authorized release owner, not the operator:
       `invalid_stale_or_revoked_membership_or_session` was resolved at its
       source.
 - [ ] Confirmed `unclassified` and `unresolved_denials` are zero.
+- [ ] Recorded the approval through a mechanism the project can verify. Until a
+      trust source exists, record the review and treat approval as outstanding.
 - [ ] Stored the record with the release decision and dated the approval.
 
 ## 8. Completion criteria
 
 An observation cycle is complete only when, for every organization in scope:
 
-- the record was produced by `report_shadow_evidence --approve` with
-  `rollout_ready=true` (stage `approved`, not `populated` or `template`);
+- the record was produced with `rollout_ready=true` (stage `approved`, not
+  `populated`, `reviewed` or `template`);
+- the record's organization identity was resolved from the database and every
+  captured line belongs to it;
+- the covered role and workflow categories were observed in the captured
+  coverage lines, with none of the required categories missing;
 - the cycle spanned at least one full normal working cycle, with start and end
   recorded;
-- every required role category and workflow is listed;
 - every denial has exactly one class and none is `unclassified`;
 - no unexpected denial is unresolved and no approved grant is outstanding;
 - the observed code is the code proposed for enforcement (otherwise a fresh
   observation is required);
-- the authorized release owner signed and dated the record.
+- the release-owner approval verifies against the project's trust source, and
+  the record is signed and dated.
 
 Passing tests, a clean local run or a complete evidence file are **not** rollout
 approval and do not switch the mode.
@@ -279,13 +361,18 @@ approval and do not switch the mode.
 Switching to `enforce` is blocked while any of these is true:
 
 - any organization in scope has not completed its cycle;
+- the organization identity is missing or the log contains another tenant's
+  records;
+- any required role or workflow category was not observed;
 - any observed denial is unclassified;
 - any unexpected denial is unresolved;
 - an intended membership grant is still outstanding;
 - the observed code differs from the code proposed for enforcement, with no
   fresh observation of that code;
-- the evidence record is a template or merely populated, or is missing a
-  mandatory field.
+- the evidence record is a template, populated or merely reviewed, or is missing
+  a mandatory field;
+- the release-owner approval cannot be verified, which is currently always the
+  case because no trust source is configured.
 
 The release owner explicitly approves the evidence before the setting is
 changed; a passing command or an operator's decision is not approval.
@@ -308,5 +395,7 @@ abandoned.
 - Production migrations, primary-database changes or automated membership
   repair.
 - Phase 7 client surfaces, publishing or notification-audience work.
+- Treating a reviewer name, a `--review` run or an approval document as an
+  authorized release approval while no trust source exists.
 - Any claim that an observation happened when it was not run against
   representative deployed data with recorded evidence.
