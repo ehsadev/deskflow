@@ -38,6 +38,16 @@ reviewed evidence:
     trust source. Only this stage can become rollout-ready, and only when every
     other §8.8 condition holds.
 
+Every event also carries the build that emitted it and the moment it was
+emitted. The commit comes from the deployment-declared runtime identity
+(:mod:`apps.access.build_identity`) and the timestamp is generated at emission
+time in UTC by the application, never supplied by a request or an operator. A
+captured log is therefore usable as evidence only when every line names one
+deployed commit, carries a valid UTC timestamp inside the declared observation
+window, and that commit is the one the operator asserted. A log from another
+build, another tenant, another window or an older format is refused whole; it is
+never silently dropped, re-labelled or merged with a different build's lines.
+
 This project has no configured release-owner identity or signing trust anchor
 (see :mod:`apps.access.approval`). Approval is therefore unverifiable here and
 :func:`evidence_problems` reports that as an explicit blocker instead of
@@ -54,6 +64,7 @@ import re
 from collections.abc import Callable, Iterable
 from typing import Any, Final
 
+from . import build_identity
 from .approval import NO_TRUST_SOURCE, verify_approval
 from .catalog import INTERNAL_ONLY_PERMISSIONS, PERMISSIONS
 
@@ -135,12 +146,22 @@ RECORD_FIELDS: Final[frozenset[str]] = frozenset(
         "legacy_rule",
         "workflow",
         "classification",
+        "deployed_commit",
+        "observed_at",
     }
 )
 
-#: Every field a coverage line may carry: categorical metadata only.
+#: Every field a coverage line may carry: categorical metadata only, plus the
+#: build and emission time that make it attributable to a release and a window.
 COVERAGE_FIELDS: Final[frozenset[str]] = frozenset(
-    {"organization_id", "role_category", "workflow_category", "workflow"}
+    {
+        "organization_id",
+        "role_category",
+        "workflow_category",
+        "workflow",
+        "deployed_commit",
+        "observed_at",
+    }
 )
 
 #: The operational fields an evidence record must carry (§8.8).
@@ -149,8 +170,11 @@ REQUIRED_EVIDENCE_FIELDS: Final[tuple[str, ...]] = (
     "organization_id",
     "environment",
     "deployed_commit",
+    "deployed_commit_source",
     "observation_start",
     "observation_end",
+    "observed_first_event_at",
+    "observed_last_event_at",
     "role_categories",
     "workflow_categories",
     "workflows_observed",
@@ -564,11 +588,13 @@ def _record_shadow_coverage(request: Any, *, project: Any, team: Any) -> None:
 
     logger.info(
         "authorization_shadow_coverage organization_id=%s role_category=%s "
-        "workflow_category=%s workflow=%s",
+        "workflow_category=%s workflow=%s deployed_commit=%s observed_at=%s",
         organization_id,
         role_category,
         category,
         view_name,
+        build_identity.deployed_commit() or "-",
+        build_identity.observed_at(),
     )
 
 
@@ -582,6 +608,53 @@ def _remember(
         return True
     store.add(key)
     return False
+
+
+# --- Provenance ---------------------------------------------------------------
+
+
+def _iso_utc(value: str, field: str) -> dt.datetime:
+    """Parse an ISO 8601 timestamp that must be timezone-aware UTC.
+
+    A naive value or a local offset is refused: an observation window can only be
+    compared across processes if every timestamp is in the same zone.
+    """
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field} must be an ISO 8601 timestamp") from None
+    if parsed.tzinfo is None or parsed.utcoffset() != dt.timedelta(0):
+        raise ValueError(f"{field} must be timezone-aware UTC")
+    return parsed
+
+
+def _require_event_commit(event: dict[str, Any], kind: str) -> str:
+    """The lowercase commit an event carries, or ``ValueError`` naming the gap."""
+    commit = build_identity.normalize_commit(event.get("deployed_commit"))
+    if not commit:
+        raise ValueError(
+            f"a {kind} carries no deployed commit; collect the cycle with a build "
+            "that records it (a log from before build identity existed must be "
+            "recollected)"
+        )
+    return commit
+
+
+def _require_event_timestamp(event: dict[str, Any], kind: str) -> dt.datetime:
+    """The UTC emission time an event carries, or ``ValueError`` naming the gap."""
+    value = event.get("observed_at")
+    if not isinstance(value, str) or not value:
+        raise ValueError(
+            f"a {kind} carries no observation timestamp; old-format log lines "
+            "cannot be used as evidence and must be recollected"
+        )
+    try:
+        return _iso_utc(value, "observed_at")
+    except ValueError:
+        raise ValueError(
+            f"a {kind} carries an invalid observation timestamp; expected a UTC "
+            "ISO 8601 value"
+        ) from None
 
 
 # --- Parsing ------------------------------------------------------------------
@@ -634,6 +707,8 @@ def parse_record(line: str) -> dict[str, str] | None:
             raise ValueError(f"malformed {key}")
     if fields["workflow"] != "-" and not _WORKFLOW_RE.match(fields["workflow"]):
         raise ValueError("malformed workflow")
+    fields["deployed_commit"] = _require_event_commit(fields, "shadow record")
+    _require_event_timestamp(fields, "shadow record")
     return fields
 
 
@@ -671,6 +746,8 @@ def parse_coverage(line: str) -> dict[str, str] | None:
         raise ValueError("unknown coverage workflow category")
     if not _WORKFLOW_RE.match(fields["workflow"]):
         raise ValueError("malformed coverage workflow")
+    fields["deployed_commit"] = _require_event_commit(fields, "coverage record")
+    _require_event_timestamp(fields, "coverage record")
     return fields
 
 
@@ -679,6 +756,66 @@ def parse_coverage(line: str) -> dict[str, str] | None:
 
 def _as_list(values: Iterable[str]) -> list[str]:
     return [str(value) for value in values]
+
+
+def _collect_provenance(
+    records: list[dict[str, Any]],
+    coverage: list[dict[str, Any]],
+    *,
+    requested_commit: str,
+    requested_start: str,
+    requested_end: str,
+) -> dict[str, Any] | None:
+    """Derive the build and the observed interval from the captured events.
+
+    ``None`` means there is nothing captured yet (a template). Otherwise every
+    event must carry one deployed commit, a valid UTC timestamp inside the
+    declared window, and that commit must be the one the operator asserted with
+    ``--commit``. The assertion is checked against the events; it is never their
+    source. Anything else raises ``ValueError`` — a foreign, mixed-build,
+    out-of-window or old-format line is refused, never dropped or re-labelled.
+    """
+    events = [("denial record", record) for record in records]
+    events.extend(("coverage record", event) for event in coverage)
+    if not events:
+        return None
+
+    window_start = _iso_utc(requested_start, "observation_start")
+    window_end = _iso_utc(requested_end, "observation_end")
+    if not window_start < window_end:
+        raise ValueError("observation_start must be before observation_end")
+
+    asserted = build_identity.normalize_commit(requested_commit)
+    if not asserted:
+        raise ValueError(
+            "the requested commit is missing or malformed; give the release's "
+            "commit id (7-40 hexadecimal characters)"
+        )
+
+    commit: str | None = None
+    stamps: list[dt.datetime] = []
+    for kind, event in events:
+        event_commit = _require_event_commit(event, kind)
+        if commit is None:
+            commit = event_commit
+        elif event_commit != commit:
+            raise ValueError(
+                "the captured events belong to different deployed commits; "
+                "collect one build's log"
+            )
+        at = _require_event_timestamp(event, kind)
+        if at < window_start or at > window_end:
+            raise ValueError(
+                f"a {kind} was observed outside the declared observation window"
+            )
+        stamps.append(at)
+
+    if commit != asserted:
+        raise ValueError(
+            "the requested commit does not match the commit recorded in the "
+            "captured events"
+        )
+    return {"commit": commit, "first": min(stamps), "last": max(stamps)}
 
 
 def build_evidence(
@@ -700,6 +837,7 @@ def build_evidence(
     unresolved_denials: int = 0,
     corrective_actions: Iterable[str] = (),
     membership_grants: Iterable[str] = (),
+    runtime_commit: str | None = None,
 ) -> dict[str, Any]:
     """Assemble one §8.8 evidence record for one verified organization.
 
@@ -709,6 +847,14 @@ def build_evidence(
     role/workflow coverage are derived from the captured records alone, so the
     record cannot claim a distribution or a coverage its own log does not show.
     ``unresolved_denials`` is never allowed below the unclassified count.
+
+    ``deployed_commit`` is the operator's assertion, not the source of the
+    record: the recorded commit, and the observed first/last event timestamps,
+    are derived from the captured events, and the assertion must equal that
+    commit. ``runtime_commit`` is the build the process itself declares; when it
+    is omitted the deployment-declared setting is read, and a process that
+    declares no commit (or a different one) leaves the record blocked rather
+    than claiming provenance it cannot show.
 
     ``record_status`` is explicit: a caller must say ``reviewed`` or ``approved``
     to produce evidence past the populated stage, and readiness additionally
@@ -731,6 +877,14 @@ def build_evidence(
         _require_same_organization(record, organization_id, "denial record")
     for event in parsed_coverage:
         _require_same_organization(event, organization_id, "coverage record")
+
+    provenance = _collect_provenance(
+        parsed_records,
+        parsed_coverage,
+        requested_commit=deployed_commit,
+        requested_start=observation_start,
+        requested_end=observation_end,
+    )
 
     counts = {classification: 0 for classification in CLASSIFICATIONS}
     codes: set[str] = set()
@@ -770,9 +924,20 @@ def build_evidence(
         "organization": organization,
         "organization_id": organization_id,
         "environment": environment,
-        "deployed_commit": deployed_commit,
+        "deployed_commit": (
+            provenance["commit"]
+            if provenance is not None
+            else build_identity.normalize_commit(deployed_commit)
+        ),
+        "deployed_commit_source": build_identity.SOURCE,
         "observation_start": observation_start,
         "observation_end": observation_end,
+        "observed_first_event_at": (
+            provenance["first"].isoformat() if provenance is not None else ""
+        ),
+        "observed_last_event_at": (
+            provenance["last"].isoformat() if provenance is not None else ""
+        ),
         "role_categories": sorted(role_categories),
         "workflow_categories": sorted(workflow_categories),
         "workflows_observed": sorted(workflows)[:50],
@@ -792,6 +957,15 @@ def build_evidence(
         "approval": approval,
     }
     problems = evidence_problems(evidence, trust_source=trust_source)
+    runtime = (
+        build_identity.deployed_commit()
+        if runtime_commit is None
+        else build_identity.normalize_commit(runtime_commit)
+    )
+    if not runtime:
+        problems.insert(0, build_identity.UNDECLARED)
+    elif provenance is not None and runtime != provenance["commit"]:
+        problems.insert(0, build_identity.MISMATCH)
     evidence["rollout_ready"] = not problems
     evidence["problems"] = problems
     return evidence
@@ -844,6 +1018,8 @@ def evidence_problems(
             "role_categories",
             "workflow_categories",
             "workflows_observed",
+            "observed_first_event_at",
+            "observed_last_event_at",
             "coverage_observations",
             "denial_counts",
             "denials_observed",
@@ -882,6 +1058,7 @@ def evidence_problems(
 
     start = record.get("observation_start")
     end = record.get("observation_end")
+    window: tuple[dt.datetime, dt.datetime] | None = None
     if isinstance(start, str) and isinstance(end, str):
         try:
             started = dt.datetime.fromisoformat(start)
@@ -898,6 +1075,52 @@ def evidence_problems(
             else:
                 if not ordered:
                     problems.append("observation_end must be after observation_start")
+                else:
+                    window = (started, ended)
+
+    # The observed event span is derived from the captured timestamps, so a
+    # record can be checked against the window it claims without re-reading the
+    # log. A record built from events must carry it, and it must lie inside the
+    # declared window.
+    first_event = record.get("observed_first_event_at")
+    last_event = record.get("observed_last_event_at")
+    if first_event or last_event:
+        try:
+            first_at = _iso_utc(first_event, "observed_first_event_at")
+            last_at = _iso_utc(last_event, "observed_last_event_at")
+        except ValueError as exc:
+            problems.append(str(exc))
+        else:
+            if last_at < first_at:
+                problems.append(
+                    "observed_first_event_at must not be after observed_last_event_at"
+                )
+            if window is not None:
+                try:
+                    inside = first_at >= window[0] and last_at <= window[1]
+                except TypeError:
+                    problems.append(
+                        "observed event timestamps must share a timezone style "
+                        "with the observation window"
+                    )
+                else:
+                    if not inside:
+                        problems.append(
+                            "the observed events must lie inside the declared "
+                            "observation window"
+                        )
+    else:
+        denials = record.get("denials_observed")
+        observations = record.get("coverage_observations")
+        captured = any(
+            isinstance(value, int) and not isinstance(value, bool) and value > 0
+            for value in (denials, observations)
+        )
+        if captured:
+            problems.append(
+                "observed_first_event_at and observed_last_event_at are required "
+                "for a record built from captured events"
+            )
 
     categories = record.get("role_categories")
     if isinstance(categories, list):

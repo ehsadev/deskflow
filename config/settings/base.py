@@ -345,3 +345,11 @@ ACCESS_ROLE_DUAL_WRITE = env.bool("ACCESS_ROLE_DUAL_WRITE", default=False)
 # set only after the External Membership Readiness Gate (migration plan §9.8) is
 # satisfied and approved for that environment; no admin screen or API exposes it.
 EXTERNAL_MEMBERSHIP_ROLLOUT = env.str("EXTERNAL_MEMBERSHIP_ROLLOUT", default="disabled")
+
+# Deployment build identity (migration plan §8.8).
+# The Git commit the running release was installed from, set by the deployment
+# process in the environment that starts it. Shadow Mode observation events carry
+# it, and evidence refuses events without it, so an undeclared value keeps
+# operational evidence blocked instead of guessing. It is deployment-declared
+# metadata, not attested build provenance: see `apps/access/build_identity.py`.
+DEPLOYED_COMMIT = env.str("DJANGO_DEPLOYED_COMMIT", default="")

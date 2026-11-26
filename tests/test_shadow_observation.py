@@ -23,6 +23,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from apps.access.approval import NO_TRUST_SOURCE, verify_approval
+from apps.access.build_identity import MISMATCH, SOURCE, UNDECLARED
 from apps.access.integration import decision
 from apps.access.management.commands.report_shadow_evidence import Command
 from apps.access.observation import (
@@ -71,6 +72,8 @@ from .factories import (
 ORGANIZATION_ID = "11111111-1111-1111-1111-111111111111"
 OTHER_ORGANIZATION_ID = "44444444-4444-4444-4444-444444444444"
 COMMIT = "5da5720455125ea52f2519145f8bb1df12e3fca1"
+OTHER_COMMIT = "a" * 40
+OBSERVED_AT = "2026-11-23T09:00:00+00:00"
 
 WORKFLOW_NAMES = {
     HTML_VIEWS: "organizations:detail",
@@ -93,12 +96,15 @@ def shadow_line(
     legacy_rule: str = "member",
     workflow: str = "tasks:detail",
     classification: str = MISSING_INTENDED_MEMBERSHIP,
+    deployed_commit: str = COMMIT,
+    observed_at: str = OBSERVED_AT,
 ) -> str:
     return (
         f"authorization_shadow code={code} legacy={legacy} new={new} "
         f"user_id={user_id} organization_id={organization_id} "
         f"object_id={object_id} legacy_rule={legacy_rule} workflow={workflow} "
-        f"classification={classification}"
+        f"classification={classification} deployed_commit={deployed_commit} "
+        f"observed_at={observed_at}"
     )
 
 
@@ -108,11 +114,14 @@ def coverage_line(
     role_category: str = "member",
     workflow_category: str = DETAIL_ACCESS,
     workflow: str = "tasks:detail",
+    deployed_commit: str = COMMIT,
+    observed_at: str = OBSERVED_AT,
 ) -> str:
     return (
         f"authorization_shadow_coverage organization_id={organization_id} "
         f"role_category={role_category} workflow_category={workflow_category} "
-        f"workflow={workflow}"
+        f"workflow={workflow} deployed_commit={deployed_commit} "
+        f"observed_at={observed_at}"
     )
 
 
@@ -600,6 +609,7 @@ class RecordParsingTests(SimpleTestCase):
             parse_record(shadow_line(workflow="tasks detail"))
 
 
+@override_settings(DEPLOYED_COMMIT=COMMIT)
 class EvidenceRecordTests(SimpleTestCase):
     def test_evidence_carries_every_mandatory_field(self):
         evidence = build_evidence(**evidence_kwargs())
@@ -735,9 +745,9 @@ class EvidenceRecordTests(SimpleTestCase):
         self.assertFalse(evidence["rollout_ready"])
         self.assertIn("unresolved_denials must be zero", evidence["problems"])
 
-    def test_a_malformed_commit_blocks_readiness(self):
-        evidence = build_evidence(**evidence_kwargs(deployed_commit="HEAD"))
-        self.assertFalse(evidence["rollout_ready"])
+    def test_a_malformed_requested_commit_is_refused(self):
+        with self.assertRaises(ValueError):
+            build_evidence(**evidence_kwargs(deployed_commit="HEAD"))
 
     def test_a_missing_reviewer_blocks_readiness(self):
         evidence = build_evidence(**evidence_kwargs(reviewer="   "))
@@ -805,6 +815,7 @@ class EvidenceRecordTests(SimpleTestCase):
         self.assertEqual(evidence_problems(evidence), evidence["problems"])
 
 
+@override_settings(DEPLOYED_COMMIT=COMMIT)
 class ApprovalTests(SimpleTestCase):
     def setUp(self):
         self.record = build_evidence(**evidence_kwargs())
@@ -853,7 +864,7 @@ class ApprovalTests(SimpleTestCase):
         self.assertIn("approval.organization_id does not match the evidence", problems)
 
 
-@override_settings(ACCESS_CONTROL_MODE="shadow")
+@override_settings(ACCESS_CONTROL_MODE="shadow", DEPLOYED_COMMIT=COMMIT)
 class EvidenceCommandTests(TestCase):
     def setUp(self):
         self.owner = make_user("evidence-owner@example.com")
@@ -1130,3 +1141,236 @@ class EvidenceCommandTests(TestCase):
             ),
             before,
         )
+
+    def test_a_log_from_another_commit_cannot_be_labelled(self):
+        self.write_records(
+            [
+                shadow_line(
+                    organization_id=self.organization_id,
+                    deployed_commit=OTHER_COMMIT,
+                )
+            ]
+        )
+        with self.assertRaises(CommandError) as caught:
+            call_command(
+                "report_shadow_evidence", **self.command_args(), stdout=io.StringIO()
+            )
+        self.assertIn("does not match the commit recorded", str(caught.exception))
+
+    def test_an_old_format_log_line_is_refused(self):
+        line = shadow_line(organization_id=self.organization_id).replace(
+            f" deployed_commit={COMMIT} observed_at={OBSERVED_AT}", ""
+        )
+        self.write_records([line])
+        with self.assertRaises(CommandError) as caught:
+            call_command(
+                "report_shadow_evidence", **self.command_args(), stdout=io.StringIO()
+            )
+        self.assertIn("deployed_commit", str(caught.exception))
+        self.assertIn("observed_at", str(caught.exception))
+
+    def test_an_event_outside_the_window_is_refused(self):
+        self.write_records(
+            [
+                shadow_line(
+                    organization_id=self.organization_id,
+                    observed_at="2026-11-25T09:00:00+00:00",
+                )
+            ]
+        )
+        with self.assertRaises(CommandError) as caught:
+            call_command(
+                "report_shadow_evidence", **self.command_args(), stdout=io.StringIO()
+            )
+        self.assertIn("observation window", str(caught.exception))
+
+    def test_the_record_carries_the_observed_build_and_window(self):
+        self.write_records(
+            [
+                shadow_line(organization_id=self.organization_id),
+                coverage_line(organization_id=self.organization_id),
+            ]
+        )
+        output = io.StringIO()
+        call_command("report_shadow_evidence", **self.command_args(), stdout=output)
+        evidence = json.loads(output.getvalue())
+        self.assertEqual(evidence["deployed_commit"], COMMIT)
+        self.assertEqual(evidence["deployed_commit_source"], SOURCE)
+        self.assertEqual(evidence["observed_first_event_at"], OBSERVED_AT)
+        self.assertEqual(evidence["observed_last_event_at"], OBSERVED_AT)
+
+
+class ProvenanceParsingTests(SimpleTestCase):
+    def test_a_denial_record_carries_build_and_timestamp(self):
+        record = parse_record(shadow_line())
+        self.assertEqual(record["deployed_commit"], COMMIT)
+        self.assertEqual(record["observed_at"], OBSERVED_AT)
+
+    def test_a_coverage_record_carries_build_and_timestamp(self):
+        event = parse_coverage(coverage_line())
+        self.assertEqual(event["deployed_commit"], COMMIT)
+        self.assertEqual(event["observed_at"], OBSERVED_AT)
+
+    def test_a_missing_build_identity_is_refused(self):
+        line = shadow_line().replace(f" deployed_commit={COMMIT}", "")
+        with self.assertRaises(ValueError) as caught:
+            parse_record(line)
+        self.assertIn("deployed_commit", str(caught.exception))
+
+    def test_a_missing_timestamp_is_refused(self):
+        line = coverage_line().replace(f" observed_at={OBSERVED_AT}", "")
+        with self.assertRaises(ValueError) as caught:
+            parse_coverage(line)
+        self.assertIn("observed_at", str(caught.exception))
+
+    def test_a_malformed_timestamp_is_refused(self):
+        for value in ("not-a-time", "2026-11-23", "2026-11-23T09:00:00"):
+            with self.assertRaises(ValueError):
+                parse_record(shadow_line(observed_at=value))
+
+    def test_a_non_utc_timestamp_is_refused(self):
+        with self.assertRaises(ValueError):
+            parse_coverage(coverage_line(observed_at="2026-11-23T09:00:00+02:00"))
+
+    def test_an_invalid_commit_identifier_is_refused(self):
+        for value in ("HEAD", "-", "latest", "abc"):
+            with self.assertRaises(ValueError):
+                parse_record(shadow_line(deployed_commit=value))
+
+    def test_an_uppercase_commit_is_normalized(self):
+        record = parse_record(shadow_line(deployed_commit=COMMIT.upper()))
+        self.assertEqual(record["deployed_commit"], COMMIT)
+
+
+@override_settings(DEPLOYED_COMMIT=COMMIT)
+class EvidenceProvenanceTests(SimpleTestCase):
+    def test_valid_events_from_the_requested_build_are_accepted(self):
+        evidence = build_evidence(**evidence_kwargs())
+        self.assertEqual(evidence["deployed_commit"], COMMIT)
+        self.assertEqual(evidence["observed_first_event_at"], OBSERVED_AT)
+        self.assertEqual(evidence["observed_last_event_at"], OBSERVED_AT)
+        self.assertEqual(evidence["deployed_commit_source"], SOURCE)
+        self.assertNotIn(UNDECLARED, evidence["problems"])
+        self.assertNotIn(MISMATCH, evidence["problems"])
+
+    def test_mixed_commits_in_one_log_are_refused(self):
+        records = [
+            parse_record(shadow_line()),
+            parse_record(shadow_line(deployed_commit=OTHER_COMMIT)),
+        ]
+        with self.assertRaises(ValueError) as caught:
+            build_evidence(**evidence_kwargs(records=records))
+        self.assertIn("different deployed commits", str(caught.exception))
+
+    def test_a_coverage_event_from_another_build_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            build_evidence(
+                **evidence_kwargs(
+                    coverage=[
+                        parse_coverage(coverage_line(deployed_commit=OTHER_COMMIT))
+                    ]
+                )
+            )
+        self.assertIn("different deployed commits", str(caught.exception))
+
+    def test_a_log_from_another_commit_cannot_take_the_requested_label(self):
+        with self.assertRaises(ValueError) as caught:
+            build_evidence(**evidence_kwargs(deployed_commit=OTHER_COMMIT))
+        self.assertIn("does not match the commit recorded", str(caught.exception))
+
+    def test_a_missing_deployed_commit_assertion_is_refused(self):
+        with self.assertRaises(ValueError):
+            build_evidence(**evidence_kwargs(deployed_commit=""))
+
+    def test_an_event_before_the_window_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            build_evidence(
+                **evidence_kwargs(observation_start="2026-11-23T10:00:00+00:00")
+            )
+        self.assertIn("observation window", str(caught.exception))
+
+    def test_an_event_after_the_window_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            build_evidence(
+                **evidence_kwargs(
+                    observation_start="2026-11-22T08:00:00+00:00",
+                    observation_end="2026-11-23T08:00:00+00:00",
+                )
+            )
+        self.assertIn("observation window", str(caught.exception))
+
+    def test_an_old_format_record_cannot_produce_evidence(self):
+        record = {
+            key: value
+            for key, value in parse_record(shadow_line()).items()
+            if key not in {"deployed_commit", "observed_at"}
+        }
+        with self.assertRaises(ValueError) as caught:
+            build_evidence(**evidence_kwargs(records=[record]))
+        self.assertIn("no deployed commit", str(caught.exception))
+
+    def test_a_record_without_an_event_window_is_not_ready(self):
+        evidence = build_evidence(**evidence_kwargs())
+        stripped = dict(evidence, observed_first_event_at="", observed_last_event_at="")
+        self.assertTrue(
+            any(
+                "observed_first_event_at" in problem
+                for problem in evidence_problems(stripped)
+            )
+        )
+
+    def test_a_process_without_a_declared_build_blocks_readiness(self):
+        with self.settings(DEPLOYED_COMMIT=""):
+            evidence = build_evidence(**evidence_kwargs())
+        self.assertIn(UNDECLARED, evidence["problems"])
+        self.assertFalse(evidence["rollout_ready"])
+
+    def test_a_process_deployed_at_another_commit_blocks_readiness(self):
+        with self.settings(DEPLOYED_COMMIT=OTHER_COMMIT):
+            evidence = build_evidence(**evidence_kwargs())
+        self.assertIn(MISMATCH, evidence["problems"])
+        self.assertFalse(evidence["rollout_ready"])
+
+    def test_a_malformed_declared_build_reads_as_undeclared(self):
+        with self.settings(DEPLOYED_COMMIT="HEAD"):
+            evidence = build_evidence(**evidence_kwargs())
+        self.assertIn(UNDECLARED, evidence["problems"])
+
+
+@override_settings(ACCESS_CONTROL_MODE="shadow", DEPLOYED_COMMIT=COMMIT)
+class LoggingFailureTests(TestCase):
+    def setUp(self):
+        self.owner = make_user("logger-owner@example.com")
+        self.member = make_user("logger-member@example.com")
+        self.organization = make_org("Logger", self.owner)
+        add_member(self.organization, self.member)
+        self.project = make_project(self.organization, self.owner)
+        self.membership = Membership.objects.get(
+            organization=self.organization, user=self.member
+        )
+        self.request = SimpleNamespace(
+            user=self.member,
+            organization=self.organization,
+            membership=self.membership,
+            session={AUTHORIZATION_VERSIONS_KEY: {str(self.organization.pk): 0}},
+        )
+
+    def test_a_denial_logging_failure_never_changes_the_decision(self):
+        with mock.patch(
+            "apps.access.integration.logger.warning",
+            side_effect=RuntimeError("logging is broken"),
+        ):
+            allowed = decision(
+                self.request, "task.view", project=self.project, legacy="member"
+            )
+        self.assertTrue(allowed)
+
+    def test_a_coverage_logging_failure_never_changes_the_decision(self):
+        with mock.patch(
+            "apps.access.observation.logger.info",
+            side_effect=RuntimeError("logging is broken"),
+        ):
+            allowed = decision(
+                self.request, "task.view", project=self.project, legacy="member"
+            )
+        self.assertTrue(allowed)

@@ -52,6 +52,7 @@ from django.core.exceptions import ImproperlyConfigured, PermissionDenied
 from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404
 
+from .build_identity import deployed_commit, observed_at
 from .catalog import PERMISSIONS
 from .mode import ENFORCE, LEGACY, access_control_mode
 
@@ -189,10 +190,13 @@ def record_shadow_denial(
 ) -> None:
     """Log one safe Shadow Mode record for a denial the new policy makes.
 
-    The record carries identifiers, the permission code and the §8.8 denial
-    class only. It never contains a task title, a comment body, an email, a token,
-    a role name or any other object content (design §8.8, migration plan §8.1).
-    Nothing is written to the database and nothing changes the response.
+    The record carries identifiers, the permission code, the §8.8 denial class,
+    the deployed commit from the runtime build identity and a UTC timestamp
+    generated here at emission time. It never contains a task title, a comment
+    body, an email, a token, a role name or any other object content (design
+    §8.8, migration plan §8.1). Nothing is written to the database and nothing
+    changes the response: a logging failure is swallowed, because losing one
+    evidence line must never turn into a different authorization answer.
 
     The class is advisory evidence, not a second decision: classification is
     read-only and any failure is recorded as ``unclassified`` so a denial that
@@ -215,20 +219,27 @@ def record_shadow_denial(
 
     user = getattr(request, "user", None)
     organization = getattr(request, "organization", None)
-    logger.warning(
-        "authorization_shadow code=%s legacy=%s new=%s user_id=%s "
-        "organization_id=%s object_id=%s legacy_rule=%s workflow=%s "
-        "classification=%s",
-        code,
-        "allow" if legacy_allowed else "deny",
-        "allow" if resolved else "deny",
-        _object_id(user),
-        _object_id(organization),
-        _object_id(obj, project, team),
-        legacy_rule,
-        _workflow(request),
-        classification,
-    )
+    try:
+        logger.warning(
+            "authorization_shadow code=%s legacy=%s new=%s user_id=%s "
+            "organization_id=%s object_id=%s legacy_rule=%s workflow=%s "
+            "classification=%s deployed_commit=%s observed_at=%s",
+            code,
+            "allow" if legacy_allowed else "deny",
+            "allow" if resolved else "deny",
+            _object_id(user),
+            _object_id(organization),
+            _object_id(obj, project, team),
+            legacy_rule,
+            _workflow(request),
+            classification,
+            deployed_commit() or "-",
+            observed_at(),
+        )
+    except Exception:
+        # Evidence is diagnostic. A broken handler must not change the answer
+        # the caller already computed, nor raise out of the request path.
+        return
 
 
 def decision(

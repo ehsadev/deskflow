@@ -14,7 +14,13 @@ Identity and coverage are not operator declarations:
   identifier. A missing, foreign or mixed tenant is refused, never re-labelled or
   silently dropped;
 * covered role and workflow categories are derived from the coverage lines the
-  gate actually wrote. The command has no option to declare them.
+  gate actually wrote. The command has no option to declare them;
+* the deployed commit and the observation window are checked against the events.
+  Every captured line carries the build that emitted it and a UTC emission time;
+  the record's commit is derived from those lines, `--commit` is only an
+  assertion that must match, and an event outside `--start`/`--end`, from another
+  build, or in the old pre-provenance format is refused rather than skipped. A
+  log that cannot show its build is recollected, not re-labelled.
 
 Four stages are explicit, so a skeleton is never mistaken for reviewed evidence:
 
@@ -78,17 +84,21 @@ class Command(BaseCommand):
         parser.add_argument(
             "--commit",
             dest="deployed_commit",
-            help="Commit the observed environment was deployed at.",
+            help="The commit the observed environment was deployed at. It is "
+            "an assertion: every captured event must carry the same commit, "
+            "which is what the record records.",
         )
         parser.add_argument(
             "--start",
             dest="observation_start",
-            help="Observation start, ISO 8601.",
+            help="Observation start, ISO 8601 UTC. Every captured event must "
+            "fall inside this window.",
         )
         parser.add_argument(
             "--end",
             dest="observation_end",
-            help="Observation end, ISO 8601.",
+            help="Observation end, ISO 8601 UTC. Every captured event must "
+            "fall inside this window.",
         )
         parser.add_argument(
             "--records",
