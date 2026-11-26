@@ -29,7 +29,11 @@ procedure that satisfies it; where the two disagree, §8.8 wins.
 
 ## 0. Preconditions
 
-- [ ] The change to observe is deployed at a single known commit; record it.
+- [ ] The change to observe is deployed at a single known commit, and the
+      process that serves the cycle declares it through
+      `DJANGO_DEPLOYED_COMMIT` (see "Build identity" below). Without that
+      value every event records `deployed_commit=-` and the evidence command
+      refuses the log, because no build can be shown to have produced it.
 - [ ] The environment is representative of the intended deployment (same code,
       middleware and authorization data shape).
 - [ ] `ACCESS_CONTROL_MODE=shadow` is deployed through configuration, not a
@@ -45,9 +49,40 @@ procedure that satisfies it; where the two disagree, §8.8 wins.
 
 ```bash
 python manage.py check
-python manage.py shell -c "from django.conf import settings; print(settings.ACCESS_CONTROL_MODE, settings.EXTERNAL_MEMBERSHIP_ROLLOUT)"
-# expect: shadow disabled
+python manage.py shell -c "from django.conf import settings; print(settings.ACCESS_CONTROL_MODE, settings.EXTERNAL_MEMBERSHIP_ROLLOUT, settings.DEPLOYED_COMMIT)"
+# expect: shadow disabled <the released commit sha>
 ```
+
+### Build identity
+
+Shadow Mode records **which build** emitted each event and **when**. The commit
+comes from `DJANGO_DEPLOYED_COMMIT`, read into `settings.DEPLOYED_COMMIT`
+(`apps/access/build_identity.py`), which the deployment process sets in the same
+environment that starts Django:
+
+```
+DJANGO_DEPLOYED_COMMIT=$(git rev-parse HEAD)   # set at release time, in the service environment
+```
+
+The value must be 7–40 hexadecimal characters; anything else (`HEAD`, a tag, a
+branch name, an empty string) reads as *no build identity*, so events record
+`deployed_commit=-` and evidence refuses them rather than guessing.
+
+This is **deployment-declared metadata, not attested provenance**. The project
+has no image build, build server or signed artefact the process could read back,
+so the application can prove only that every event carries the same commit the
+process was started with — not that the files on disk match that commit. The
+evidence record says so: `deployed_commit_source` is
+`deployment_declared_environment`, and a process that declares no commit, or a
+commit different from the captured events, leaves `rollout_ready` false with an
+explicit blocker. Treat a configured deployment variable, a reviewed release
+directory and the recorded commit as the available evidence; do not describe the
+build as cryptographically verified.
+
+Event timestamps are **not** operator input either: the application writes
+`observed_at` as a timezone-aware UTC ISO 8601 value at emission time
+(`datetime.now(datetime.UTC)`, second resolution). A line whose timestamp is
+missing, naive, not UTC or not inside the declared window is refused.
 
 ## 1. Safe representative data
 
@@ -127,10 +162,11 @@ Two read-only emission points write a coverage line, and only in `shadow`:
   `project_contributor` and `observer` are observed from the scopes those roles
   actually use.
 
-The line is categorical and application-controlled:
+The line is categorical and application-controlled, and carries the build and
+emission time like every denial line:
 
 ```
-authorization_shadow_coverage organization_id=<uuid> role_category=member workflow_category=detail_access workflow=tasks:detail
+authorization_shadow_coverage organization_id=<uuid> role_category=member workflow_category=detail_access workflow=tasks:detail deployed_commit=<sha> observed_at=2026-11-23T09:14:03+00:00
 ```
 
 A role key outside the required set (for example a team role or a custom role) is
@@ -164,16 +200,18 @@ command line cannot produce coverage.
 - Work that does not pass through the tenant middleware (management commands,
   scripts, background jobs) emits neither denial nor coverage lines. It is not
   part of an observed request cycle.
-- Records written before the classification or coverage fields existed are
-  refused by the evidence command (a missing field is not guessed). Collect the
-  cycle with the observed commit, not with older log lines.
+- Records written before the build-identity and timestamp fields existed are
+  refused by the evidence command (a missing field is not guessed, and it cannot
+  show which build produced it). Such a log must be **recollected** with the
+  observed commit deployed and `DJANGO_DEPLOYED_COMMIT` set; it cannot be
+  relabelled after the fact.
 
 ## 4. Reading the records
 
 Each denial the new decision makes writes one line to `apps.access.shadow`:
 
 ```
-authorization_shadow code=task.view legacy=allow new=deny user_id=<uuid> organization_id=<uuid> object_id=<uuid> legacy_rule=member workflow=tasks:detail classification=missing_intended_membership
+authorization_shadow code=task.view legacy=allow new=deny user_id=<uuid> organization_id=<uuid> object_id=<uuid> legacy_rule=member workflow=tasks:detail classification=missing_intended_membership deployed_commit=<sha> observed_at=2026-11-23T09:14:02+00:00
 ```
 
 Identifiers, the permission code, the class and the matched workflow only —
@@ -183,8 +221,32 @@ application-controlled identifier; a request without a router match logs `-`.
 `new=deny` is the resolver's answer; `legacy=...` is what the user actually
 received, because `shadow` returns the legacy decision.
 
-Coverage lines are described in §3. Both kinds carry the organization id, so a
-log can always be attributed to exactly one tenant or refused.
+Coverage lines are described in §3. Both kinds carry the organization id, the
+deployed commit and the UTC emission time, so a log can always be attributed to
+exactly one tenant and one build, or refused.
+
+### Build and window verification
+
+The evidence command derives provenance from the events, not from the flags:
+
+- every captured line must carry `deployed_commit` and `observed_at`;
+- all lines must name the **same** commit; a mixed-build log is refused whole,
+  never split, merged or averaged;
+- every `observed_at` must be valid, timezone-aware UTC, and inside the
+  declared `--start`/`--end` window; an event before the start or after the end
+  invalidates the log rather than being silently dropped;
+- `--commit` is an **assertion** that must equal the commit the events carry;
+  the record's `deployed_commit` is the observed one, so labelling another
+  build's log with the requested commit fails;
+- the record also stores `observed_first_event_at` and
+  `observed_last_event_at`, the derived span of the events it was built from, so
+  a reviewer can check the window without re-reading the log;
+- the process that runs the command must itself declare the same commit
+  (`DJANGO_DEPLOYED_COMMIT`), otherwise the record is blocked with an explicit
+  provenance problem.
+
+A log that fails any of these is not partially usable evidence. Recollect the
+cycle; do not edit log lines, and do not pass a different `--commit`.
 
 ## 5. Denial classification
 
@@ -263,6 +325,11 @@ What the command guarantees:
   list. The command has no `--roles`, `--workflows` or `--approve` option.
 - Unclassified denials are added to `unresolved_denials`; they cannot be set to
   zero by hand, and any remaining unresolved denial blocks readiness.
+- The deployed commit and the observation window are verified against the
+  events, not taken from the flags. The record's commit is derived from the
+  captured lines, `--commit` must equal it, every event must lie inside
+  `--start`/`--end`, and a mixed-build, out-of-window or pre-provenance line is
+  refused whole. See "Build and window verification" in §4.
 - A log line with an unexpected field is refused, and the error names the field
   but never its value, so pasted content cannot leak into a terminal or the file.
 - `--require-ready` exits non-zero while any §8.8 condition fails; the JSON is
@@ -270,7 +337,9 @@ What the command guarantees:
 - It is read-only: no membership, role, session or setting is written.
 
 The record contains: the verified organization identity (uuid and slug),
-environment, deployed commit, observation start/end, observed role categories,
+environment, the deployed commit derived from the events and its source
+(`deployment_declared_environment`), observation start/end, the derived first and
+last event timestamps, observed role categories,
 observed workflow categories, the workflow identifiers actually observed, the
 coverage-observation count, total denials, denial counts by class, the
 unclassified count, representative safe denial codes, object identifiers,
@@ -369,6 +438,8 @@ Switching to `enforce` is blocked while any of these is true:
 - an intended membership grant is still outstanding;
 - the observed code differs from the code proposed for enforcement, with no
   fresh observation of that code;
+- the captured events do not name one deployed commit, lie outside the declared
+  window, or the running process does not declare the same commit;
 - the evidence record is a template, populated or merely reviewed, or is missing
   a mandatory field;
 - the release-owner approval cannot be verified, which is currently always the
