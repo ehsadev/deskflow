@@ -311,11 +311,13 @@ to have passed.
 
 ## Missing / not started
 
-- Access control migration phases 6–8, with phases 1–5 complete: phase 6 is the
-  resolver enforcement switch and Shadow Mode (not started); phase 7 is the
-  client surfaces, publishing services, and notification audience and payload
-  authorization; phase 8 drops the compatibility columns. Phase 5's columns exist
-  but nothing reads them yet.
+- Access control migration phases 6–8, with phases 1–5 complete: phase 6's
+  resolver, queryset policies, call-site conversion and Shadow Mode are
+  implemented and tested, but no Shadow Mode observation cycle (§8.8) has been
+  run, so `ACCESS_CONTROL_MODE` remains `legacy`; phase 7 is the client surfaces,
+  publishing services, and notification audience and payload authorization;
+  phase 8 drops the compatibility columns. Phase 5's columns exist but nothing
+  reads them yet.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
@@ -407,13 +409,13 @@ the file is read.
 
 ## Immediate next steps
 
-1. Implement access-control phase 6 — the resolver, the queryset policies, the
-   call-site conversion and the Shadow Mode observation cycle of §8.8 — from
-   `ACCESS_CONTROL_MIGRATION_PLAN.md` §8, after independent review and explicit
-   approval of this documentation update. Phase 5's schema is inert: nothing
-   filters on `visibility`/`audience` yet, `task.assign` enforcement and resolver
-   read-time denial remain phase 6, and `tasks/0006_team_not_null` remains a
-   later phase.
+1. Run the access-control phase 6 Shadow Mode observation cycle of §8.8 with
+   representative deployed data, following
+   `RUNBOOKS/PHASE6_SHADOW_OBSERVATION.md`: every organization and role category,
+   one full working cycle, classified denials and one complete evidence record
+   per organization. Enforcement stays out of scope until the authorized release
+   owner approves that evidence. `tasks/0006_team_not_null` remains a later
+   phase.
 2. Verify Telegram and WhatsApp live: register the bot webhook, connect a real
    Telegram account, obtain a Meta test number and approved template, verify a
    real phone number, and observe one notification plus its delivery receipts.
