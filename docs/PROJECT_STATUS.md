@@ -3,7 +3,7 @@
 > **Single source of truth.** If this file and any other document disagree, this
 > file is correct. Update it at the end of every phase.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-11-27
 **Version:** 0.1.0
 **Current phase:** 00–17, 19 and 20 complete; 18 has every application-level item
 complete with deployment verification still outstanding (see `ROADMAP.md`)
@@ -377,8 +377,9 @@ and an attested build identity. The deployed commit is deployment-declared, not
 attested, and that limitation is now its own blocker in `evidence_problems()`,
 so no record is rollout-ready while it holds. An image or build pipeline that
 attests the running artefact, rather than a value the deployment declares, is the
-prerequisite for stronger provenance and a separate, reviewed decision. Phase 7
-remains out of scope.
+prerequisite for stronger provenance. That decision is now recorded — see
+ADR-0007 below — but it is an architecture decision only: nothing is implemented,
+so the blocker still holds. Phase 7 remains out of scope.
 
 ## Partially implemented
 
@@ -398,7 +399,12 @@ remains out of scope.
   workflow categories, so `ACCESS_CONTROL_MODE` remains `legacy`; phase 7 is the
   client surfaces, publishing services, and notification audience and payload
   authorization; phase 8 drops the compatibility columns. Phase 5's columns
-  exist but nothing reads them yet.
+  exist but nothing reads them yet. ADR-0007
+  (`DECISIONS/ADR-0007-build-attestation.md`, accepted 2026-11-27) records the
+  architecture for the attested build identity — an offline-signed release
+  manifest re-verified in the running process — as a decision only. No manifest,
+  signature, key, pin file or verifier exists, so `UNATTESTED` still blocks every
+  evidence record.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
@@ -501,11 +507,13 @@ the file is read.
    without the second, `evidence_problems()` reports the unattested-build
    blocker for every record, so `rollout_ready` stays false even when the
    deployment declares the released commit and every captured event agrees with
-   it. Make the deployment set `DJANGO_DEPLOYED_COMMIT` from the released
-   revision in the service environment; without it every observation event
-   records `deployed_commit=-` and evidence is refused. Diagnostic observation
-   may run with declared metadata, but enforcement authorization needs both
-   prerequisites. Then run the access-control phase 6
+   it. The architecture for the second prerequisite is decided in ADR-0007;
+   implementing it is a separate, reviewed effort and none of it exists yet, so
+   the blocker stands. Make the deployment set `DJANGO_DEPLOYED_COMMIT` from the
+   released revision in the service environment; without it every observation
+   event records `deployed_commit=-` and evidence is refused. Diagnostic
+   observation may run with declared metadata, but enforcement authorization
+   needs both prerequisites. Then run the access-control phase 6
    Shadow Mode observation cycle of §8.8 with representative deployed data,
    following
    `RUNBOOKS/PHASE6_SHADOW_OBSERVATION.md`: every organization and role category,

@@ -44,7 +44,7 @@ Then, depending on the task: `SYSTEM_DESIGN.md` for workflow detail,
 | `ROADMAP.md` | Phase plan and completion ledger |
 | `PROJECT_STATUS.md` | Single source of truth for progress |
 | `CHANGELOG.md` | Notable changes per version |
-| `DECISIONS/` | ADR-0001 … ADR-0006 |
+| `DECISIONS/` | ADR-0001 … ADR-0007 |
 | `PHASE_REPORTS/` | One report per completed phase |
 | `RUNBOOKS/` | Operational procedures |
 | `RUNBOOKS/PHASE6_SHADOW_OBSERVATION.md` | Preparing, running and evidencing a Phase 6 Shadow Mode observation cycle |
