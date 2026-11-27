@@ -24,6 +24,13 @@ empty string, events record ``-``, the parser refuses them and evidence stays
 unbuilt. That is the fail-closed state required when no trustworthy runtime
 build identity exists.
 
+Because declared metadata is not provenance, :data:`UNATTESTED` is an
+independent readiness blocker: it is derived from the record alone, so it
+survives re-reading a saved record and cannot be cleared by a matching runtime
+commit, by an approval document or by an approval trust callback. Only a real
+build-attestation mechanism — a separate, reviewed project decision — could
+remove it, and none exists here.
+
 Timestamps are generated here, at emission time, in UTC, and are never taken
 from a request, a header or an operator's input.
 """
@@ -48,6 +55,15 @@ LIMITATION: Final = (
     "the deployed commit is declared by the deployment environment "
     "(DJANGO_DEPLOYED_COMMIT) and is not attested by a build system; the "
     "deployment process must set it from the released revision"
+)
+
+#: Blocking problem that no record can clear today: the commit is declared, and
+#: nothing ties the running code to it. Reported for every evidence record.
+UNATTESTED: Final = (
+    "the deployed build is not attested: the deployed commit is declared by the "
+    "deployment environment (DJANGO_DEPLOYED_COMMIT) and no build system "
+    "independently ties the running code to that commit, so rollout readiness "
+    "stays blocked until an attested build identity exists"
 )
 
 #: Blocking problem when the running process declares no build identity.
@@ -103,6 +119,7 @@ __all__ = [
     "MISMATCH",
     "SETTING",
     "SOURCE",
+    "UNATTESTED",
     "UNDECLARED",
     "deployed_commit",
     "normalize_commit",

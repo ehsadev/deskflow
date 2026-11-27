@@ -23,7 +23,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from apps.access.approval import NO_TRUST_SOURCE, verify_approval
-from apps.access.build_identity import MISMATCH, SOURCE, UNDECLARED
+from apps.access.build_identity import MISMATCH, SOURCE, UNATTESTED, UNDECLARED
 from apps.access.integration import decision
 from apps.access.management.commands.report_shadow_evidence import Command
 from apps.access.observation import (
@@ -49,6 +49,7 @@ from apps.access.observation import (
     classify_denial,
     evidence_digest,
     evidence_problems,
+    is_rollout_ready,
     parse_coverage,
     parse_record,
 )
@@ -679,7 +680,8 @@ class EvidenceRecordTests(SimpleTestCase):
         self.assertEqual(evidence["record_status"], POPULATED)
         self.assertFalse(evidence["rollout_ready"])
         self.assertEqual(
-            evidence["problems"], ["evidence has not been reviewed and approved"]
+            evidence["problems"],
+            ["evidence has not been reviewed and approved", UNATTESTED],
         )
 
     def test_a_reviewed_record_is_not_approved(self):
@@ -716,15 +718,25 @@ class EvidenceRecordTests(SimpleTestCase):
         self.assertFalse(evidence["rollout_ready"])
         self.assertIn(NO_TRUST_SOURCE, evidence["problems"])
 
-    def test_a_complete_approval_is_ready_only_with_a_trust_source(self):
+    def test_a_trusted_approval_cannot_clear_the_unattested_build_blocker(self):
         base = build_evidence(**evidence_kwargs())
         approval = approval_for(base)
         evidence = build_evidence(
             **evidence_kwargs(record_status=APPROVED, approval=approval),
             trust_source=lambda reviewer: reviewer == "Release owner",
         )
-        self.assertEqual(evidence["problems"], [])
-        self.assertTrue(evidence["rollout_ready"])
+        # The approval itself verifies; the unattested build is the only reason
+        # the record is still not rollout-ready.
+        self.assertEqual(
+            verify_approval(
+                evidence,
+                approval,
+                trust_source=lambda reviewer: reviewer == "Release owner",
+            ),
+            [],
+        )
+        self.assertEqual(evidence["problems"], [UNATTESTED])
+        self.assertFalse(evidence["rollout_ready"])
 
     def test_an_unclassified_denial_blocks_readiness(self):
         evidence = build_evidence(
@@ -1122,6 +1134,42 @@ class EvidenceCommandTests(TestCase):
         self.assertEqual(evidence["reviewer"], "Release owner")
         self.assertEqual(evidence["organization_id"], self.organization_id)
 
+    def test_a_complete_approved_record_is_still_blocked_by_unattested_build(self):
+        self.write_records(
+            [
+                shadow_line(organization_id=self.organization_id),
+                *self.coverage_lines(),
+            ]
+        )
+        base_path = os.path.join(self.directory, "base.json")
+        call_command(
+            "report_shadow_evidence",
+            **self.command_args(output=base_path),
+            stdout=io.StringIO(),
+        )
+        with open(base_path, encoding="utf-8") as handle:
+            base = json.load(handle)
+        approval_path = os.path.join(self.directory, "approval.json")
+        with open(approval_path, "w", encoding="utf-8") as handle:
+            json.dump(approval_for(base), handle)
+        output = io.StringIO()
+        call_command(
+            "report_shadow_evidence",
+            **self.command_args(approval=approval_path),
+            stdout=output,
+        )
+        evidence = json.loads(output.getvalue())
+        self.assertEqual(evidence["record_status"], APPROVED)
+        self.assertIn(UNATTESTED, evidence["problems"])
+        self.assertFalse(evidence["rollout_ready"])
+        with self.assertRaises(CommandError) as caught:
+            call_command(
+                "report_shadow_evidence",
+                **self.command_args(approval=approval_path, require_ready=True),
+                stdout=io.StringIO(),
+            )
+        self.assertIn("not attested", str(caught.exception))
+
     def test_the_command_never_writes_memberships_or_roles(self):
         before = (
             Membership.objects.count(),
@@ -1335,6 +1383,72 @@ class EvidenceProvenanceTests(SimpleTestCase):
         with self.settings(DEPLOYED_COMMIT="HEAD"):
             evidence = build_evidence(**evidence_kwargs())
         self.assertIn(UNDECLARED, evidence["problems"])
+
+
+@override_settings(DEPLOYED_COMMIT=COMMIT)
+class UnattestedProvenanceTests(SimpleTestCase):
+    def test_matching_runtime_and_event_commits_keep_the_blocker(self):
+        evidence = build_evidence(**evidence_kwargs())
+        self.assertEqual(evidence["deployed_commit"], COMMIT)
+        self.assertEqual(evidence["deployed_commit_source"], SOURCE)
+        self.assertNotIn(UNDECLARED, evidence["problems"])
+        self.assertNotIn(MISMATCH, evidence["problems"])
+        self.assertIn(UNATTESTED, evidence["problems"])
+        self.assertFalse(evidence["rollout_ready"])
+
+    def test_a_saved_record_preserves_the_blocker(self):
+        evidence = build_evidence(**evidence_kwargs(record_status=REVIEWED))
+        reloaded = json.loads(json.dumps(evidence))
+        self.assertIn(UNATTESTED, reloaded["problems"])
+        self.assertIn(UNATTESTED, evidence_problems(reloaded))
+        self.assertFalse(is_rollout_ready(reloaded))
+
+    def test_a_saved_complete_record_is_never_rollout_ready(self):
+        base = build_evidence(**evidence_kwargs())
+        approval = approval_for(base)
+        evidence = build_evidence(
+            **evidence_kwargs(record_status=APPROVED, approval=approval),
+            trust_source=lambda reviewer: True,
+        )
+        self.assertFalse(evidence["rollout_ready"])
+        reloaded = json.loads(json.dumps(evidence))
+        # Even with a trust callback, the reloaded record keeps the blocker.
+        self.assertEqual(
+            evidence_problems(reloaded, trust_source=lambda reviewer: True),
+            [UNATTESTED],
+        )
+        self.assertFalse(reloaded["rollout_ready"])
+        self.assertFalse(is_rollout_ready(reloaded))
+
+    def test_a_record_cannot_relabel_its_source_as_attested(self):
+        evidence = build_evidence(**evidence_kwargs())
+        relabelled = dict(evidence, deployed_commit_source="build_attestation_service")
+        problems = evidence_problems(relabelled)
+        self.assertTrue(
+            any("deployed_commit_source" in problem for problem in problems)
+        )
+        self.assertIn(UNATTESTED, problems)
+        self.assertFalse(is_rollout_ready(relabelled))
+
+    def test_a_missing_runtime_commit_still_blocks_evidence(self):
+        with self.settings(DEPLOYED_COMMIT=""):
+            evidence = build_evidence(**evidence_kwargs())
+        self.assertIn(UNDECLARED, evidence["problems"])
+        self.assertIn(UNATTESTED, evidence["problems"])
+        self.assertFalse(evidence["rollout_ready"])
+
+    def test_a_malformed_runtime_commit_still_blocks_evidence(self):
+        with self.settings(DEPLOYED_COMMIT="HEAD"):
+            evidence = build_evidence(**evidence_kwargs())
+        self.assertIn(UNDECLARED, evidence["problems"])
+        self.assertIn(UNATTESTED, evidence["problems"])
+
+    def test_a_mismatched_runtime_commit_still_blocks_evidence(self):
+        with self.settings(DEPLOYED_COMMIT=OTHER_COMMIT):
+            evidence = build_evidence(**evidence_kwargs())
+        self.assertIn(MISMATCH, evidence["problems"])
+        self.assertIn(UNATTESTED, evidence["problems"])
+        self.assertFalse(evidence["rollout_ready"])
 
 
 @override_settings(ACCESS_CONTROL_MODE="shadow", DEPLOYED_COMMIT=COMMIT)

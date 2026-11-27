@@ -31,6 +31,11 @@ Four stages are explicit, so a skeleton is never mistaken for reviewed evidence:
   verified against a trust source; this project has none, so the record reports
   that absence as a blocking problem rather than treating the file as approval.
 
+Even a complete, fully covered, approved record is not rollout-ready: the
+deployed commit is declared by the environment, not attested by a build system,
+so every record carries that independent blocker. The command collects
+diagnostic evidence; it cannot produce enforcement authorization.
+
 An unclassified denial is counted as unresolved, so it stays visible and keeps
 ``--require-ready`` failing. Nothing is inferred from object content: only the
 permission code, the denial class, the role and workflow categories and the

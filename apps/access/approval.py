@@ -23,6 +23,11 @@ So :func:`approval_trust_source` returns ``None`` and every record that claims
 cannot produce rollout-ready evidence until the project defines a trust anchor
 and passes its verifier in; the seam below is the only place that would change.
 No credential, key or reviewer name is hardcoded here.
+
+A verified approval is necessary but not sufficient. It authorizes the evidence;
+it does not attest the build. The deployed commit remains deployment-declared
+(:mod:`apps.access.build_identity`), so even an approval that verifies against a
+future trust source cannot clear the independent unattested-provenance blocker.
 """
 
 from __future__ import annotations

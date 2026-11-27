@@ -35,8 +35,9 @@ reviewed evidence:
     The same record with a reviewer and review date. Still not approved.
 ``approved``
     A record carrying a release-owner approval that verifies against an explicit
-    trust source. Only this stage can become rollout-ready, and only when every
-    other §8.8 condition holds.
+    trust source. Only this stage could become rollout-ready, and only when every
+    other §8.8 condition holds — including an attested build, which this project
+    does not have, so readiness stays false.
 
 Every event also carries the build that emitted it and the moment it was
 emitted. The commit comes from the deployment-declared runtime identity
@@ -48,10 +49,21 @@ window, and that commit is the one the operator asserted. A log from another
 build, another tenant, another window or an older format is refused whole; it is
 never silently dropped, re-labelled or merged with a different build's lines.
 
-This project has no configured release-owner identity or signing trust anchor
-(see :mod:`apps.access.approval`). Approval is therefore unverifiable here and
-:func:`evidence_problems` reports that as an explicit blocker instead of
-accepting a self-declared reviewer string.
+Two further limits are blockers in their own right, and neither is a stage:
+
+* the deployed commit is **declared, not attested** (see
+  :mod:`apps.access.build_identity`). :data:`apps.access.build_identity.UNATTESTED`
+  is appended by :func:`evidence_problems` from the record alone, so a matching
+  runtime commit, an approval document or an approval trust callback cannot clear
+  it, and a saved record keeps it when it is read back;
+* this project has no configured release-owner identity or signing trust anchor
+  (see :mod:`apps.access.approval`). Approval is therefore unverifiable here and
+  :func:`evidence_problems` reports that as an explicit blocker instead of
+  accepting a self-declared reviewer string.
+
+Operational observation with declared metadata is still possible — that is what
+collecting a cycle needs — but `rollout_ready` stays false while build provenance
+is unattested.
 """
 
 from __future__ import annotations
@@ -854,7 +866,10 @@ def build_evidence(
     commit. ``runtime_commit`` is the build the process itself declares; when it
     is omitted the deployment-declared setting is read, and a process that
     declares no commit (or a different one) leaves the record blocked rather
-    than claiming provenance it cannot show.
+    than claiming provenance it cannot show. Agreement between the process and
+    the events is consistency, not attestation: the record is still not
+    rollout-ready, because :func:`evidence_problems` always reports
+    :data:`apps.access.build_identity.UNATTESTED`.
 
     ``record_status`` is explicit: a caller must say ``reviewed`` or ``approved``
     to produce evidence past the populated stage, and readiness additionally
@@ -1002,10 +1017,11 @@ def evidence_problems(
 ) -> list[str]:
     """Return every reason this evidence record is not rollout-ready.
 
-    Empty means complete and approved. Never raises, so a saved record can be
-    re-checked. A ``template``, ``populated`` or merely ``reviewed`` record always
-    has at least one problem: only an ``approved`` record can pass, and only when
-    the approval verifies against a trust source.
+    Never raises, so a saved record can be re-checked, and never empty: besides
+    the stage rules (only an ``approved`` record whose approval verifies against
+    a trust source can pass), the deployed build is unattested, and that blocker
+    is derived from the record alone so neither a matching commit, an approval
+    nor a trust callback can remove it.
     """
     problems: list[str] = []
 
@@ -1055,6 +1071,24 @@ def evidence_problems(
     commit = record.get("deployed_commit")
     if isinstance(commit, str) and commit and not _COMMIT_RE.match(commit):
         problems.append("deployed_commit must be a hexadecimal commit id")
+
+    # The only source this code can produce is the deployment-declared one. A
+    # record that claims a different source would be re-labelling declared
+    # metadata as something stronger, which no attestation mechanism here can
+    # support, so the claim is refused rather than trusted.
+    source = record.get("deployed_commit_source")
+    if isinstance(source, str) and source and source != build_identity.SOURCE:
+        problems.append(
+            "deployed_commit_source must be "
+            f"{build_identity.SOURCE}; this project has no attested build "
+            "identity to name"
+        )
+
+    # Independent of the runtime check, the stage and any approval: declared
+    # metadata is not attestation, so no record is rollout-ready until a build
+    # identity can be verified. Read from the record alone, so re-checking a
+    # saved record reports it again.
+    problems.append(build_identity.UNATTESTED)
 
     start = record.get("observation_start")
     end = record.get("observation_end")
@@ -1271,7 +1305,11 @@ def evidence_problems(
 
 
 def is_rollout_ready(record: dict[str, Any]) -> bool:
-    """Whether the record satisfies every §8.8 condition. Never raises."""
+    """Whether the record satisfies every §8.8 condition. Never raises.
+
+    Always ``False`` in this project: attested build provenance does not exist
+    yet, so :func:`evidence_problems` reports that blocker for every record.
+    """
     return not evidence_problems(record)
 
 
