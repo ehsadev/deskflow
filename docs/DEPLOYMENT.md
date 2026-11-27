@@ -316,6 +316,21 @@ reports them without failing. Do not add new findings silently.
    the migration cannot be left in place and a verified pre-deploy backup is
    available; a restore discards writes made after the backup.
 
+## Release verification (planned, not implemented)
+
+ADR-0007 (`DECISIONS/ADR-0007-build-attestation.md`, accepted 2026-11-27)
+decides how a release would be tied to the code that runs: an offline-signed
+manifest of the installed tree, verified before Uvicorn starts and again when
+Shadow Mode evidence is produced. That architecture also requires an independent,
+root-owned trust policy **outside** the release directory, so a signing key can be
+revoked without deploying a new release, and a release tree that is read-only for
+the service user.
+
+None of that exists yet: no signing key, key table, trust policy, manifest,
+signature or verifier, and this procedure is unchanged by it. `UNATTESTED`
+therefore still blocks rollout readiness, and following these steps does not
+produce an attested release.
+
 ## Post-deployment smoke tests
 
 These have **not** been run against a real host:

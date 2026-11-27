@@ -402,9 +402,10 @@ so the blocker still holds. Phase 7 remains out of scope.
   exist but nothing reads them yet. ADR-0007
   (`DECISIONS/ADR-0007-build-attestation.md`, accepted 2026-11-27) records the
   architecture for the attested build identity — an offline-signed release
-  manifest re-verified in the running process — as a decision only. No manifest,
-  signature, key, pin file or verifier exists, so `UNATTESTED` still blocks every
-  evidence record.
+  manifest re-verified in the running process, with an independent root-owned
+  trust policy outside the release tree so a key can be revoked without a new
+  release — as a decision only. No manifest, signature, key, key table, trust
+  policy or verifier exists, so `UNATTESTED` still blocks every evidence record.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.

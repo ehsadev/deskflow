@@ -126,9 +126,11 @@ carries into every guarantee below.
   server, in the release artefact, or in application configuration.
 - The signature is **detached**, so the signed bytes are exactly the manifest
   bytes and do not contain a signature over themselves.
-- The application verifies the signature against a pinned public key, re-hashes
-  the installed tree, and refuses to treat evidence as attested when anything
-  differs, is missing, or was added.
+- The application verifies the signature against a **pinned public key** and an
+  **independent, root-owned trust policy** held outside the release tree,
+  re-hashes the installed tree, and refuses to treat evidence as verified when
+  anything differs, is missing, or was added. Revocation is therefore possible
+  without building or deploying a new application release.
 - **Git-tree binding is optional in the generation process.** The manifest
   records `source.commit`, and the signer may cross-check tracked file digests
   against `git archive <commit>` output. Production needs no `.git` directory,
@@ -152,10 +154,10 @@ field stands in for another.
 | # | Identity | What it is | Evidence that establishes it | How it is bound |
 |---|---|---|---|---|
 | 1 | **Source Commit Identity** | The reviewed Git revision the release was cut from | A commit in the repository history, reachable from the released branch | `source.commit` in the manifest; optionally cross-checked by comparing tracked file digests against `git archive <commit>` |
-| 2 | **Build / Artifact Identity** | The exact installed file tree, including generated assets | The Ed25519 Build signature over the canonical manifest | `artifact_digest` = SHA-256 of the canonical manifest bytes |
+| 2 | **Build / Artifact Identity** | The exact installed file tree, including generated assets | The Ed25519 Build signature over the canonical manifest, under a key that is both pinned and trusted by the host policy | `artifact_digest` = SHA-256 of the canonical manifest bytes |
 | 3 | **Deployment Identity** | Which installation, on which host, at which time, under which operator procedure | Operator record: `release_id`, install directory, `deployed_at`, installed-by procedure; corroborated by the tree the process verifies | `release_id` recorded in evidence and in the approval; **not** cryptographic on its own |
-| 4 | **Runtime Identity** | The files the running process actually has under its application root, and the interpreter running them | In-process re-hash of the loaded tree, `module.__file__` for loaded application modules, interpreter and installed-distribution list | Must equal the verified manifest's entries; a mismatch is a blocking problem, not a warning |
-| 5 | **Release Owner Approval Identity** | Who authorized this evidence for enforcement | Ed25519 **Approval** signature over a canonical approval document | Approval binds `evidence_sha256` **and** `artifact_digest`; the reviewer resolves through a pinned approval public key |
+| 4 | **Verified Release Tree / Runtime Environment Observation** | That the declared release files on disk matched the signed manifest at verification time, plus recorded facts about the process that is running | In-process re-hash of the release tree against the signed manifest; observed Python implementation and version, executable path, loaded first-party module origins, `release_id`, `artifact_digest`, verification time and trust-policy version | The tree must equal the verified manifest's entries, and a mismatch is a blocking problem. The observations are diagnostic facts, **not** proof that the process executed only those bytes |
+| 5 | **Release Owner Approval Identity** | Who authorized this evidence for enforcement | Ed25519 **Approval** signature over a canonical approval document | Approval binds `evidence_sha256` **and** `artifact_digest`; the reviewer resolves through a pinned approval key definition and the host trust policy, with purpose `release-approval` |
 
 Why they cannot collapse:
 
@@ -163,10 +165,12 @@ Why they cannot collapse:
   and `staticfiles.json` after the code is installed (DEPLOYMENT.md step 5).
   Those files are served to users and are not in Git, so two releases of the
   same commit can differ in what is served.
-- **Artifact ≠ Runtime.** The manifest describes the tree the signer saw. Only
-  reading the running process's files shows what it has. Copying a release
-  directory, restoring from a backup, or editing one file after install all
-  break equality without touching the manifest.
+- **Artifact ≠ Verified Release Tree.** The manifest describes the tree the
+  signer saw. Only hashing the installed files shows what is on disk now.
+  Copying a release directory, restoring from a backup, or editing one file
+  after install all break equality without touching the manifest. What is on
+  disk, in turn, is not the same claim as what the interpreter loaded into
+  memory — see "Verified Release Tree and runtime observations".
 - **Deployment ≠ Artifact.** `release_id` says which install an operator claims
   to have performed; it is an operational label that a manifest digest
   corroborates, not a replacement for it.
@@ -175,6 +179,15 @@ Why they cannot collapse:
   unverified build must leave readiness false, which is why the two gates are
   reported as separate problems.
 
+Two guards follow from this table and are binding on implementation:
+
+- `DJANGO_DEPLOYED_COMMIT` is an **assertion only**. Comparing it with a verified
+  manifest's `source.commit` is a consistency check; it never establishes
+  attestation, and a correct-looking value proves nothing on its own.
+- Neither gate substitutes for the other. A valid approval never clears a failed
+  build-verification result, and a valid build verification never establishes
+  release-owner approval or its trust source.
+
 ## Cryptographic design
 
 ### Algorithm
@@ -182,14 +195,20 @@ Why they cannot collapse:
 - **Ed25519** (RFC 8032) for both trust domains. 32-byte public keys, 64-byte
   signatures, no algorithm parameters to negotiate, no ASN.1 parsing surface,
   no signature-malleability caveat needing a DER canonicalisation rule.
+- **Signing is deterministic.** RFC 8032 defines Ed25519 with no per-signature
+  randomness: the same message and the same private key always produce the same
+  64-byte signature. A re-sign of unchanged canonical bytes is byte-identical, so
+  a signature is neither an identifier nor a freshness token, and two different
+  signatures over identical bytes mean different bytes or a different key —
+  never "a newer signing event".
 - Ed25519 support is already available through the `cryptography` package that
   is pinned in `requirements/base.txt` (`cryptography==50.0.2`, currently present
   as a `pywebpush` dependency). Implementation would promote it to an explicit
   direct pin; **that is a dependency change and is not made by this ADR**, and no
   new cryptographic dependency is introduced by this decision.
-- No key, signature, key ID or trust anchor is created or implied here. The
-  implementation starts with an empty pin list, and an empty pin list verifies
-  nothing.
+- No key, key definition, signature, trust policy or trust anchor is created or
+  implied here. The implementation starts with an empty key table and an empty
+  trust policy, and that state verifies nothing.
 
 ### Canonical manifest serialization
 
@@ -235,9 +254,15 @@ contains its own signature cannot be canonicalized without circularity:
 ```
 
 The envelope is not part of the signed bytes and carries no fields a verifier
-would trust beyond `alg` and `kid`, both of which are checked against the pin
-list before the signature is accepted. Field names and envelope layout above are
-the proposal this ADR settles; no schema file exists yet.
+would trust beyond `alg` and `kid`, both of which are checked against the pinned
+key definition and the runtime trust policy before the signature is accepted.
+Field names and envelope layout above are the proposal this ADR settles; no
+schema file exists yet.
+
+Because signing is deterministic, re-signing an unchanged manifest reproduces the
+same `signature` value. Nothing may treat that value, the envelope, or the time
+of signing as an identity: the **Artifact Digest identifies the canonical
+manifest bytes**, and the envelope is a detached proof about those bytes.
 
 ### Artifact Digest
 
@@ -248,8 +273,11 @@ artifact_digest = hex(SHA-256(canonical_manifest_bytes))
 - Computable by anyone holding the manifest, without the signature and without
   the tree.
 - Stable: the same tree and `created_at` always yield the same digest.
-- This is the object an approval binds. Not the signature bytes (which change
-  with a re-sign of the same content), not the commit, not a container digest.
+- This is the object an approval binds. It identifies the **canonical manifest
+  bytes only** — not the detached signature envelope, not the commit, not a
+  container digest and not a signing timestamp. Deterministic signing means a
+  re-sign of unchanged bytes produces an identical signature and therefore
+  proves nothing new; the digest stays the single identifier.
 - An optional `tree_root` inside the manifest — SHA-256 over
   `path + NUL + sha256 + NUL + size + "\n"` for entries in sorted order — is an
   internal convenience for diffing two manifests. `artifact_digest` remains the
@@ -259,32 +287,42 @@ artifact_digest = hex(SHA-256(canonical_manifest_bytes))
 
 - A `kid` is an opaque, stable label assigned when a key is created, unique
   across both trust domains, and never reused after revocation.
-- Each pinned entry records `kid`, `purpose`, the raw 32-byte public key
+- A **key definition** records `kid`, `purpose`, the raw 32-byte public key
   (base64url), `created_at`, an optional `superseded_by`, and `revoked_at`.
 - **Purposes:** `build-signing` and `release-approval`. A signature whose `kid`
   resolves to a key with the wrong purpose is rejected even when the signature
   verifies — a build key must not be able to sign an approval, and an approval
   key must not be able to sign a release.
-- Public keys are pinned in the repository, in reviewed commits, under a
+- Key definitions are pinned in the repository, in reviewed commits, under a
   dedicated path (for example `docs/security/trust/build-keys.json` and
-  `approval-keys.json`). No such file exists today. Pinning in the repository is
-  what makes the anchor auditable and reviewable; because the repository is
-  public, these keys are public by design.
-- **Rotation:** pin the new key before the first release it signs, with an
-  announced effective release, keep the old key pinned for verification of
-  releases inside its validity window, then retire it by setting `revoked_at`
-  once no installed release depends on it.
+  `approval-keys.json`). No such file exists today. This table is the
+  **provenance record** of which keys were introduced, reviewed and for what
+  purpose; because the repository is public, these keys are public by design.
+- A definition is *necessary but not sufficient*: whether a key is currently
+  trusted is decided by the independent host trust policy described next. A key
+  present in one source and absent from the other is not trusted.
+- **Rotation:** add the new key to the repository table and to each host's trust
+  policy before the first release it signs, announce the effective release, keep
+  the old key trusted while installed releases still depend on it, then revoke it
+  in the policy (and mark it revoked in the table) once nothing depends on it.
 
 ### Verification behaviour (fail closed)
 
 | Situation | Result |
 |---|---|
-| Manifest absent, unreadable, not canonical, or schema version unknown | Reject; runtime identity is unverified |
+| Manifest absent, unreadable, not canonical, or schema version unknown | Reject; the release tree is unverified |
 | Signature envelope missing or whose `signature` is not 64 bytes after decoding | Reject |
 | `alg` is not `Ed25519` | Reject |
-| `kid` not in the pin list | Reject as `unknown_signing_key` |
-| Pinned key has `revoked_at` set | Reject as `revoked_signing_key`, even for a release signed before revocation |
-| Pinned key's `purpose` is not the purpose the document requires | Reject as `key_purpose_mismatch` |
+| Trust policy missing, unreadable, malformed, empty or self-contradictory | Reject as `trust_policy_unavailable`; no default policy and no fallback to the repository table |
+| Trust policy owned or writable by the application service user | Reject; ownership and mode are enforced, not assumed |
+| `kid` not in the repository key table | Reject as `unknown_signing_key` |
+| `kid` in the repository table but absent from the trust policy | Reject as `key_absent_from_policy` |
+| `kid` in the policy but not in the repository table | Reject as `policy_key_not_pinned` |
+| Key revoked in the policy, or `revoked_at` set in the table | Reject as `revoked_signing_key`, even for a release signed before revocation |
+| Key marked trusted by one source and revoked by the other | Reject; the more restrictive answer wins |
+| Key purpose is not the purpose the document requires | Reject as `key_purpose_mismatch` |
+| Key outside a validity window, if expiry is ever adopted | Reject as `expired_signing_key`; expiry is not adopted by this ADR |
+| Manifest names a policy path, a key file, or claims its own trust state | Reject as `manifest_trust_policy_rejected` |
 | Signature does not verify over the canonical bytes | Reject as `invalid_signature` |
 | Manifest parses but a listed file is missing, has a different size or digest | Reject; name the path in the operational error, never dump file content |
 | An in-scope file exists that the manifest does not list | Reject as `unlisted_file` |
@@ -295,6 +333,130 @@ artifact_digest = hex(SHA-256(canonical_manifest_bytes))
 No code path in the application accepts, loads, decrypts or derives a private
 key. Verification needs public keys only, and the release tree contains none of
 the private material.
+
+## Trust policy and revocation
+
+### Why repository-pinned keys are not enough for revocation
+
+A public-key table merged into the repository is an auditable provenance record,
+but it is a poor revocation channel. The table ships inside the release, so a
+host running an older release keeps that release's trust state: revoking a
+compromised key would require building, signing, approving and deploying a new
+release. An operator who must ship code to stop trusting a stolen key has already
+lost the race, and a host that cannot be upgraded quickly stays vulnerable by
+design. Revocation has to be a local, privileged, release-independent operation.
+
+### Four layers, kept separate
+
+| Layer | Content | Location | Written by | Read at verification |
+|---|---|---|---|---|
+| 1. Key definitions | Which `kid` exists, its purpose, its public key, its lifecycle intent | Repository, reviewed commit (`docs/security/trust/…`) | Maintainers through normal review | As reference data |
+| 2. Runtime trust policy | Which `kid`/purpose pairs are trusted **now**, and which are revoked | Host, outside the release tree (for example `/etc/deskflow/trust-policy.json`) | Trusted system administrator / root only | On every verification |
+| 3. Build manifest signature verification | Whether this manifest was signed by a currently trusted build key | In-process | — | Startup and evidence generation |
+| 4. Approval signature verification | Whether this approval was signed by a currently trusted approval key, over this evidence and this artifact | In-process | — | Evidence generation |
+
+Layers 3 and 4 may share a loader, but never a trust decision: a key trusted for
+`build-signing` is not thereby trusted for `release-approval`.
+
+### Trust policy requirements
+
+- **Outside the release tree.** It is not part of the manifest, not signed by the
+  build key and not installed by the release. Replacing the application must not
+  replace the trust policy.
+- **Root-owned and root-writable.** Ownership and mode are checked, not assumed:
+  a policy writable by the application service user, or by a group that account
+  belongs to, is refused.
+- **Readable, not writable, by the application.** Verification runs as the service
+  user; that account can read the policy and cannot change it.
+- **Independently identified and versioned.** The document carries a schema
+  version, a monotonically increasing `policy_version`, an `updated_at`
+  timestamp and its own SHA-256 (`policy_digest`). Verification records the
+  version and digest it used, so a reviewer can tell which policy produced a
+  verdict.
+- **Purpose-aware.** Each entry names `kid`, `purpose`, a state
+  (`trusted` / `revoked`) and optional `revoked_at` and `superseded_by`.
+- **Revocation without a release.** Revoking a `kid` is a policy edit plus the
+  next verification (or a service restart). No code, manifest or key changes.
+- **Fail closed.** Missing, unreadable, malformed, non-canonical, empty,
+  duplicate-`kid` or self-contradictory policy — a key both trusted and revoked,
+  or a `superseded_by` cycle — refuses every verification. There is no "use a
+  default policy" path and no fallback to the repository table.
+- **Expiry is optional and not adopted here.** Validity windows complicate offline
+  signing and clock trust, so revocation is the mechanism. If expiry is ever
+  adopted, it is carried in the policy and enforced from it.
+
+### Reconciliation with the repository table
+
+Effective trust requires both sources to agree:
+
+```text
+trusted(kid, purpose) =
+    defined_in_repository_table(kid, purpose)
+    AND present_in_trust_policy(kid)
+    AND policy_state(kid) == trusted
+    AND repo_revoked_at(kid) is null
+    AND policy_purpose(kid) == purpose
+```
+
+| Disagreement | Outcome |
+|---|---|
+| In the policy, absent from the repository table | `policy_key_not_pinned` — refuse. An unknown key in the policy is a configuration error, not an upgrade |
+| In the repository table, absent from the policy | `key_absent_from_policy` — refuse. Reviewing a key does not authorise it |
+| Repository marks `revoked_at`, policy says `trusted` | Refuse. The more restrictive answer always applies |
+| Policy revokes a key the repository still lists as active | Refuse. Revocation does not need the repository's agreement |
+| Purpose differs between the two | `key_purpose_mismatch` — refuse |
+| Policy schema or version unreadable | `trust_policy_unavailable` — refuse every signature check |
+
+The repository table can therefore *define* a key only after review; only the
+host policy can *trust* it, and either source can veto. Neither can silently
+un-revoke.
+
+### What the policy may never do
+
+- A **manifest may not supply, reference or override a trust policy.** A manifest
+  that names a key file, a policy path, or a "trusted" flag is refused
+  (`manifest_trust_policy_rejected`); the policy location is fixed by the
+  deployment, not by the release.
+- An **approval document may not authorize its own signing key.** The key in an
+  approval envelope must already be trusted for `release-approval`; a document
+  carrying a key, a key URL or a policy is malformed and refused.
+- A **policy may not be written by the application.** No management command,
+  request path or startup hook writes it; editing it is an administrative action
+  on the host.
+- A **verdict may not be cached across a policy change.** Trust and revocation
+  are re-evaluated whenever evidence is generated, and the `policy_version` and
+  `policy_digest` used are recorded with the verdict.
+
+### Emergency key revocation
+
+1. **Identify and revoke the compromised `kid`.** Determine which key is
+   suspected and whether it is the build key, the approval key, or both; one
+   compromise does not revoke the other.
+2. **Update the independent trust policy through the trusted administrative
+   process.** Root edits the policy outside the release tree: state `revoked`,
+   `revoked_at`, and `superseded_by` when a replacement is ready. Validate the
+   document before installing it.
+3. **Verify that old signatures from the revoked key fail.** Check an existing
+   manifest signed by that key, and an existing approval, against the new policy;
+   both must be refused. Confirm the failure is `revoked_signing_key`, not a
+   path, permission or parse error that only looks like a refusal.
+4. **Generate and install a new release using a trusted key.** Cut from a
+   reviewed source commit on a clean signer, sign with the replacement key, and
+   install after verification. Never re-sign a tree whose contents are not
+   themselves verified.
+5. **Invalidate affected evidence and repeat observation where necessary.**
+   Evidence produced under the revoked key is not attested; recollect it under
+   the new build rather than editing it, and treat any approval bound to it as
+   void.
+
+### What this does not fix
+
+The policy makes revocation local and release-independent; it does not make the
+host trustworthy. The verifier that reads the policy still lives in the release
+tree, so an actor who can rewrite that tree *and* run as root is not stopped by a
+root-owned policy file — that is host compromise, which remains out of scope.
+The policy raises the cost of a **key** compromise and bounds its blast radius;
+it does not detect a compromised **host**.
 
 ## Manifest scope and runtime integrity
 
@@ -358,7 +520,7 @@ what the verified tree was running against:
   access-control mode flags. **Secret values are never hashed into a public
   manifest** — a published SHA-256 of a secret is an offline guessing oracle,
   and the manifest is public. This is a real gap: configuration is not covered
-  the tree digest, and secrets must live outside the release tree, as
+  by the tree digest, and secrets must live outside the release tree, as
   `docs/DEPLOYMENT.md` already requires.
 - **Hosted service versions** (PostgreSQL, Nginx) are recorded as environment
   facts, not as attested components.
@@ -404,18 +566,50 @@ Shadowing that happens *before* the verifier runs — in the settings module or 
 an earlier import — is only detected if the verifier's own inputs are intact;
 see the self-verification limit below.
 
-### What this does not guarantee
+### Verified Release Tree and runtime observations
 
-- **Bytecode.** Excluded `.pyc` files are not signed. A `.pyc` whose header
-  matches a source file's size and mtime can be executed in place of the
-  verified source. Mitigations: install with `PYTHONDONTWRITEBYTECODE=1`, remove
-  `__pycache__` at install, keep the tree read-only. Detection is best-effort;
-  the design does not claim to prove the interpreter compiled the verified bytes.
-- **Modules already in memory.** Verification proves the files on disk at
-  verification time. A module imported before verification, or mutated
-  afterwards, is not re-checked. Verification therefore runs as early as the
-  application allows, and again when evidence is produced, which narrows the
-  window without closing it.
+Two terms are used consistently here and must be used by the implementation:
+
+- **Verified Release Tree** — the result of comparing the declared release files
+  on disk with the signed manifest, at verification time. It is a statement about
+  files, and it is the only thing the signature supports.
+- **Runtime Environment Observation** — the facts the process records about
+  itself: Python implementation and version, executable path, origins
+  (`__file__`) of loaded first-party modules, `release_id`, `artifact_digest`,
+  the verification time, and the trust-policy version and digest. Configuration
+  identity is recorded by name, never by secret value.
+
+The observation is **diagnostic**, not proof. It lets a reviewer see whether the
+process that produced the evidence is plausibly the installation that was
+verified; it cannot show that the interpreter executed exactly those bytes. Any
+statement that this mechanism "attests in-memory code" or "proves the running
+application is unmodified" is wrong and must not appear in code, logs, evidence
+or documentation.
+
+Verification must run **before Uvicorn starts** — a process that serves first
+and verifies afterwards has already executed unverified code — and again when
+evidence is generated. Failure at either point fails closed.
+
+### What disk verification does not guarantee
+
+- **Disk state is not memory state.** The digest describes files. Python may
+  already hold modules in memory, may compile sources at import time, and may
+  never read a file the verifier hashed. Verification proves the tree on disk
+  matched the manifest; it does not prove the process's code objects came from
+  those bytes.
+- **Bytecode.** Excluded `.pyc` files are not signed, and a `.pyc` whose header
+  matches a source file's size and mtime can be executed in place of the verified
+  source. The implementation must address this explicitly: install with
+  `PYTHONDONTWRITEBYTECODE=1`, remove `__pycache__` at install, keep the tree
+  read-only, and treat a writable bytecode cache as a finding. Detection stays
+  best-effort; the design does not claim the interpreter compiled the verified
+  bytes.
+- **Modules already in memory.** A module imported before verification, or
+  mutated afterwards, is not re-checked. Verifying before Uvicorn narrows the
+  window; re-verification at evidence time shows the disk did not change
+  underneath the process, not that memory still matches it.
+- **Startup is not continuous.** A verification that passed at boot does not
+  prevent a later modification of the tree, the loaded modules or the process.
 - **Dynamic imports and monkey-patching.** Runtime `importlib` calls outside the
   recorded set, or attribute patching after startup, are not enumerated. Only
   loaded first-party modules are cross-checked.
@@ -433,21 +627,28 @@ see the self-verification limit below.
 - **Environment-driven behaviour.** Settings, environment variables, database
   state and feature flags change behaviour without changing files. Some are
   recorded; none are attested.
-- **External dependencies and the interpreter.** Installed package contents are
-  recorded as a resolved version set, not per file. The interpreter, libc and
-  kernel are not covered at all.
+- **External dependencies.** Installed distribution contents are recorded as a
+  resolved version set, not per file. Stronger guarantees need a separate
+  verification strategy — per-file digests or package-level attestation — and
+  none is provided here.
+- **Operating system and interpreter.** Hashing application files cannot
+  establish the integrity of the OS, the kernel, libc, the Python interpreter or
+  its standard library. A compromised interpreter can make every check above
+  report success.
 - **Self-verification.** The verifier lives in the tree it verifies. An actor who
   can rewrite the tree *and* the verifier — the Production root account, or
   anyone who can replace the interpreter — can make verification report success.
   The honest guarantee is therefore about **tampering that is not equivalent to
   full host control**, and about detecting changes made after install by a
-  lesser principal.
+  lesser principal. The root-owned trust policy does not change this: it fixes
+  revocation, not verifier integrity.
 
-**Realistic guarantee:** the mechanism proves that the file set at the verified
-release root matches, byte for byte, the set a holder of the Build Private Key
-signed, and that the signed release names a specific source commit. It does not
-prove that the process executed those bytes, that no privileged actor intervened,
-or that the host and OS are uncompromised.
+**Realistic guarantee:** at the moment of verification, the file set at the
+release root matched, byte for byte, the set a currently trusted holder of the
+Build Private Key signed, and that release names a specific source commit. It
+does not prove that the process executed those bytes, that nothing changed
+afterwards, that no privileged actor intervened, or that the host and OS are
+uncompromised.
 
 ## Artifact and approval binding
 
@@ -487,10 +688,17 @@ and is implementation work; it is not done here.
   invalidates the approval.
 - **An approval cannot authorize a build.** Approval verification and artifact
   verification are independent gates. `rollout_ready` requires an approval that
-  verifies **and** a runtime identity that matches a signature-verified
-  manifest. A valid approval over an unverified build leaves the attestation
-  problem in the `problems` list, exactly as the current `UNATTESTED` blocker
-  behaves.
+  verifies **and** a release tree that matches a signature-verified manifest
+  under a currently trusted policy. A valid approval over an unverified build
+  leaves the attestation problem in the `problems` list, exactly as the current
+  `UNATTESTED` blocker behaves.
+
+Two further rules keep the gates unmixed:
+
+- An approval document may not name, add or authorize its own signing key. The
+  key must already be trusted for `release-approval` under the host policy.
+- The two verdicts are computed and reported separately: approval verification
+  never reads a manifest, and manifest verification never reads an approval.
 
 ## Offline signing workflow
 
@@ -537,29 +745,40 @@ network-dependent signing service:
 
 Intended sequence, in the order the implementation must perform it:
 
-1. **Verify the manifest schema and signature.** Reject unknown schema versions
+1. **Verify before the server starts.** Verification is a startup step that must
+   succeed before Uvicorn binds a socket. Serving first and verifying afterwards
+   means unverified code has already run.
+2. **Load and validate the trust policy.** Read it from its fixed, root-owned
+   location outside the release tree: schema and canonical form, ownership and
+   mode, `policy_version` and `policy_digest`. Missing, unreadable, writable by
+   the service user, or self-contradictory is a refusal, not a warning.
+3. **Verify the manifest schema and signature.** Reject unknown schema versions
    rather than guessing, and verify the signature over the canonical bytes.
-2. **Verify signer trust and key purpose.** `kid` must resolve in the pin list,
-   with purpose `build-signing`.
-3. **Verify revocation status.** A revoked or superseded key fails, including for
-   releases signed before revocation.
-4. **Verify every expected file digest.** Missing, unreadable, wrong-size or
+4. **Resolve the signer against both trust sources.** The `kid` must be defined
+   in the repository key table with purpose `build-signing`, present in the trust
+   policy, and revoked by neither. A signature that verifies under a key that is
+   unknown, absent, revoked or of the wrong purpose is refused.
+5. **Verify every expected file digest.** Missing, unreadable, wrong-size or
    wrong-digest files fail with the path named in the operational log.
-5. **Reject unexpected in-scope files.** An added module, template, migration or
+6. **Reject unexpected in-scope files.** An added module, template, migration or
    static file fails as `unlisted_file`; scope rules are those above.
-6. **Verify release identity and commit consistency.** `release_id` must match
+7. **Verify release identity and commit consistency.** `release_id` must match
    the deployment record, and `DJANGO_DEPLOYED_COMMIT` must equal
    `source.commit`; disagreement keeps the existing `MISMATCH` blocker.
-7. **Verify runtime identity before evidence is treated as attested.** Record the
-   manifest digest, the recomputed tree result, the loaded first-party module
-   paths, the interpreter and the installed-distribution digest. Attestation is a
-   verdict computed in this process, not a stored boolean.
-8. **Keep the release tree read-only for the application service user.** Owned by
-   an operator account, not writable by the account that runs Uvicorn; logs and
-   writable state live outside the release tree.
-9. **Re-verify when producing Shadow Mode evidence.** Evidence generation
-   re-runs verification and records its outcome, so the record describes the tree
-   at evidence time rather than a startup result remembered from hours earlier.
+8. **Record the runtime environment observation.** Persist, as diagnostic facts,
+   the manifest digest, the recomputed tree result, the loaded first-party module
+   origins, the interpreter implementation and version, the executable path, the
+   installed-distribution digest, the verification time, and the trust-policy
+   version and digest. The attestation verdict is computed from these checks in
+   this process; it is not a stored boolean and the observation is not a claim
+   about memory.
+9. **Keep the release tree read-only for the application service user.** Owned by
+   an operator account, not writable by the account that runs Uvicorn; logs,
+   bytecode caches and other writable state live outside the release tree.
+10. **Re-verify when producing Shadow Mode evidence.** Evidence generation
+    re-runs policy loading, signature verification and tree hashing, and records
+    its outcome, so the record describes the tree and the policy at evidence time
+    rather than a startup result remembered from hours earlier.
 
 Two rules the implementation must not break:
 
@@ -567,10 +786,13 @@ Two rules the implementation must not break:
   cannot *establish* one. Only a verified signature plus a matching tree can.
 - **No `verified=true` flag is trusted.** A saved boolean, a cache file, a marker
   written at install time, or a database row saying "verified" is a claim by
-  whoever could write it. The verdict is derived from the signature and the tree
-  each time it is needed.
+  whoever could write it. The verdict is derived from the signature, the policy
+  and the tree each time it is needed.
+- **No trust policy comes from the release.** The manifest, the approval and the
+  application configuration cannot name, supply or relax the policy path. It is a
+  host fact owned by root.
 
-`UNATTESTED` stays in force until step 7 can actually succeed. The eventual
+`UNATTESTED` stays in force until step 8 can actually succeed. The eventual
 change replaces the unconditional append of the constant with a derived verdict,
 and must keep failing closed: absent, partial or failed verification produces a
 blocking problem with the same meaning, and `deployed_commit_source` may only name
@@ -583,8 +805,8 @@ the constant and the refusal of any other source remain exactly as they are.
 |---|---|---|---|
 | 1 | Forged manifest (fabricated tree, no key) | Detected: signature does not verify | None beyond key compromise |
 | 2 | Invalid or malformed signature | Detected: reject on decode, length, `alg`, cryptography failure | None |
-| 3 | Untrusted signer (`kid` not pinned) | Detected: `unknown_signing_key` | None |
-| 4 | Revoked signer | Detected: `revoked_signing_key`, including for old releases | Requires a revocation decision to exist |
+| 3 | Untrusted signer (`kid` unknown, unpinned, absent from the policy, or wrong purpose) | Detected: `unknown_signing_key`, `key_absent_from_policy`, `key_purpose_mismatch` | None |
+| 4 | Revoked signer | Detected from the host trust policy: `revoked_signing_key`, including for releases signed before revocation, without deploying a new release | Requires an operator to perform the revocation |
 | 5 | Modified application file | Detected: digest mismatch, path named | Only if the change happens after verification (see 17) |
 | 6 | Added import-shadowing file inside the tree | Detected: `unlisted_file` | Shadowing outside the root (site-packages, `.pth`) is recorded, not attested |
 | 7 | Missing expected file | Detected: `missing_file` | None |
@@ -592,14 +814,18 @@ the constant and the refusal of any other source remain exactly as they are.
 | 9 | Approval digest mismatch | Detected: evidence digest and artifact digest both checked | None |
 | 10 | Modified evidence JSON | Detected: `evidence_sha256` no longer matches | None |
 | 11 | Environment variable spoofing | Detected: variable must equal the verified `source.commit`; it never establishes provenance | A spoofed variable alone yields no attestation |
-| 12 | Compromised Build Private Key | Partially mitigated: revocation, re-signing, suspicion window over everything signed | An attacker with the key and the offline workflow produces releases indistinguishable from real ones; detection depends on the key's absence being noticed |
-| 13 | Compromised Approval Private Key | Partially mitigated: revocation invalidates approvals; re-approval required | Approvals issued in the window look valid until revoked |
+| 12 | Compromised Build Private Key | Partially mitigated: revocation through the host policy (no release required), re-signing, suspicion window over everything signed | An attacker holding the key and the offline workflow produces releases indistinguishable from real ones until the key is distrusted |
+| 13 | Compromised Approval Private Key | Partially mitigated: policy revocation invalidates approvals; re-approval with a replacement key | Approvals issued in the window look valid until revoked |
 | 14 | Compromised Production root account | **Not covered.** Root can rewrite the tree, the verifier and the process | Out of scope; stated, not implied |
 | 15 | Python interpreter or OS compromise | **Not covered.** The interpreter and libc are outside the digest | Out of scope |
 | 16 | Writable release directory | Detected as a verification failure and refused; ownership is an install requirement | A privileged actor can still change the tree between checks |
 | 17 | TOCTOU between verification and execution | Partially mitigated: read-only tree, early verification, re-verification at evidence time | The race is narrowed, not eliminated |
 | 18 | Clock skew | Mitigated: signatures carry no validity window, so skew cannot expire a release; `created_at` and `reviewed_at` are advisory ordering data | Ordering and "newer than" claims are not cryptographically enforced |
-| 19 | Public-key pin tampering (adding an attacker key) | Detected by review: pin files are normal repository content with a small diff | A merged malicious pin commit defeats the anchor; repository write access is the anchor |
+| 19 | Repository pin tampering (adding an attacker key) | Detected in review of a small, ordinary diff; the key stays inert until a host policy trusts it | A merged malicious pin **and** a root policy edit defeat the anchor; two independent privileged actions are needed |
+| 20 | Stale trust policy on an old release | Mitigated by design: revocation is a host-policy edit, so an old release stops trusting a revoked key once the policy changes | A host whose operator never revokes keeps trusting the key |
+| 21 | Policy file replaced by the application service user | Detected: ownership and mode are enforced and a writable policy is refused | Root-level replacement is host compromise (14) |
+| 22 | Approval document naming its own signing key | Refused: the key must be pinned, policy-trusted and of purpose `release-approval`; a document cannot add one | A malicious policy edit can, but that is a root action (21) |
+| 23 | In-memory code differs from the verified on-disk code | **Not covered.** Only disk state is verified; the runtime observation is diagnostic | Requires a separate mechanism; stated, not implied |
 
 Two further points are stated rather than defended:
 
@@ -630,37 +856,43 @@ Two further points are stated rather than defended:
   repository; no person's name, contact detail or machine identifier belongs
   here.
 
-### Public keys
+### Public keys and the runtime trust policy
 
-- Pinned in the repository as reviewed content, with `kid`, purpose, key, dates
-  and revocation state.
-- Because the repository is public, these keys and the pin list are public. That
-  is intended: trust comes from the reviewed commit, not from secrecy.
-- The pin list is versioned with the release tree, so a running process verifies
-  against the pins that were installed with it. A pin update is a release, not a
-  runtime edit.
+- Key **definitions** live in the repository as reviewed content: `kid`, purpose,
+  key, dates and lifecycle state. Because the repository is public they are public
+  by design; trust comes from the reviewed commit, not from secrecy.
+- Which key is **currently trusted** is decided by the host trust policy outside
+  the release tree, owned by root. A release carries the definitions it was
+  reviewed with, but never its own trust state.
+- The two are reconciled as described in "Trust policy and revocation": both
+  must agree, the more restrictive answer wins, and either can refuse. Adding a
+  definition does not make a key trusted.
 
 ### Rotation
 
-- Generate the new key offline, add it to the pin list with its purpose and
-  `created_at`, and announce the first release it will sign.
-- Keep the previous key pinned while any installed release still verifies under
-  it; both may be pinned at once, and `kid` selects which one is checked.
-- After the last dependent release is retired, set `revoked_at` on the old key.
-  Revocation does not delete the entry, so history stays auditable.
+- Generate the new key offline, add it to the repository table with its purpose
+  and `created_at`, add it to each host's trust policy as `trusted`, and announce
+  the first release it will sign.
+- Keep the previous key trusted while any installed release still verifies under
+  it; both may be trusted at once, and `kid` selects which one is checked.
+- After the last dependent release is retired, mark the old key `revoked` in the
+  policy and `revoked_at` in the table. Neither revocation deletes the entry, so
+  history stays auditable.
 
 ### Revocation and compromise response
 
-- **Build key compromised or suspected:** publish the revocation in a reviewed
-  commit; treat every release signed in the suspicion window as unattested and
-  re-verify the installed trees against a freshly signed manifest produced from a
-  reviewed source commit on a clean signer. Do not re-sign from an unverified
-  tree.
-- **Approval key compromised or suspected:** revoke it, treat approvals issued in
-  the window as unverified, and require the release owner to re-approve from a
-  clean machine. Note that a revoked approval cannot block an already-enabled
-  enforcement mode by itself — mode changes are operational, not
-  signature-driven — so the response is procedural as well as cryptographic.
+- **Build key compromised or suspected:** follow "Emergency key revocation":
+  revoke the `kid` in each host policy (no new release needed), record the intent
+  in the repository table in a reviewed commit, treat every release signed in the
+  suspicion window as unattested, and re-verify installed trees against a freshly
+  signed manifest produced from a reviewed source commit on a clean signer. Do not
+  re-sign from an unverified tree.
+- **Approval key compromised or suspected:** revoke it in the policy, treat
+  approvals issued in the window as unverified, and require the release owner to
+  re-approve from a clean machine with a replacement key. A revoked approval
+  cannot by itself undo an already-enabled enforcement mode — mode changes are
+  operational, not signature-driven — so the response is procedural as well as
+  cryptographic.
 - **Revoked key on a live release:** readiness reports it as a blocking problem;
   the release is re-signed under a valid key rather than accepted with a note.
 
@@ -684,7 +916,7 @@ Seven stages, in this order. **No stage authorizes the next.**
 |---|---|---|---|
 | 1 | **Build signing** | Signed manifest, signature envelope, `artifact_digest`, `source.commit` | Deployment, observation, approval |
 | 2 | **Deployment verification** | A verified signature and a tree that matches it, installed read-only | Runtime trust in itself, evidence, approval |
-| 3 | **Runtime identity verification** | A verdict computed in the running process, with the digest it was computed against | Attestation of evidence not yet produced |
+| 3 | **Release verification and runtime observation** | A verified-tree verdict computed in the running process from the manifest and the host trust policy, plus recorded runtime facts | Attestation of evidence not yet produced; enforcement |
 | 4 | **Shadow Mode observation** | Denial and coverage lines carrying build and time | Review, approval, enforcement |
 | 5 | **Evidence generation** | A `populated` record, then a `reviewed` record with derived coverage and provenance | Approval, enforcement |
 | 6 | **Release-owner approval** | An `approved` record with a signed approval bound to evidence and artifact digests | Enforcement |
@@ -700,6 +932,8 @@ it.
 
 - The running process verifies the **installed tree**, including generated static
   assets, rather than a value someone typed into an environment.
+- Revocation is a local, root-owned policy change: a compromised key can be
+  distrusted on every host without building, signing or deploying a release.
 - No new infrastructure: no registry, no image build, no hosted service, no
   network path in the signing step.
 - The trust anchor is reviewable: pinned public keys in a public repository,
@@ -728,8 +962,11 @@ it.
 
 ### Trust assumptions
 
-- The pinned public keys in the repository are the anchor; whoever can merge to
-  the released branch can add a key.
+- The repository key table and the host trust policy together are the anchor:
+  a merge to the released branch can *define* a key, and only root on the host can
+  *trust* it. Both are privileged actions.
+- The host trust policy is correct and current; an operator who never revokes a
+  compromised key leaves it trusted.
 - The Build signer is offline and uncompromised during signing.
 - The Approval key is held by the Release Owner independently of the build role.
 - The Production host's root account and OS are trusted; they are explicitly out
@@ -751,14 +988,20 @@ it.
 - Ordering ("this release is newer than that one") is not cryptographically
   enforced; the approval's `artifact_digest` prevents substitution, not
   regression by a confused reviewer.
+- Revocation is a procedure, not a broadcast: a host whose trust policy is stale
+  keeps trusting a key that has already been distrusted elsewhere.
+- In-memory code integrity is not attested. A process whose disk tree verified
+  can still be running mutated or shadowed code.
 
 ### Explicit statement
 
-This mechanism does **not** prove that the Production host or its operating
-system is uncompromised, that the Python interpreter executed the verified
-source, or that no privileged actor changed the tree. It proves the tree matched
-a signed manifest at verification time, on a host whose integrity is assumed.
-Calling it "supply-chain attestation" without that sentence would overstate it.
+This mechanism does **not** prove in-memory code integrity, that the Production
+host or its operating system is uncompromised, that the Python interpreter
+executed the verified source, or that no privileged actor changed the tree. It
+proves that the files on disk matched a signed manifest under a currently trusted
+key and policy at verification time, on a host whose integrity is assumed.
+Calling it "supply-chain attestation", or saying it "verifies the running code",
+without that sentence would overstate it.
 
 ## Alternatives rejected
 
@@ -791,7 +1034,10 @@ test or workflow. In particular:
   `deployed_commit_source` other than `deployment_declared_environment`.
 - `apps/access/approval.py` still returns `None` from `approval_trust_source()`;
   there is no approval key and no trust source.
-- No key, pin file, manifest, signature, schema or verifier exists.
+- No key, key table, manifest, signature, schema or verifier exists.
+- No host trust policy exists, no policy parser is written and no policy path is
+  configured; that architecture is a requirement on the host, not a description
+  of it.
 - `ACCESS_CONTROL_MODE` remains `legacy`; `EXTERNAL_MEMBERSHIP_ROLLOUT` remains
   `disabled`; no Shadow Mode observation cycle has run; no release has been
   approved; enforcement has not been enabled; Phase 7 remains out of scope.
@@ -804,19 +1050,26 @@ until the next exists. This ADR approves the architecture, not the work.
 1. **Manifest schema and generator** — deterministic, scope-enumerating, with
    tests for ordering, exclusions, unlisted and missing files, and
    byte-identical regeneration.
-2. **Offline signing tool** — detached Ed25519 signature, canonical bytes,
-   `kid`/`purpose`, no key material in the repository, with fixtures and
-   wrong-purpose, unknown-key and malformed-signature tests.
-3. **Runtime verifier** — pinned public keys, `revoked_at` handling, digest and
-   scope checks, module-path cross-check, read-only-tree check; fail-closed
-   verdict.
-4. **Evidence integration** — derive the attestation verdict instead of
+2. **Offline signing tool** — deterministic detached Ed25519 signature,
+   canonical bytes, `kid`/`purpose`, no key material in the repository, with
+   fixtures and wrong-purpose, unknown-key and malformed-signature tests that
+   assert identical output for repeated signing.
+3. **Trust policy loader** — root-owned document outside the release tree, with
+   ownership and mode checks, schema and canonical-form validation,
+   `policy_version`/`policy_digest` recording, reconciliation with the repository
+   table, and fail-closed tests for missing, malformed, contradictory and
+   caller-supplied policies.
+4. **Runtime verifier** — verification before the server starts, signature and
+   purpose checks against both trust sources, digest and scope checks, explicit
+   bytecode-cache handling, module-origin cross-check, read-only-tree check;
+   fail-closed verdict.
+5. **Evidence integration** — derive the attestation verdict instead of
    appending `UNATTESTED`, allow `deployed_commit_source` to name a verified
-   manifest only after verification passed, and keep every ordering and trust
-   check in place.
-5. **Approval binding** — extend the approval document and `APPROVAL_FIELDS`
-   with `artifact_digest` and `release_id`; pin the approval key and implement
-   `approval_trust_source()` against it.
+   manifest only after verification passed, record the policy version, digest and
+   runtime observation, and keep every ordering and trust check in place.
+6. **Approval binding** — extend the approval document and `APPROVAL_FIELDS`
+   with `artifact_digest` and `release_id`; trust the approval key only through
+   the policy, and implement `approval_trust_source()` against it.
 
 Open questions for the implementation review, not decided here:
 
@@ -827,5 +1080,7 @@ Open questions for the implementation review, not decided here:
   resolved version set remains sufficient.
 - Whether revocation for pre-revocation releases needs a documented exception
   path, or stays an absolute refusal.
-- Whether any manifest expiry policy is needed, given that approvals bind to a
-  digest rather than to time.
+- The trust policy's exact path, schema and update tooling, and whether it is one
+  file or a directory of per-purpose documents.
+- Whether any manifest or key expiry policy is needed, given that approvals bind
+  to a digest rather than to time.

@@ -97,6 +97,13 @@ matching `--commit`, not `--approval`, not the mode. A record whose
 `deployment_declared_environment` is refused, so a saved file cannot rename
 declared metadata into attestation. Removing the blocker requires an attested
 build identity, which is a separate, reviewed project decision; none exists here.
+ADR-0007 (`DECISIONS/ADR-0007-build-attestation.md`, accepted 2026-11-27)
+records that architecture — an offline-signed release manifest re-verified in the
+running process — and requires an independent, root-owned trust policy outside
+the release tree so a signing key can be revoked without a new release. No
+manifest, key, trust policy or verifier exists, so nothing in this runbook
+changes: `DJANGO_DEPLOYED_COMMIT` remains declared metadata and every record
+stays blocked by `UNATTESTED`.
 
 Event timestamps are **not** operator input either: the application writes
 `observed_at` as a timezone-aware UTC ISO 8601 value at emission time
