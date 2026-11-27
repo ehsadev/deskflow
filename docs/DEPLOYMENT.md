@@ -336,7 +336,9 @@ its high-water mark are written only by a privileged administrative installation
 procedure, never by the application: runtime verification is strictly read-only
 and cannot initialize, repair or advance either file. A policy the mark does not
 already record is refused, so an installation that did not complete leaves the
-service refused rather than half-trusted.
+service refused rather than half-trusted. Completing one is still the installer's
+job: it may install only the exact policy the mark already names, and every other
+inconsistent state needs the separately authorized recovery procedure.
 
 ### Planned emergency revocation procedure (not implemented)
 

@@ -398,7 +398,7 @@ modify the trust policy or its high-water mark.
 | Installs atomically | Takes the exclusive installation lock and follows the two-file protocol below |
 | Records | Previous and new version and digest, operator identity, timestamp and outcome, in a host-side administrative record outside the release tree — never in the release tree or the application database |
 | Refuses races | A conflicting or concurrent update is refused, never merged or overwritten |
-| Never guesses | A corrupted, missing or inconsistent policy or mark is reported, not reconstructed from whatever is present |
+| Never guesses | A corrupted, missing or unexplained inconsistent policy or mark is reported, not reconstructed. The one provable interrupted mark-first transition is completed under the continuation rules, and nothing else is |
 
 **B. Runtime Trust Policy Verifier.** Strictly read-only.
 
@@ -506,9 +506,10 @@ Requirements:
   because that path re-loads the policy rather than reusing an older decision.
   Reading is all the runtime does with it.
 - **Refusing, never repairing.** A policy that fails the comparison below is
-  refused; neither component rewrites state to make a comparison pass. The
-  verifier never writes at all, and the installer refuses rather than adjusting
-  the mark to fit an unexpected policy.
+  refused; the verifier never writes at all, and the installer refuses rather
+  than adjusting the mark to fit an unexpected policy. The one exception is the
+  interrupted-installation continuation, which installs the exact policy the
+  mark already names and touches nothing else.
 
 | Observed policy | Recorded mark | Outcome |
 |---|---|---|
@@ -538,7 +539,7 @@ validated and committed to.
 |---|---|---|
 | 1 | Installer | Validate the complete candidate policy without touching active state: canonical form, strict schema, version, digest, reconciliation, purposes, revocation consistency |
 | 2 | Installer | Acquire the exclusive installation lock; refuse if another installer holds it |
-| 3 | Installer | Read the active policy and mark and confirm they are one consistent pair. An already-inconsistent pair is an interrupted earlier installation: report it and stop, never repair it |
+| 3 | Installer | Read the active policy and mark and confirm they are one consistent pair. An inconsistent pair is either the exact interrupted mark-first transition — completed only under the continuation rules below — or an unexplained state: report the second and stop, never repair it |
 | 4 | Installer | Persist the new mark — new `policy_version` and `policy_digest` — by durable atomic replacement |
 | 5 | Installer | Install the exact candidate bytes whose version and digest the mark now records, by the same durable replacement |
 | 6 | Installer | Re-read both files, re-validate them, and confirm they still describe the pair the mark records |
@@ -547,18 +548,38 @@ validated and committed to.
 | Interruption | State on disk | Runtime outcome |
 |---|---|---|
 | Before step 4, or during steps 1–3 | Previous policy, previous mark | Consistent; the previous policy stays in force |
-| Between steps 4 and 5 (process killed, host crash) | Old policy, **raised** mark | `policy_rollback_detected`: the readable policy is older than the accepted state. Service refused |
+| Between steps 4 and 5 (process killed, host crash) | Old policy, **raised** mark | `policy_rollback_detected`: the readable policy is older than the accepted state. Service refused until the continuation rules below complete the pair |
 | During step 5's replacement | Old policy, or the complete new policy; a partial file exists only under its temporary name | Refused against the raised mark, or a consistent new pair. A temporary file is never read as the policy |
 | After step 5, before step 6 | New policy, new mark | Consistent; the installer's re-read and the runtime's own load verify the same pair |
 
-**Retry after an interruption.** An operator re-runs the installer with the same
-candidate document. It finds the raised mark and the older policy, re-validates
-the candidate against the recorded digest, and completes step 5. It never lowers
-the mark, never re-derives the mark from whichever policy it finds, and never
-reports the interrupted attempt as successful. If the candidate no longer
-matches the digest the mark records, installation is abandoned and the host
-stays refused; the remedy is the explicit recovery procedure, not an improvised
-rewrite.
+**Interrupted-installation continuation.** One interrupted state is recoverable,
+and only one: the mark was raised and the policy it names was never installed.
+Completing it continues the same authorized installation; it is not a new policy
+acceptance and not a general repair mechanism. It proceeds only while every
+condition holds:
+
+1. The active mark is readable, root-owned, well-formed and internally
+   consistent.
+2. The active policy is the previous, strictly lower-version document.
+3. The operator supplies the exact candidate whose `policy_version` **and**
+   `policy_digest` equal the values already persisted in the mark.
+4. The candidate independently passes every normal check: canonical form, strict
+   schema, reconciliation, key purpose, revocation state and path rules.
+5. The installer holds the exclusive lock for the whole continuation.
+6. The installer replaces only the policy, with those exact validated bytes, by
+   durable atomic replacement, then re-reads both files and verifies the exact
+   pair.
+7. The mark is not lowered, rewritten or touched.
+8. The runtime verifier stays strictly read-only and refuses the mismatched pair
+   until the continuation completes.
+
+If any condition fails — the mark missing, corrupt, unreadable or invalid; a
+candidate version or digest not exactly matching the mark; a policy newer than
+the mark; a same-version/different-digest ambiguity; any state that cannot be
+proven to be this transition; or invalid ownership, permissions, symlink, lock,
+signature or key state — the installer refuses and stops. The remedy is the
+separately authorized disaster-recovery procedure, never an improvised rewrite,
+a journal, an environment override, a runtime write path or a lowered mark.
 
 **Why this ordering rather than policy first.** Policy-first has the same two
 windows but leaves a newer document on disk that the mark does not authorise, so
@@ -1489,10 +1510,11 @@ until the next exists. This ADR approves the architecture, not the work.
    form, strict schema, version, digest, pinned-key reconciliation, key purposes,
    revocation consistency); the mark-first two-file protocol under an exclusive
    lock with durable atomic replacement (`fsync`, rename, directory `fsync`), a
-   consistency precondition before any write, idempotent retry, and the
+   consistency precondition before any write, the single interrupted-
+   installation continuation case with its explicit refusal list, and the
    administrative audit record; tests for concurrent installers, interruption at
-   every step boundary, retry after a partial install, and refusal to run as the
-   service account.
+   every step boundary, continuation of a partial install, refusal of every other
+   inconsistent state, and refusal to run as the service account.
 4. **Read-only policy loader and runtime verifier** — no write call path at all;
    shared-lock participation without write access; refusal as
    `trust_policy_busy` during an installation and on any incomplete pair;

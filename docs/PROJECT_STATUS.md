@@ -405,11 +405,12 @@ so the blocker still holds. Phase 7 remains out of scope.
   manifest re-verified in the running process, with an independent root-owned
   trust policy outside the release tree so a key can be revoked without a new
   release, a separate high-water mark that refuses a rolled-back policy, a
-  privileged installer that alone may update those two files, a read-only
-  runtime verifier, and a drain-and-restart procedure for revoking a key on
-  running workers — as a decision only. No manifest, signature, key, key table,
-  trust policy, high-water mark, installer or verifier exists, so `UNATTESTED`
-  still blocks every evidence record.
+  privileged installer that alone may update those two files, including the
+  single continuation case for an interrupted mark-first installation, a
+  read-only runtime verifier, and a drain-and-restart procedure for revoking a
+  key on running workers — as a decision only. No manifest, signature, key, key
+  table, trust policy, high-water mark, installer or verifier exists, so
+  `UNATTESTED` still blocks every evidence record.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
