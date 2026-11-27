@@ -131,6 +131,10 @@ carries into every guarantee below.
   re-hashes the installed tree, and refuses to treat evidence as verified when
   anything differs, is missing, or was added. Revocation is therefore possible
   without building or deploying a new application release.
+- A separate root-owned **high-water mark** outside the release tree refuses a
+  rolled-back policy, and an emergency revocation is complete only after the
+  workers that accepted the previous policy have been drained and restarted
+  under the new one.
 - **Git-tree binding is optional in the generation process.** The manifest
   records `source.commit`, and the signer may cross-check tracked file digests
   against `git archive <commit>` output. Production needs no `.git` directory,
@@ -315,6 +319,9 @@ artifact_digest = hex(SHA-256(canonical_manifest_bytes))
 | `alg` is not `Ed25519` | Reject |
 | Trust policy missing, unreadable, malformed, empty or self-contradictory | Reject as `trust_policy_unavailable`; no default policy and no fallback to the repository table |
 | Trust policy owned or writable by the application service user | Reject; ownership and mode are enforced, not assumed |
+| Policy version lower than the recorded high-water mark | Reject as `policy_rollback_detected`; the policy on disk is not used |
+| Same `policy_version` as the mark but a different `policy_digest` | Reject; two documents claim one version |
+| High-water mark missing, unreadable, unparsable or itself inconsistent | Reject as `trust_policy_high_water_mark_unavailable`; absence is not version zero |
 | `kid` not in the repository key table | Reject as `unknown_signing_key` |
 | `kid` in the repository table but absent from the trust policy | Reject as `key_absent_from_policy` |
 | `kid` in the policy but not in the repository table | Reject as `policy_key_not_pinned` |
@@ -356,7 +363,9 @@ design. Revocation has to be a local, privileged, release-independent operation.
 | 4. Approval signature verification | Whether this approval was signed by a currently trusted approval key, over this evidence and this artifact | In-process | — | Evidence generation |
 
 Layers 3 and 4 may share a loader, but never a trust decision: a key trusted for
-`build-signing` is not thereby trusted for `release-approval`.
+`build-signing` is not thereby trusted for `release-approval`. A fifth file, the
+high-water mark, sits beside layer 2 and is **not** a trust layer: it names no
+key and records only how new an accepted policy must be. It is defined below.
 
 ### Trust policy requirements
 
@@ -373,10 +382,17 @@ Layers 3 and 4 may share a loader, but never a trust decision: a key trusted for
   timestamp and its own SHA-256 (`policy_digest`). Verification records the
   version and digest it used, so a reviewer can tell which policy produced a
   verdict.
+- **Monotonic acceptance is enforced outside the document.** A version number
+  inside a file cannot stop that file from being replaced by an older copy of
+  itself, so it orders revisions without protecting them. Acceptance is gated by
+  the separate Trust Policy High-Water Mark below.
 - **Purpose-aware.** Each entry names `kid`, `purpose`, a state
   (`trusted` / `revoked`) and optional `revoked_at` and `superseded_by`.
-- **Revocation without a release.** Revoking a `kid` is a policy edit plus the
-  next verification (or a service restart). No code, manifest or key changes.
+- **Revocation without a release.** Revoking a `kid` is a policy edit plus a
+  verified restart of the workers; no code, manifest or key changes. A running
+  worker keeps the policy it accepted at startup, so the drain and restart in
+  "Emergency key revocation for running workers" is part of the revocation, not
+  a follow-up to it.
 - **Fail closed.** Missing, unreadable, malformed, non-canonical, empty,
   duplicate-`kid` or self-contradictory policy — a key both trusted and revoked,
   or a `superseded_by` cycle — refuses every verification. There is no "use a
@@ -411,6 +427,141 @@ The repository table can therefore *define* a key only after review; only the
 host policy can *trust* it, and either source can veto. Neither can silently
 un-revoke.
 
+### Trust Policy High-Water Mark (anti-rollback)
+
+A `policy_version` orders revisions; it does not prevent a revision from being
+replaced by an older one. If version 13 revokes build key `build-key-01` and a
+restored backup puts version 12 back in place, every check in this document
+passes for a document that trusts the revoked key, because nothing outside that
+file remembers version 13.
+
+**Trust Policy High-Water Mark:** the highest policy version, with its digest,
+that this host has successfully accepted for its production trust domain,
+recorded in independent state. It is the authority on how new a policy must be;
+the policy itself never is.
+
+Requirements:
+
+- **Outside the release tree, and separate from the policy document.** It is not
+  part of the manifest, not signed by the build key, not installed by a release,
+  and not stored inside the document it constrains.
+- **Owned and writable only by root or the designated trusted system
+  administrator.** The application service account can read it and cannot change
+  it; ownership and mode are enforced the same way they are for the policy.
+- **Never supplied or overridden by another input.** No manifest, signature
+  envelope, approval document, environment variable or command-line argument may
+  set, raise, lower or redirect it. Its location is a deployment fact, exactly
+  like the policy's.
+- **Not held only in application memory.** A value that exists only in the
+  running process disappears on restart, which is precisely when a rollback
+  would be replayed. It must be durable host state.
+- **Read whenever a policy is loaded**, and therefore again whenever evidence is
+  generated, because that path re-loads the policy rather than reusing an older
+  decision.
+- **Refusing, never repairing.** A policy that fails the comparison below is
+  refused; the loader never rewrites the mark to match the policy it just read.
+
+| Observed policy | Recorded mark | Outcome |
+|---|---|---|
+| `policy_version` lower than the mark | any | Refuse as `policy_rollback_detected`. Not "accept and warn": the point is that the older document is not used |
+| Same `policy_version`, different `policy_digest` | same version | Refuse; two distinct documents claim one version, and neither can be shown to be the accepted one |
+| Same `policy_version`, same `policy_digest` | same version and digest | Accept. Re-reading the policy that was already accepted is normal |
+| `policy_version` higher than the mark | lower | Accept **only after** ownership, canonical form, schema, digest, reconciliation and revocation checks all pass, then record the new version and digest |
+| Policy valid, mark missing, unreadable or unparsable | — | Refuse as `trust_policy_high_water_mark_unavailable`. Absence is never read as version zero |
+
+#### Atomicity and crash consistency
+
+The mark is only useful if a crash cannot leave it describing a policy other
+than the one that is installed:
+
+- **Accepted policy and mark move together.** The update writes the new mark to a
+  temporary file in the same directory, `fsync`s it, renames it over the old
+  path, then `fsync`s the directory. A rename is atomic on a POSIX filesystem;
+  an in-place partial write is not acceptable, because a torn file is
+  indistinguishable from a corrupted one.
+- **A partial or corrupted mark is a refusal, never a default.** Empty,
+  truncated, unparsable or digest-inconsistent state fails closed with
+  `trust_policy_high_water_mark_unavailable`. It is never treated as "no previous
+  policy", which would silently reset rollback protection on the one host that
+  needs it.
+- **A policy installed without its mark is a failed installation.** If the policy
+  file is replaced and the mark update then fails, the new policy must not be
+  reported as successfully installed, and verification must keep refusing until
+  the pair is retried together. Replacing the policy alone is never enough.
+- **Concurrent updates are serialized.** A lock held across read, validate and
+  write prevents two administrators, or an administrator and a running
+  verification, from committing conflicting versions. Two different documents
+  must not both be accepted at one version number: the second writer loses, and
+  the loser re-reads and re-validates instead of overwriting.
+- **Validate before parsing content, and refuse indirection.** Ownership and mode
+  of the policy and the mark are checked before either is parsed, and neither
+  path may be a symlink into the release tree or into a directory the service
+  user can write.
+
+#### Initialization, restoration and recovery
+
+Five situations are distinct, and only the first may create the mark without a
+comparison:
+
+| Situation | Required behaviour |
+|---|---|
+| First initialization on a new trusted host | A deliberate, privileged administrative action records the initial accepted `policy_version` and `policy_digest`, confirmed against the reviewed source. Never initialized automatically from whichever policy file happens to be present |
+| Normal policy update | A new document with a higher `policy_version`, validated in full, then the mark advanced atomically as above |
+| Restoration from backup | The restored policy is compared with the mark like any other load. An older backup is refused, and restoring a host snapshot that also contains an older mark does not recreate trust: policy and mark must be restored as a pair a reviewer can account for |
+| Disaster recovery after the mark is lost | An explicit trusted recovery procedure only: re-establish the mark from a reviewed policy supplied by the administrator, record who authorized it and which version and digest was accepted, and keep service refused until recovery completes. Never reconstruct trust by accepting whichever policy exists, and never silently initialize from a possibly stale backup |
+| Emergency key revocation | The normal update path, followed by the worker drain and restart under "Emergency key revocation for running workers". A changed policy is not a completed revocation |
+
+#### What the high-water mark does not protect
+
+It bounds accidental and unauthorised rollback under the host trust assumptions
+already stated. It is not a defence against the host itself:
+
+- Root compromise, or a compromised operating system, can write the policy and
+  the mark alike, or make the verifier skip the comparison.
+- Storage-level rollback by an attacker with sufficient privileges can restore a
+  **coherent** older policy and mark pair, which is the state that existed before
+  the revocation.
+- A trusted administrator using the documented recovery procedure can
+  deliberately accept an older policy. That is an authorized, recorded action,
+  not a bypass of the mechanism.
+- It says nothing about a worker that is already running and has not reloaded
+  the policy; that gap is closed operationally, not by this file.
+
+### Verification sequence
+
+Every policy load, including the re-load performed when evidence is generated,
+performs these steps in this order. Each is a refusal condition, not a warning:
+
+1. Read the repository-pinned public-key definitions from the verified release.
+2. Read the independent trust policy from its fixed, root-owned location.
+3. Read the independent trust-policy high-water mark.
+4. Validate ownership and permissions of both host files before parsing either.
+5. Validate the policy's canonical representation and strict schema.
+6. Validate `policy_version` and `policy_digest` against the document bytes.
+7. Enforce the anti-rollback rules: a lower version is refused, the same version
+   with a different digest is refused, the same version with the same digest is
+   accepted, and a higher version is accepted only once steps 8 to 10 succeed.
+8. Reconcile pinned keys and policy entries in both directions.
+9. Verify key purpose and revocation state for the `kid` the document requires.
+10. Produce a verdict only if every check above succeeded, recording the accepted
+    `policy_version`, `policy_digest` and the mark the decision used.
+
+Three rules keep the checks from substituting for one another:
+
+- **The high-water mark is not a source of key trust.** It names no `kid`, holds
+  no public key and can neither trust nor revoke. It establishes only that the
+  policy in hand is at least as new as the newest one this host has accepted;
+  the repository definitions and the policy still decide which keys are
+  recognised and trusted.
+- **A valid signature never overrides a rollback failure.** A manifest may verify
+  under a key the loaded policy trusts while the policy itself was refused as
+  stale. The policy load fails first, so no signature is evaluated and no verdict
+  is produced.
+- **An approval never overrides a build trust failure.** Approval verification
+  reads the policy for `release-approval` and can fail on rollback in its own
+  right, but it cannot repair a refused `build-signing` decision: the gates stay
+  separate and `rollout_ready` needs both.
+
 ### What the policy may never do
 
 - A **manifest may not supply, reference or override a trust policy.** A manifest
@@ -426,28 +577,112 @@ un-revoke.
 - A **verdict may not be cached across a policy change.** Trust and revocation
   are re-evaluated whenever evidence is generated, and the `policy_version` and
   `policy_digest` used are recorded with the verdict.
+- A **failed verification may not advance the high-water mark.** Only a policy
+  that passed every check is recorded as accepted; reading a newer document while
+  failing a key, purpose or reconciliation check must leave the mark untouched.
 
-### Emergency key revocation
+### Emergency key revocation for running workers
 
-1. **Identify and revoke the compromised `kid`.** Determine which key is
-   suspected and whether it is the build key, the approval key, or both; one
-   compromise does not revoke the other.
-2. **Update the independent trust policy through the trusted administrative
-   process.** Root edits the policy outside the release tree: state `revoked`,
-   `revoked_at`, and `superseded_by` when a replacement is ready. Validate the
-   document before installing it.
-3. **Verify that old signatures from the revoked key fail.** Check an existing
-   manifest signed by that key, and an existing approval, against the new policy;
-   both must be refused. Confirm the failure is `revoked_signing_key`, not a
-   path, permission or parse error that only looks like a refusal.
-4. **Generate and install a new release using a trusted key.** Cut from a
-   reviewed source commit on a clean signer, sign with the replacement key, and
-   install after verification. Never re-sign a tree whose contents are not
-   themselves verified.
-5. **Invalidate affected evidence and repeat observation where necessary.**
+The policy is read at startup and again when evidence is generated. Nothing
+watches it, no process is signalled when it changes, and a worker that verified a
+release an hour ago keeps serving under the decision it made then. A revocation
+is therefore **not** complete when the policy file is replaced: the reference to
+the key has to leave the decision every worker is using.
+
+When a signing key is compromised or suspected:
+
+1. **Identify the affected `kid` and its purpose** — `build-signing`,
+   `release-approval`, or both as separate `kid`s. One compromise does not
+   revoke the other.
+2. **Update the independent trust policy** through the trusted administrative
+   process: state `revoked`, `revoked_at`, and `superseded_by` once a
+   replacement exists. Validate the document before installing it.
+3. **Ensure the new version and digest are accepted by the anti-rollback
+   mechanism.** The high-water mark advances, and re-reading the policy yields
+   the new version rather than the previous one or a restored copy.
+4. **Confirm that verification with the revoked key now fails.** Check an
+   existing manifest signed by that key and an existing approval signed by it;
+   both must be refused with `revoked_signing_key`, not with a path, permission
+   or parse error that only looks like a refusal.
+5. **Drain and stop every application worker that may have accepted the old
+   policy**, on every host. Stop accepting new requests, let in-flight work
+   finish or time out, then stop the process. The `uvicorn --workers` parent and
+   every child are in scope; a worker still running is a worker still trusting
+   the revoked key.
+6. **Restart only after the new policy and high-water mark are verified** on that
+   host, and only if the installed release verifies under them.
+7. **Confirm that startup verification refuses any release signed by the revoked
+   key.** A release that served before the revocation must fail to start with
+   `revoked_signing_key`, not start because it had already been serving.
+8. **Confirm that only a release signed by an independently trusted key can
+   resume service** — a new manifest signed offline with the replacement key,
+   installed and verified as in "Offline signing workflow".
+9. **Invalidate affected evidence and repeat collection where required.**
    Evidence produced under the revoked key is not attested; recollect it under
    the new build rather than editing it, and treat any approval bound to it as
    void.
+10. **Record the incident**: affected `kid` and purpose, new `policy_version` and
+    `policy_digest`, the mark before and after, affected `release_id` and
+    `artifact_digest` values, per-host worker restart results, evidence
+    invalidated, and the reviewing operator.
+
+#### Worker lifecycle requirements
+
+- A worker that has not reloaded the current policy must not be assumed to have
+  current trust state. Its last verdict describes the policy at its last
+  verification and nothing after it.
+- A successful policy file update is not a successful worker revocation. Steps 2
+  and 3 make a revocation possible; steps 5 to 8 are the revocation.
+- A worker must not keep serving indefinitely under a previously accepted policy
+  after an emergency revocation. There is no "it will pick the change up": the
+  deployment has no policy-watching or hot-reload requirement, and this ADR does
+  not add a per-request policy read to invent one.
+- Emergency revocation therefore requires a complete drain and restart of every
+  application worker on every host. That is acceptable for this deployment
+  shape: one process family behind Nginx, restarted as a release step. It is the
+  only mechanism this ADR relies on.
+- If any worker cannot be stopped, or its restart cannot be verified, the
+  incident is unresolved: readiness stays blocked and no evidence from that host
+  may be treated as rollout-ready until every worker reports a verdict under the
+  current policy and mark.
+- A restarted worker verifies the release against the current policy and
+  high-water mark **before it binds its service socket**. Either input missing,
+  unreadable, unparsable, stale or failing reconciliation refuses startup.
+- Restart is not a repair. A release signed by the revoked key refuses to start,
+  and the remedy is a release signed by a trusted key, not another restart.
+
+#### Build key versus approval key
+
+Revoking one key does not do the other's work, and neither switches a mode.
+
+**Build key revoked:**
+
+- Releases signed by it are no longer acceptable, including releases signed
+  before the revocation and already installed.
+- An installed tree must not resume service merely because it still matches an
+  old manifest: the signature that manifest carries is refused, so startup fails
+  closed regardless of what is on disk.
+- Serving again requires a new release signed offline by an independently trusted
+  `build-signing` key.
+- Evidence bound to the affected `artifact_digest` is reviewed, and where it was
+  produced under the revoked key it is invalidated and recollected under the new
+  build.
+
+**Approval key revoked:**
+
+- Approvals signed by it are no longer acceptable, including approvals issued
+  before the revocation.
+- Evidence those approvals covered must be re-evaluated rather than assumed
+  approved.
+- A new approval must be issued by an independently trusted `release-approval`
+  key; an intact build signature is unaffected.
+- Revoking an approval key does **not** change `ACCESS_CONTROL_MODE` and does not
+  disable an enforcement configuration that is already enabled. Mode changes
+  remain separate, explicit release actions, and `report_shadow_evidence` still
+  refuses to change the mode.
+- The same drain and restart applies: a running worker's policy view is the one it
+  loaded, so an approval decision made under the old policy is not a decision
+  under the new one.
 
 ### What this does not fix
 
@@ -457,6 +692,12 @@ tree, so an actor who can rewrite that tree *and* run as root is not stopped by 
 root-owned policy file — that is host compromise, which remains out of scope.
 The policy raises the cost of a **key** compromise and bounds its blast radius;
 it does not detect a compromised **host**.
+
+Nor does a policy edit reach a process that is already running. Revocation is
+only as complete as the drain and restart that follow it, and a host whose
+workers were never restarted keeps serving under the policy it accepted at
+startup. The high-water mark has the corresponding boundary: it detects a stale
+policy when one is loaded, not a worker that never loaded one.
 
 ## Manifest scope and runtime integrity
 
@@ -748,10 +989,15 @@ Intended sequence, in the order the implementation must perform it:
 1. **Verify before the server starts.** Verification is a startup step that must
    succeed before Uvicorn binds a socket. Serving first and verifying afterwards
    means unverified code has already run.
-2. **Load and validate the trust policy.** Read it from its fixed, root-owned
-   location outside the release tree: schema and canonical form, ownership and
-   mode, `policy_version` and `policy_digest`. Missing, unreadable, writable by
-   the service user, or self-contradictory is a refusal, not a warning.
+2. **Load and validate the trust policy and its high-water mark.** Read the
+   policy from its fixed, root-owned location outside the release tree: schema
+   and canonical form, ownership and mode, `policy_version` and `policy_digest`.
+   Then read the independent high-water mark and apply the anti-rollback rules: a
+   lower version, or the same version with a different digest, is refused, and a
+   higher version counts as accepted only after every remaining check passes. A
+   missing or unusable mark is `trust_policy_high_water_mark_unavailable`, never
+   an empty state. Missing, unreadable, writable by the service user, or
+   self-contradictory policy or mark is a refusal, not a warning.
 3. **Verify the manifest schema and signature.** Reject unknown schema versions
    rather than guessing, and verify the signature over the canonical bytes.
 4. **Resolve the signer against both trust sources.** The `kid` must be defined
@@ -769,18 +1015,20 @@ Intended sequence, in the order the implementation must perform it:
    the manifest digest, the recomputed tree result, the loaded first-party module
    origins, the interpreter implementation and version, the executable path, the
    installed-distribution digest, the verification time, and the trust-policy
-   version and digest. The attestation verdict is computed from these checks in
-   this process; it is not a stored boolean and the observation is not a claim
-   about memory.
+   version, digest and high-water mark. The attestation verdict is computed from
+   these checks in this process; it is not a stored boolean and the observation
+   is not a claim about memory.
 9. **Keep the release tree read-only for the application service user.** Owned by
    an operator account, not writable by the account that runs Uvicorn; logs,
    bytecode caches and other writable state live outside the release tree.
 10. **Re-verify when producing Shadow Mode evidence.** Evidence generation
-    re-runs policy loading, signature verification and tree hashing, and records
-    its outcome, so the record describes the tree and the policy at evidence time
-    rather than a startup result remembered from hours earlier.
+    re-runs policy loading, high-water-mark comparison, signature verification
+    and tree hashing, and records its outcome, so the record describes the tree
+    and the policy at evidence time rather than a startup result remembered from
+    hours earlier. A worker that cannot load the current policy and mark does not
+    produce evidence at all.
 
-Two rules the implementation must not break:
+Rules the implementation must not break:
 
 - **No environment variable is attestation.** A variable may *assert* a commit; it
   cannot *establish* one. Only a verified signature plus a matching tree can.
@@ -791,6 +1039,11 @@ Two rules the implementation must not break:
 - **No trust policy comes from the release.** The manifest, the approval and the
   application configuration cannot name, supply or relax the policy path. It is a
   host fact owned by root.
+- **No running process is presumed current.** A verdict this process reached at
+  startup is not evidence that the policy still stands. Emergency revocation is
+  complete only after the workers were drained and restarted under the new policy
+  and mark, and a worker that has not done so has no current trust state to
+  report.
 
 `UNATTESTED` stays in force until step 8 can actually succeed. The eventual
 change replaces the unconditional append of the constant with a derived verdict,
@@ -806,7 +1059,7 @@ the constant and the refusal of any other source remain exactly as they are.
 | 1 | Forged manifest (fabricated tree, no key) | Detected: signature does not verify | None beyond key compromise |
 | 2 | Invalid or malformed signature | Detected: reject on decode, length, `alg`, cryptography failure | None |
 | 3 | Untrusted signer (`kid` unknown, unpinned, absent from the policy, or wrong purpose) | Detected: `unknown_signing_key`, `key_absent_from_policy`, `key_purpose_mismatch` | None |
-| 4 | Revoked signer | Detected from the host trust policy: `revoked_signing_key`, including for releases signed before revocation, without deploying a new release | Requires an operator to perform the revocation |
+| 4 | Revoked signer | Detected from the host trust policy once the workers reload it: `revoked_signing_key`, including for releases signed before revocation, without deploying a new release | Requires an operator to perform the revocation and restart the workers |
 | 5 | Modified application file | Detected: digest mismatch, path named | Only if the change happens after verification (see 17) |
 | 6 | Added import-shadowing file inside the tree | Detected: `unlisted_file` | Shadowing outside the root (site-packages, `.pth`) is recorded, not attested |
 | 7 | Missing expected file | Detected: `missing_file` | None |
@@ -822,10 +1075,14 @@ the constant and the refusal of any other source remain exactly as they are.
 | 17 | TOCTOU between verification and execution | Partially mitigated: read-only tree, early verification, re-verification at evidence time | The race is narrowed, not eliminated |
 | 18 | Clock skew | Mitigated: signatures carry no validity window, so skew cannot expire a release; `created_at` and `reviewed_at` are advisory ordering data | Ordering and "newer than" claims are not cryptographically enforced |
 | 19 | Repository pin tampering (adding an attacker key) | Detected in review of a small, ordinary diff; the key stays inert until a host policy trusts it | A merged malicious pin **and** a root policy edit defeat the anchor; two independent privileged actions are needed |
-| 20 | Stale trust policy on an old release | Mitigated by design: revocation is a host-policy edit, so an old release stops trusting a revoked key once the policy changes | A host whose operator never revokes keeps trusting the key |
+| 20 | Stale trust policy on an old release | Mitigated by design: revocation is a host-policy edit plus a verified restart, so an old release stops trusting a revoked key once the policy changes and its workers reload it | A host whose operator never revokes, or never restarts, keeps trusting the key |
 | 21 | Policy file replaced by the application service user | Detected: ownership and mode are enforced and a writable policy is refused | Root-level replacement is host compromise (14) |
 | 22 | Approval document naming its own signing key | Refused: the key must be pinned, policy-trusted and of purpose `release-approval`; a document cannot add one | A malicious policy edit can, but that is a root action (21) |
 | 23 | In-memory code differs from the verified on-disk code | **Not covered.** Only disk state is verified; the runtime observation is diagnostic | Requires a separate mechanism; stated, not implied |
+| 24 | Replayed or rolled-back trust policy (restored older backup, stale copy) | Detected: the high-water mark refuses a lower version and a same-version/different-digest document, and records a higher version only after full validation | A privileged actor can roll the mark back with the policy (26) or use the authorized recovery procedure |
+| 25 | Running worker keeps the trust state it accepted before a revocation | Mitigated operationally: every worker is drained and restarted, and startup then refuses a release signed by the revoked key | A worker nobody restarts keeps serving until an operator restarts it; readiness stays blocked until then |
+| 26 | High-water mark lost, corrupted or rolled back by a privileged actor | Detected as `trust_policy_high_water_mark_unavailable` and refused; recovery needs the explicit authorized procedure | Root or storage compromise cannot be distinguished from a legitimate recovery by this mechanism |
+| 27 | Policy and mark rolled back together by root or the storage layer | **Not covered.** A coherent older pair is the state that existed before the revocation | Host compromise (14); stated, not implied |
 
 Two further points are stated rather than defended:
 
@@ -881,18 +1138,20 @@ Two further points are stated rather than defended:
 
 ### Revocation and compromise response
 
-- **Build key compromised or suspected:** follow "Emergency key revocation":
-  revoke the `kid` in each host policy (no new release needed), record the intent
-  in the repository table in a reviewed commit, treat every release signed in the
-  suspicion window as unattested, and re-verify installed trees against a freshly
-  signed manifest produced from a reviewed source commit on a clean signer. Do not
-  re-sign from an unverified tree.
-- **Approval key compromised or suspected:** revoke it in the policy, treat
-  approvals issued in the window as unverified, and require the release owner to
-  re-approve from a clean machine with a replacement key. A revoked approval
-  cannot by itself undo an already-enabled enforcement mode — mode changes are
-  operational, not signature-driven — so the response is procedural as well as
-  cryptographic.
+- **Build key compromised or suspected:** follow "Emergency key revocation for
+  running workers": revoke the `kid` in each host policy (no new release needed),
+  advance the high-water mark, record the intent in the repository table in a
+  reviewed commit, drain and restart every application worker, treat every release
+  signed in the suspicion window as unattested, and re-verify installed trees
+  against a freshly signed manifest produced from a reviewed source commit on a
+  clean signer. Do not re-sign from an unverified tree.
+- **Approval key compromised or suspected:** revoke it in the policy, advance the
+  mark, treat approvals issued in the window as unverified, and require the
+  release owner to re-approve from a clean machine with a replacement key. The
+  same worker drain and restart applies: a running worker's policy view is the
+  one it loaded. A revoked approval cannot by itself undo an enforcement mode
+  that is already enabled; mode changes are operational, not signature-driven,
+  so the response is procedural as well as cryptographic.
 - **Revoked key on a live release:** readiness reports it as a blocking problem;
   the release is re-signed under a valid key rather than accepted with a note.
 
@@ -932,8 +1191,13 @@ it.
 
 - The running process verifies the **installed tree**, including generated static
   assets, rather than a value someone typed into an environment.
-- Revocation is a local, root-owned policy change: a compromised key can be
-  distrusted on every host without building, signing or deploying a release.
+- Revocation needs no new release: a compromised key is distrusted on every
+  host by a local, root-owned policy edit plus a verified worker restart.
+- A policy rollback is detected rather than assumed away: the separate high-water
+  mark refuses an older document, or a different document at an already accepted
+  version.
+- Revocation has a defined end state: the policy edit, the mark, and the worker
+  drain and restart are one procedure with one set of recorded results.
 - No new infrastructure: no registry, no image build, no hosted service, no
   network path in the signing step.
 - The trust anchor is reviewable: pinned public keys in a public repository,
@@ -959,6 +1223,9 @@ it.
   revocation procedures and someone who performs them.
 - Verification adds startup work proportional to the number of in-scope files and
   an operational failure mode: a botched install refuses to serve.
+- An emergency revocation costs a full worker drain and restart on every host. It
+  is the price of the policy being read at startup rather than on every request,
+  and it is stated as a procedure rather than left implicit.
 
 ### Trust assumptions
 
@@ -967,6 +1234,9 @@ it.
   *trust* it. Both are privileged actions.
 - The host trust policy is correct and current; an operator who never revokes a
   compromised key leaves it trusted.
+- The high-water mark reflects the newest policy this host has accepted, and no
+  one restored an older policy and mark together through the authorized recovery
+  procedure without recording it.
 - The Build signer is offline and uncompromised during signing.
 - The Approval key is held by the Release Owner independently of the build role.
 - The Production host's root account and OS are trusted; they are explicitly out
@@ -989,7 +1259,11 @@ it.
   enforced; the approval's `artifact_digest` prevents substitution, not
   regression by a confused reviewer.
 - Revocation is a procedure, not a broadcast: a host whose trust policy is stale
-  keeps trusting a key that has already been distrusted elsewhere.
+  keeps trusting a key that has already been distrusted elsewhere, and a worker
+  nobody restarted keeps serving under the policy it loaded.
+- Trust-policy rollback is bounded, not eliminated: a privileged actor able to
+  restore the policy and its high-water mark together returns the host to the
+  trust state that existed before the revocation.
 - In-memory code integrity is not attested. A process whose disk tree verified
   can still be running mutated or shadowed code.
 
@@ -1037,7 +1311,8 @@ test or workflow. In particular:
 - No key, key table, manifest, signature, schema or verifier exists.
 - No host trust policy exists, no policy parser is written and no policy path is
   configured; that architecture is a requirement on the host, not a description
-  of it.
+  of it. There is likewise no high-water mark state, no anti-rollback comparison,
+  and no procedure exercised for initializing, recovering or advancing one.
 - `ACCESS_CONTROL_MODE` remains `legacy`; `EXTERNAL_MEMBERSHIP_ROLLOUT` remains
   `disabled`; no Shadow Mode observation cycle has run; no release has been
   approved; enforcement has not been enabled; Phase 7 remains out of scope.
@@ -1054,15 +1329,24 @@ until the next exists. This ADR approves the architecture, not the work.
    canonical bytes, `kid`/`purpose`, no key material in the repository, with
    fixtures and wrong-purpose, unknown-key and malformed-signature tests that
    assert identical output for repeated signing.
-3. **Trust policy loader** — root-owned document outside the release tree, with
-   ownership and mode checks, schema and canonical-form validation,
-   `policy_version`/`policy_digest` recording, reconciliation with the repository
-   table, and fail-closed tests for missing, malformed, contradictory and
-   caller-supplied policies.
-4. **Runtime verifier** — verification before the server starts, signature and
-   purpose checks against both trust sources, digest and scope checks, explicit
-   bytecode-cache handling, module-origin cross-check, read-only-tree check;
-   fail-closed verdict.
+3. **Trust policy loader and anti-rollback state** — root-owned policy document
+   outside the release tree, with root ownership and mode checks; strict
+   canonical parsing that rejects duplicate keys; schema validation;
+   `policy_version` and `policy_digest` verification; loading the independent
+   high-water mark; rejection of a lower version and of the same version with a
+   different digest; acceptance of the same version with the same digest; atomic
+   mark update (temporary file, `fsync`, rename, directory `fsync`) under a lock;
+   crash-consistency handling; explicit trusted initialization and recovery
+   paths; reconciliation with the repository table; key-purpose separation;
+   revocation handling; and fail-closed tests for missing, malformed,
+   contradictory, rolled-back, caller-supplied and concurrent-update cases.
+4. **Runtime verifier** — verification before the server starts and before the
+   service socket is bound, against the current policy and high-water mark;
+   signature and purpose checks against both trust sources; digest and scope
+   checks; explicit bytecode-cache handling; module-origin cross-check;
+   read-only-tree check; refusal to serve any release signed by a revoked build
+   key; fail-closed verdict, with tests proving that a restarted process cannot
+   treat a policy it accepted before an emergency revocation as current.
 5. **Evidence integration** — derive the attestation verdict instead of
    appending `UNATTESTED`, allow `deployed_commit_source` to name a verified
    manifest only after verification passed, record the policy version, digest and
@@ -1082,5 +1366,8 @@ Open questions for the implementation review, not decided here:
   path, or stays an absolute refusal.
 - The trust policy's exact path, schema and update tooling, and whether it is one
   file or a directory of per-purpose documents.
+- The high-water mark's exact path, format and ownership, whether one file or one
+  per trust domain holds it, and the administrative tooling used to initialize,
+  advance and recover it.
 - Whether any manifest or key expiry policy is needed, given that approvals bind
   to a digest rather than to time.

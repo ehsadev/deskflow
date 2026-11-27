@@ -105,6 +105,15 @@ manifest, key, trust policy or verifier exists, so nothing in this runbook
 changes: `DJANGO_DEPLOYED_COMMIT` remains declared metadata and every record
 stays blocked by `UNATTESTED`.
 
+Two operational consequences follow once that architecture exists. An emergency
+key revocation is not complete until every affected worker has been drained and
+restarted under the current trust policy and its high-water mark — a running
+process keeps the policy it accepted at startup, and a policy edit alone does not
+change what it trusts. Evidence generation must use the current accepted policy
+and mark, and no worker with an unresolved verification state may contribute
+events to a record that is claimed rollout-ready. Neither applies today, because
+no policy, mark or verifier exists; the blocker and this runbook are unchanged.
+
 Event timestamps are **not** operator input either: the application writes
 `observed_at` as a timezone-aware UTC ISO 8601 value at emission time
 (`datetime.now(datetime.UTC)`, second resolution). A line whose timestamp is

@@ -404,8 +404,11 @@ so the blocker still holds. Phase 7 remains out of scope.
   architecture for the attested build identity — an offline-signed release
   manifest re-verified in the running process, with an independent root-owned
   trust policy outside the release tree so a key can be revoked without a new
-  release — as a decision only. No manifest, signature, key, key table, trust
-  policy or verifier exists, so `UNATTESTED` still blocks every evidence record.
+  release, a separate high-water mark that refuses a rolled-back policy, and a
+  drain-and-restart procedure for revoking a key on running workers — as a
+  decision only. No manifest, signature, key, key table, trust policy,
+  high-water mark or verifier exists, so `UNATTESTED` still blocks every evidence
+  record.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
@@ -510,9 +513,12 @@ the file is read.
    deployment declares the released commit and every captured event agrees with
    it. The architecture for the second prerequisite is decided in ADR-0007;
    implementing it is a separate, reviewed effort and none of it exists yet, so
-   the blocker stands. Make the deployment set `DJANGO_DEPLOYED_COMMIT` from the
-   released revision in the service environment; without it every observation
-   event records `deployed_commit=-` and evidence is refused. Diagnostic
+   the blocker stands. That architecture includes the anti-rollback high-water
+   mark that refuses an older trust policy and the worker drain and restart that
+   completes a key revocation; neither is implemented. Make the deployment set
+   `DJANGO_DEPLOYED_COMMIT` from the released revision in the service
+   environment; without it every observation event records
+   `deployed_commit=-` and evidence is refused. Diagnostic
    observation may run with declared metadata, but enforcement authorization
    needs both prerequisites. Then run the access-control phase 6
    Shadow Mode observation cycle of §8.8 with representative deployed data,

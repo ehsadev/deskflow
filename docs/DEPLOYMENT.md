@@ -331,6 +331,38 @@ signature or verifier, and this procedure is unchanged by it. `UNATTESTED`
 therefore still blocks rollout readiness, and following these steps does not
 produce an attested release.
 
+### Planned emergency revocation procedure (not implemented)
+
+This is the intended procedure once ADR-0007 is implemented. It cannot be
+executed today, because no trust policy, high-water mark, verifier or signed
+manifest exists. It is written now so that a key compromise is not improvised
+later. Do not follow it as a real procedure.
+
+1. Identify the compromised key ID and its purpose (`build-signing` or
+   `release-approval`).
+2. Revoke it in the root-owned trust policy outside the release directory, and
+   confirm the new policy version and digest are accepted by the host's
+   high-water mark. A policy older than the recorded mark is refused, and
+   restoring an older backup must never lower it.
+3. Confirm an existing manifest, and any existing approval, signed by the
+   revoked key now fails with `revoked_signing_key` — not with a path,
+   permission or parse error.
+4. Drain and stop every Uvicorn worker that may have accepted the previous
+   policy, parent and children. A successful policy write is not a worker
+   revocation.
+5. Restart only after the policy and high-water mark are verified on that host.
+   Startup must verify before binding the socket, and must refuse any release
+   signed by the revoked key.
+6. Serve again only from a release signed offline with an independently trusted
+   key.
+7. Invalidate evidence produced under the revoked key, recollect it under the
+   new build, and record the incident: key ID and purpose, policy version and
+   digest, affected release identifiers, per-worker restart results, and the
+   reviewer.
+
+If a worker cannot be stopped or its restart cannot be verified, the revocation
+is incomplete and no observation from that host may be treated as rollout-ready.
+
 ## Post-deployment smoke tests
 
 These have **not** been run against a real host:
