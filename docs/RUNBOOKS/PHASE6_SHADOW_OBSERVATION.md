@@ -118,9 +118,10 @@ outside request handling. The application's verification is read-only: startup
 and evidence generation neither initialize nor advance the mark, and a policy the
 mark does not already record is refused rather than accepted. An interrupted
 installation leaves a mismatched pair that verification refuses until the
-installer completes the exact pair the mark names; no other inconsistent state is
-repaired, and none is inferred. No policy, mark, installer or verifier exists
-today, so the blocker and this runbook are unchanged.
+installer completes it from the mark's own `previous` and `target` pairs; an
+older policy that does not equal the recorded `previous` pair is refused rather
+than completed, and nothing is inferred from version ordering. No policy, mark,
+installer or verifier exists today, so the blocker and this runbook are unchanged.
 
 Event timestamps are **not** operator input either: the application writes
 `observed_at` as a timezone-aware UTC ISO 8601 value at emission time

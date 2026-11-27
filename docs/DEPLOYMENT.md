@@ -337,8 +337,10 @@ procedure, never by the application: runtime verification is strictly read-only
 and cannot initialize, repair or advance either file. A policy the mark does not
 already record is refused, so an installation that did not complete leaves the
 service refused rather than half-trusted. Completing one is still the installer's
-job: it may install only the exact policy the mark already names, and every other
-inconsistent state needs the separately authorized recovery procedure.
+job, and only from proof: the active policy must be exactly the pair the mark
+records as `previous`, and the candidate exactly the pair it records as `target`.
+Every other inconsistent state — including an older policy that merely has a
+lower version — needs the separately authorized recovery procedure.
 
 ### Planned emergency revocation procedure (not implemented)
 

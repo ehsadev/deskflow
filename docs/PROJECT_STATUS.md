@@ -406,7 +406,8 @@ so the blocker still holds. Phase 7 remains out of scope.
   trust policy outside the release tree so a key can be revoked without a new
   release, a separate high-water mark that refuses a rolled-back policy, a
   privileged installer that alone may update those two files, including the
-  single continuation case for an interrupted mark-first installation, a
+  single continuation case for an interrupted mark-first installation, which
+  needs the mark's recorded `previous` and `target` pairs to match exactly, a
   read-only runtime verifier, and a drain-and-restart procedure for revoking a
   key on running workers — as a decision only. No manifest, signature, key, key
   table, trust policy, high-water mark, installer or verifier exists, so

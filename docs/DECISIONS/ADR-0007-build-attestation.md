@@ -319,8 +319,9 @@ artifact_digest = hex(SHA-256(canonical_manifest_bytes))
 | `alg` is not `Ed25519` | Reject |
 | Trust policy missing, unreadable, malformed, empty or self-contradictory | Reject as `trust_policy_unavailable`; no default policy and no fallback to the repository table |
 | Trust policy owned or writable by the application service user | Reject; ownership and mode are enforced, not assumed |
-| Policy version lower than the recorded high-water mark | Reject as `policy_rollback_detected`; the policy on disk is not used |
-| Same `policy_version` as the mark but a different `policy_digest` | Reject; two documents claim one version |
+| Policy pair lower than the mark's `target` and not equal to its `previous` | Reject as `policy_rollback_detected`; the policy on disk is not used |
+| Policy pair equal to the mark's `previous` while a higher `target` exists | Reject as `policy_installation_incomplete`; `previous` is not an accepted state |
+| Same `policy_version` as `target` but a different `policy_digest` | Reject; two documents claim one version |
 | High-water mark missing, unreadable, unparsable or itself inconsistent | Reject as `trust_policy_high_water_mark_unavailable`; absence is not version zero |
 | `kid` not in the repository key table | Reject as `unknown_signing_key` |
 | `kid` in the repository table but absent from the trust policy | Reject as `key_absent_from_policy` |
@@ -481,10 +482,18 @@ restored backup puts version 12 back in place, every check in this document
 passes for a document that trusts the revoked key, because nothing outside that
 file remembers version 13.
 
-**Trust Policy High-Water Mark:** the highest policy version, with its digest,
-that this host has successfully accepted for its production trust domain,
-recorded in independent state. It is the authority on how new a policy must be;
-the policy itself never is.
+**Trust Policy High-Water Mark:** the accepted policy pair for this host's
+production trust domain, together with the pair it replaced, recorded in
+independent state. The accepted pair — the `target` — is the authority on how
+new a policy must be; the policy itself never is. The replaced pair —
+`previous` — is evidence about one transition and is never a state that may
+serve.
+
+| Field | Holds | Taken from |
+|---|---|---|
+| `schema` | Mark schema version, so an old shape is not reinterpreted | Fixed by the implementation |
+| `previous` | `version` and `digest` of the accepted pair that was replaced, or null at first initialization | The pair the installer reads from the active policy and mark under the lock |
+| `target` | `version` and `digest` of the accepted pair | The candidate after full validation |
 
 Requirements:
 
@@ -505,19 +514,31 @@ Requirements:
 - **Read on every verification, and again whenever evidence is generated**,
   because that path re-loads the policy rather than reusing an older decision.
   Reading is all the runtime does with it.
+- **Two pairs, self-consistent by construction.** `previous` and `target` are
+  fields of one document written by one atomic replacement, so no crash can
+  separate them. The installer sets `previous` from the accepted pair it read
+  under the lock and `target` from the validated candidate; it never takes
+  either from the candidate, an audit record or a caller. A mark where
+  `previous` is present but not a well-formed pair, or not strictly lower than
+  `target`, is refused as `trust_policy_high_water_mark_unavailable`.
+- **`previous` never authorises serving.** Only `target` can produce an accept.
+  A policy that equals `previous` is the interrupted state and is refused; the
+  field exists so an interrupted transition can be completed, not so an old
+  policy can be trusted again.
 - **Refusing, never repairing.** A policy that fails the comparison below is
   refused; the verifier never writes at all, and the installer refuses rather
   than adjusting the mark to fit an unexpected policy. The one exception is the
-  interrupted-installation continuation, which installs the exact policy the
-  mark already names and touches nothing else.
+  interrupted-installation continuation, which installs the exact `target` pair
+  the mark records and touches nothing else.
 
-| Observed policy | Recorded mark | Outcome |
+| Observed policy | Mark state | Outcome |
 |---|---|---|
-| `policy_version` lower than the mark | any | Refuse as `policy_rollback_detected`. Not "accept and warn": the older document is simply not used |
-| Same `policy_version`, different `policy_digest` | same version | Refuse as `policy_digest_mismatch_at_version`; two documents claim one version and neither can be shown to be the accepted one |
-| Same `policy_version`, same `policy_digest` | same version and digest | Accept: a completed installation recorded this pair, and re-reading it is normal |
-| `policy_version` higher than the mark | lower | Refuse as `policy_installation_incomplete`. A document the mark does not record is a candidate, not an installed policy; the verifier has no write path and does not advance the mark |
-| Policy valid, mark missing, unreadable or unparsable | — | Refuse as `trust_policy_high_water_mark_unavailable`. Absence is never read as version zero |
+| Version **and** digest equal `target` | any well-formed mark | Accept: a completed installation recorded this pair, and re-reading it is normal |
+| Version **and** digest equal `previous`, with a higher `target` recorded | well-formed | Refuse as `policy_installation_incomplete`. The pair is provably the pre-transition state, not an accepted one; only the installer may complete it |
+| Version lower than `target`, anything else | any | Refuse as `policy_rollback_detected`. An arbitrary older policy has no proof of being the previous pair, so it is treated as a rollback |
+| Version higher than `target` | any | Refuse as `policy_installation_incomplete`. A document the mark does not record is a candidate, not an installed policy, and the verifier has no write path |
+| Same version as `target`, different digest | any | Refuse as `policy_digest_mismatch_at_version`; two documents claim one version |
+| Mark missing, unreadable, unparsable, or inconsistent (malformed `previous`, `previous` not strictly lower than `target`, `target` absent) | — | Refuse as `trust_policy_high_water_mark_unavailable`. Absence is never read as version zero |
 
 #### Crash-safe two-file installation protocol
 
@@ -528,58 +549,105 @@ complete, consistent pairs.
 
 **Order: the mark is raised first, then the policy it names is installed.** The
 two mismatch windows are not equally safe to reason about. With the mark ahead,
-the readable policy is provably older than the accepted state — the same
-conclusion as any rollback. With the policy ahead, a new document would sit on
+the readable policy equals the recorded `previous` pair, so the state is provably
+the interrupted transition rather than a served policy. With the policy ahead, a
+new document would sit on
 disk that the mark does not cover, and the obvious "fix" is to raise the mark to
 match it, which is exactly the write the runtime must never make. Raising the
-mark first means it can only ever name a version and digest the installer has
+mark first means its `target` can only ever name a pair the installer has
 validated and committed to.
 
 | Step | Actor | Action |
 |---|---|---|
 | 1 | Installer | Validate the complete candidate policy without touching active state: canonical form, strict schema, version, digest, reconciliation, purposes, revocation consistency |
 | 2 | Installer | Acquire the exclusive installation lock; refuse if another installer holds it |
-| 3 | Installer | Read the active policy and mark and confirm they are one consistent pair. An inconsistent pair is either the exact interrupted mark-first transition — completed only under the continuation rules below — or an unexplained state: report the second and stop, never repair it |
-| 4 | Installer | Persist the new mark — new `policy_version` and `policy_digest` — by durable atomic replacement |
-| 5 | Installer | Install the exact candidate bytes whose version and digest the mark now records, by the same durable replacement |
+| 3 | Installer | Read the active policy and mark. Either the policy equals `target` (consistent; nothing to install), or it equals `previous` exactly while a complete `previous`/`target` pair is recorded (the interrupted transition, handled below), or the state is unexplained: report that and stop |
+| 4 | Installer | Persist the new mark by durable atomic replacement: `previous` = the accepted pair read at step 3, `target` = the candidate's version and digest, both in one document |
+| 5 | Installer | Install the exact candidate bytes the mark now records as `target`, by the same durable replacement |
 | 6 | Installer | Re-read both files, re-validate them, and confirm they still describe the pair the mark records |
 | 7 | Installer | Record the outcome, then release the lock |
 
 | Interruption | State on disk | Runtime outcome |
 |---|---|---|
-| Before step 4, or during steps 1–3 | Previous policy, previous mark | Consistent; the previous policy stays in force |
-| Between steps 4 and 5 (process killed, host crash) | Old policy, **raised** mark | `policy_rollback_detected`: the readable policy is older than the accepted state. Service refused until the continuation rules below complete the pair |
-| During step 5's replacement | Old policy, or the complete new policy; a partial file exists only under its temporary name | Refused against the raised mark, or a consistent new pair. A temporary file is never read as the policy |
-| After step 5, before step 6 | New policy, new mark | Consistent; the installer's re-read and the runtime's own load verify the same pair |
+| Before step 4, or during steps 1–3 | Policy equals `target`; old mark | Consistent; the accepted pair stays in force |
+| During step 4's replacement | Old mark, or the complete new mark; a partial file exists only under its temporary name | Old mark with the old policy is consistent; the new mark with the old policy is the interrupted transition. A temporary file is never read as the mark |
+| Between steps 4 and 5 (process killed, host crash) | Mark records `previous` = old pair, `target` = new; policy still equals `previous` | `policy_installation_incomplete`: the pair is provably the pre-transition state, so the service stays refused until the continuation installs `target` |
+| During step 5's replacement | Policy equals `previous`, or equals `target`; a partial file exists only under its temporary name | Refused as incomplete, or consistent once `target` has landed. A temporary file is never read as the policy |
+| After step 5, before step 6 | Policy equals `target`; mark unchanged since step 4 | Consistent; the installer's re-read and the runtime's own load verify the same pair |
 
 **Interrupted-installation continuation.** One interrupted state is recoverable,
-and only one: the mark was raised and the policy it names was never installed.
-Completing it continues the same authorized installation; it is not a new policy
-acceptance and not a general repair mechanism. It proceeds only while every
-condition holds:
+and only one: the mark recorded a new `target`, and the policy matching it was
+never installed. Completing it continues the same authorized installation; it is
+not a new policy acceptance and not a general repair mechanism.
 
-1. The active mark is readable, root-owned, well-formed and internally
-   consistent.
-2. The active policy is the previous, strictly lower-version document.
-3. The operator supplies the exact candidate whose `policy_version` **and**
-   `policy_digest` equal the values already persisted in the mark.
+A lower version alone proves nothing. An older policy restored from a backup, or
+substituted by any actor who can write the policy file, has a lower version too,
+so "the active policy is older than the mark" is exactly the state a rollback
+produces. The proof has to be digest equality against what the mark recorded
+before the transition, not a version comparison:
+
+- the active policy must equal `previous` in **version and digest**, and
+- the supplied candidate must equal `target` in **version and digest**.
+
+Both values come from the root-owned mark, which the installer wrote in a single
+atomic replacement before touching the policy. Nothing is inferred from the
+version ordering, from the installer's own record, or from an audit log: an audit
+entry is accountability, not proof, and it is not consulted here.
+
+Continuation proceeds only while every condition holds:
+
+1. The mark is readable, root-owned, well-formed, and `previous` is a complete
+   pair with `previous.version < target.version`.
+2. The active policy equals `previous` in version **and** digest.
+3. The operator supplies a candidate that equals `target` in version **and**
+   digest.
 4. The candidate independently passes every normal check: canonical form, strict
    schema, reconciliation, key purpose, revocation state and path rules.
 5. The installer holds the exclusive lock for the whole continuation.
 6. The installer replaces only the policy, with those exact validated bytes, by
    durable atomic replacement, then re-reads both files and verifies the exact
    pair.
-7. The mark is not lowered, rewritten or touched.
+7. The mark is not lowered, rewritten or touched, and `previous` is not replaced
+   by whatever the policy currently on disk happens to be.
 8. The runtime verifier stays strictly read-only and refuses the mismatched pair
    until the continuation completes.
 
-If any condition fails — the mark missing, corrupt, unreadable or invalid; a
-candidate version or digest not exactly matching the mark; a policy newer than
-the mark; a same-version/different-digest ambiguity; any state that cannot be
-proven to be this transition; or invalid ownership, permissions, symlink, lock,
-signature or key state — the installer refuses and stops. The remedy is the
-separately authorized disaster-recovery procedure, never an improvised rewrite,
-a journal, an environment override, a runtime write path or a lowered mark.
+**What the proof establishes.** That the policy on disk is the exact pair the
+mark recorded as accepted immediately before this transition — byte-identical,
+because a digest match over canonical bytes is not forgeable by choosing another
+older document — and that the candidate is the exact pair the same mark recorded
+as its target. It does not establish why the installation stopped, and it does
+not make `previous` trusted: the runtime refuses that pair before and after.
+
+**Initialization interruption.** The same mechanism covers a first installation,
+where `previous` is null and no policy file exists: the installer may install a
+candidate equal to `target` when the mark records `previous: null` and the active
+policy is absent. A deleted policy is indistinguishable from one never created,
+and that does not matter here: the only document installable in this state is
+`target`, the pair already accepted, so no downgrade is available.
+
+**Repeated continuation.** After a successful continuation the active policy
+equals `target`, so the pair is consistent: a second run validates that pair,
+writes nothing, and reports it as already installed. It never reinstalls, never
+uses `previous` as licence to restore an older document, and never touches the
+mark.
+
+**Subsequent updates.** Once the pair is consistent, the next installation writes
+`previous` = the pair just accepted and `target` = the next candidate, in the
+same single atomic replacement. The mark therefore carries exactly one
+generation of history, which is all a continuation needs: two installations
+cannot be pending at once, because the exclusive lock serialises them and each
+one ends with a consistent pair.
+
+If any condition fails — the mark missing, corrupt, unreadable or invalid;
+`previous` malformed, absent where it is required, or not strictly lower than
+`target`; the active policy not exactly `previous`; a candidate version or
+digest not exactly `target`; a policy newer than `target`; a
+same-version/different-digest ambiguity; any state that cannot be proven to be
+this transition; or invalid ownership, permissions, symlink, lock, signature or
+key state — the installer refuses and stops. The remedy is the separately
+authorized disaster-recovery procedure, never an improvised rewrite, a journal,
+an environment override, a runtime write path or a lowered mark.
 
 **Why this ordering rather than policy first.** Policy-first has the same two
 windows but leaves a newer document on disk that the mark does not authorise, so
@@ -657,7 +725,7 @@ owns none of them.
 |---|---|
 | First initialization on a new trusted host | The installer's initialization mode establishes both files together, under the lock, from reviewed material, recording the operator, version and digest. Never triggered by Django startup and never inferred from whichever policy file happens to be present |
 | Normal policy update | Validate the candidate, then the two-file protocol: mark first, the matching policy second |
-| Restoration from backup | Compared like any other load, by both components. An older backup is refused, and a host snapshot containing an older mark does not recreate trust: policy and mark are restored as a pair a reviewer can account for |
+| Restoration from backup | Compared like any other load, by both components. An older backup is refused, and a host snapshot containing an older mark does not recreate trust: policy and mark are restored as a pair a reviewer can account for. A restored policy that happens to equal `previous` gets only the interrupted-continuation outcome, and that installs `target`, never the restored pair |
 | Disaster recovery after mark loss | Installer-only, explicitly authorized: re-establish the mark from reviewed policy material, record who authorized it and the accepted version and digest, and remain refused until both files are consistent. The verifier can neither initialize nor reconstruct the mark, and no one silently lowers it |
 | Emergency key revocation | The normal update path, followed by the worker drain and restart under "Emergency key revocation for running workers". A changed policy is not a completed revocation |
 
@@ -681,6 +749,10 @@ already stated. It is not a defence against the host itself:
   not a bypass of the mechanism.
 - It says nothing about a worker that is already running and has not reloaded
   the policy; that gap is closed operationally, not by this file.
+- `previous` is a record of one transition, not an independent history. Rolling
+  the mark back together with the policy is the coherent-pair case above; the
+  field cannot detect a mark that was replaced along with the document it
+  describes.
 
 ### Verification sequence
 
@@ -696,10 +768,13 @@ repairs or advances anything. Each check is a refusal condition, not a warning:
 5. Validate ownership and permissions of both host files before parsing either.
 6. Validate the policy's canonical representation and strict schema.
 7. Validate `policy_version` and `policy_digest` against the document bytes.
-8. Apply the anti-rollback rules: a lower version is refused, the same version
-   with a different digest is refused, the same version with the same digest is
-   accepted, and a higher version is refused as `policy_installation_incomplete`
-   because only a completed privileged installation may record it.
+8. Apply the anti-rollback rules against the mark: the pair equal to `target`
+   is accepted; a pair equal to `previous` is refused as
+   `policy_installation_incomplete`; any other lower version is refused as
+   `policy_rollback_detected`; a higher version is refused as
+   `policy_installation_incomplete` because only a completed installation may
+   record it; the same version with a different digest is refused as
+   `policy_digest_mismatch_at_version`.
 9. Reconcile pinned keys and policy entries in both directions.
 10. Verify key purpose and revocation state for the `kid` the document requires.
 11. Produce a verdict only if every check above succeeded, recording in the
@@ -709,10 +784,10 @@ repairs or advances anything. Each check is a refusal condition, not a warning:
 Three rules keep the checks from substituting for one another:
 
 - **The high-water mark is not a source of key trust.** It names no `kid`, holds
-  no public key and can neither trust nor revoke. It establishes only that the
-  policy in hand is at least as new as the newest one this host has accepted;
-  the repository definitions and the policy still decide which keys are
-  recognised and trusted.
+  no public key and can neither trust nor revoke. It establishes only which pair
+  this host has accepted — the `target` — and which pair that replaced; the
+  repository definitions and the policy still decide which keys are recognised
+  and trusted.
 - **A valid signature never overrides a rollback failure.** A manifest may verify
   under a key the loaded policy trusts while the policy itself was refused as
   stale. The policy load fails first, so no signature is evaluated and no verdict
@@ -1253,6 +1328,7 @@ the constant and the refusal of any other source remain exactly as they are.
 | 28 | A valid-looking policy accepted without being installed | Refused: a version the mark does not record is `policy_installation_incomplete`; the verifier has no write path to the mark | An actor able to run the installer already holds root (14) |
 | 29 | The application service account writes the policy or the mark | Refused by filesystem ownership and mode before parsing, and by the absence of any write path in the application | Root-equivalent access is host compromise (14) |
 | 30 | Interrupted installation treated as complete | Refused: mark-first ordering makes every partial state either consistent or refused, and the installer re-reads before releasing the lock | An operator who lowers the mark by hand is performing an unauthorized recovery (24–27) |
+| 31 | Arbitrary older policy presented as the "previous" policy | Refused: continuation requires an exact digest match to the mark's `previous`, installs only the mark's `target`, and the runtime refuses `previous` regardless | Requires writing the root-owned mark, which is root (14) |
 
 Two further points are stated rather than defended:
 
@@ -1483,8 +1559,9 @@ test or workflow. In particular:
 - No key, key table, manifest, signature, schema or verifier exists.
 - No host trust policy exists, no policy parser is written and no policy path is
   configured; that architecture is a requirement on the host, not a description
-  of it. There is likewise no high-water mark state, no anti-rollback comparison,
-  and no procedure exercised for initializing, recovering or advancing one. No
+  of it. There is likewise no high-water mark state, no `previous`/`target` pair
+  schema, no anti-rollback comparison, and no procedure exercised for
+  initializing, recovering or advancing one. No
   privileged installer, installation lock, two-file protocol or administrative
   audit record exists either, so nothing can write, initialize or advance trust
   state today and nothing can be accepted or refused by such a procedure.
@@ -1512,9 +1589,12 @@ until the next exists. This ADR approves the architecture, not the work.
    lock with durable atomic replacement (`fsync`, rename, directory `fsync`), a
    consistency precondition before any write, the single interrupted-
    installation continuation case with its explicit refusal list, and the
-   administrative audit record; tests for concurrent installers, interruption at
-   every step boundary, continuation of a partial install, refusal of every other
-   inconsistent state, and refusal to run as the service account.
+   administrative audit record. Tests must cover an exact `previous` match being
+   completed; a `previous` digest mismatch refused; a `target` version or digest
+   mismatch refused; an arbitrary older policy substituted for `previous`
+   refused; a second continuation finding a consistent pair and writing nothing;
+   a normal installation following a continuation; a crash at every persistence
+   boundary; concurrent installers; and refusal to run as the service account.
 4. **Read-only policy loader and runtime verifier** — no write call path at all;
    shared-lock participation without write access; refusal as
    `trust_policy_busy` during an installation and on any incomplete pair;
