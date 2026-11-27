@@ -29,9 +29,12 @@ production readiness, which is "not ready" — see the checklist in `DEPLOYMENT.
 | Migrations in sync | `manage.py makemigrations --check --dry-run` | No changes detected |
 | Migrations applied | `manage.py migrate` | **Historical**, from the 901-test snapshot: all applied on PostgreSQL 17. The local primary database now reports **26 of 50** applied — the access-control migrations (`access 0001`–`0005`, `tasks 0002`–`0005`, `activity 0002`–`0004`, `notifications 0002`/`0003`) are not applied there yet. The Phase 5 rehearsal restored that state, migrated it forward and back, and left the primary untouched |
 | Test suite | `manage.py test tests` | **954 tests, OK** in 1,354.455 s (PostgreSQL 17) at `48274e0`, 2026-11-23. The 913-test / 1,580.352 s figure at `4e2876f` and the 901-test / 1,226.195 s figure in the phase 4 row are **historical** |
-| Phase 6 shadow observation (build provenance) | `manage.py test tests.test_shadow_observation` | **114 tests, OK** in 88.810 s, exit 0. Adds build-identity and timestamp provenance, mixed-build and out-of-window refusal, old-format rejection, undeclared-runtime-identity blocking and logging-failure isolation |
-| Phase 6 authorization modules (build provenance) | `manage.py test tests.test_shadow_mode tests.test_authorization_integration tests.test_access_control_settings tests.test_organization_html_authorization tests.test_internal_surfaces tests.test_api_authorization` | **64 tests, OK** in 116.826 s, exit 0 |
-| Full suite (build provenance) | `manage.py test tests --noinput` | **1299 tests, OK** in 1,755.862 s at `df487ca`, exit 0. Local execution only — GitHub Actions has not been checked, so this is not CI evidence |
+| Phase 6 shadow observation (unattested build blocker) | `manage.py test tests.test_shadow_observation` | **122 tests, OK** in 100.137 s, exit 0. `evidence_problems()` reports the unattested-provenance blocker for every record: matching runtime and event commits, a trusted approval callback, a saved-then-reloaded record and a relabelled `deployed_commit_source` all stay blocked, while undeclared, malformed and mismatched runtime commits still block as before |
+| Phase 6 shadow observation (build provenance) | `manage.py test tests.test_shadow_observation` | **114 tests, OK** in 88.810 s, exit 0, at `df487ca`. Adds build-identity and timestamp provenance, mixed-build and out-of-window refusal, old-format rejection, undeclared-runtime-identity blocking and logging-failure isolation (historical, before the unattested-provenance blocker) |
+| Phase 6 authorization modules (unattested build blocker) | `manage.py test tests.test_shadow_mode tests.test_authorization_integration tests.test_access_control_settings tests.test_organization_html_authorization tests.test_internal_surfaces tests.test_api_authorization` | **64 tests, OK** in 128.560 s, exit 0 |
+| Phase 6 authorization modules (build provenance) | `manage.py test tests.test_shadow_mode tests.test_authorization_integration tests.test_access_control_settings tests.test_organization_html_authorization tests.test_internal_surfaces tests.test_api_authorization` | **64 tests, OK** in 116.826 s, exit 0 at `df487ca` (historical) |
+| Full suite (unattested build blocker) | `manage.py test tests --noinput` | **1307 tests, OK** in 1,897.629 s, exit 0. Local execution only — GitHub Actions has not been checked, so this is not CI evidence |
+| Full suite (build provenance) | `manage.py test tests --noinput` | **1299 tests, OK** in 1,755.862 s at `df487ca`, exit 0 (historical). Local execution only — GitHub Actions has not been checked, so this is not CI evidence |
 | Access-control phase 5 focused tests | `manage.py test tests.test_visibility_schema`; 8 related modules | 41 OK (35.4 s) focused; 305 OK (517.176 s) across `test_tasks`, `test_task_team`, `test_tickets`, `test_notifications`, `test_admin_ops`, `test_api`, `test_query_counts`, `test_smoke_pages` |
 | Access-control phase 5 rehearsal | `pg_dump`, restore into `deskflow_phase5_rehearsal`, `migrate` forward / reverse / forward | 121,140-byte dump (sha256 `8fb9a5cb…`) verified with `pg_restore --list` (29 `TABLE DATA` entries); 26 → 50 → 46 → 50 applied migrations; the one task kept `visibility=internal`, no publication state and an empty client title/summary; every Phase 5 constraint and `task_visibility_idx` present after each forward; the reverse (`tasks 0003`, `activity 0002`) dropped all Phase 5 columns with every row count intact and `Task.team` still set; the disposable database and dump were removed and the primary still reports 26 applied migrations and 1 task |
 | Access-control phase 4 review fixes | `manage.py test tests.test_task_team`; 14 related modules; `manage.py test tests` | 120 OK (202 s) focused; 395 OK (711 s) across `test_tasks`, `test_api`, `test_dashboard`, `test_query_counts`, `test_smoke_pages`, `test_admin_ops`, `test_security_regressions`, `test_identifiers`, `test_organizations`, `test_team_permissions`, `test_access`, `test_access_phase3`, `test_legacy_role_compat`, `test_organization_invariants`; 901 OK in 1,226 s full **at that round** (historical, superseded by every later full run above). The follow-up commit adds one `update_task` boundary test, verified with `tests.test_tasks` and `test_task_team.TaskUpdateIntegrityTests` (40 OK) instead of repeating the full run. A two-connection `TransactionTestCase` proves the disconnect waits for the task write's project lock |
@@ -346,6 +349,13 @@ trusting:
   timestamps, and pre-provenance log lines (those must be recollected). A
   process that declares no commit, or a different one, keeps the record blocked
   with an explicit problem;
+- declared provenance is an independent readiness blocker, not only a caveat:
+  `evidence_problems()` reports the unattested-build problem for every record,
+  so `rollout_ready` is false even when the runtime and event commits agree,
+  every role and workflow category is covered and an approval verifies. A saved
+  record keeps the blocker when read back, an approval trust callback cannot
+  clear it, and a `deployed_commit_source` other than
+  `deployment_declared_environment` is refused;
 - an absent `ProjectMembership`/`TeamMembership` is classified
   `missing_intended_membership`, while an inactive (revoked) row, an inactive
   organization membership or a stale session version is
@@ -354,16 +364,21 @@ trusting:
   to the evidence digest and deployed commit, and still needs a release-owner
   trust source; this project has none, so a claimed approval is reported as
   "release-owner approval cannot be verified" and `rollout_ready` stays false.
+  Even with a trust source, an approval authorizes the evidence without
+  attesting the build, so the unattested-provenance blocker would remain.
 
 Test evidence: the previous round's full suite was reported by the executing
 agent as `Ran 1224 tests ... OK`. That is an execution report, **not
 independently verified CI evidence**, and GitHub Actions has not been checked.
 The corrective rounds' counts are in the verification snapshot. Known limits: no
-CI run, no deployed observation, no release-owner approval, readiness is blocked
-until the project defines an approval trust anchor, and build identity is
-deployment-declared rather than attested (an attested build identity, or an
-image/build pipeline that records the released revision, is the prerequisite for
-stronger provenance). Phase 7 remains out of scope.
+CI run, no deployed observation, no release-owner approval, and readiness is
+blocked by two independent prerequisites — a release-owner approval trust anchor
+and an attested build identity. The deployed commit is deployment-declared, not
+attested, and that limitation is now its own blocker in `evidence_problems()`,
+so no record is rollout-ready while it holds. An image or build pipeline that
+attests the running artefact, rather than a value the deployment declares, is the
+prerequisite for stronger provenance and a separate, reviewed decision. Phase 7
+remains out of scope.
 
 ## Partially implemented
 
@@ -465,6 +480,7 @@ Implementation history of this version:
 
 | Commit | Message |
 |---|---|
+| `23cbad0` | `fix(access): block rollout readiness on unattested build provenance` |
 | `df487ca` | `fix(access): bind shadow events to the deployed build and observation window` |
 | `01fbec4` | `fix(access): bind shadow evidence to its tenant and observed coverage` |
 | `b36fa08` | `docs(access): add Phase 6 shadow observation runbook` |
@@ -479,14 +495,17 @@ the file is read.
 
 ## Immediate next steps
 
-1. Decide and implement the release-owner approval trust anchor: without one,
-   `report_shadow_evidence` reports every claimed approval as unverifiable and
-   `rollout_ready` stays false. Make the deployment set
-   `DJANGO_DEPLOYED_COMMIT` from the released revision in the service
-   environment; without it every observation event records
-   `deployed_commit=-` and evidence is refused, and an attested build identity
-   (image metadata or a build pipeline that records the revision) is a further
-   prerequisite for stronger provenance. Then run the access-control phase 6
+1. Decide and implement two independent prerequisites: a release-owner approval
+   trust anchor, and an attested build identity. Without the first,
+   `report_shadow_evidence` reports every claimed approval as unverifiable;
+   without the second, `evidence_problems()` reports the unattested-build
+   blocker for every record, so `rollout_ready` stays false even when the
+   deployment declares the released commit and every captured event agrees with
+   it. Make the deployment set `DJANGO_DEPLOYED_COMMIT` from the released
+   revision in the service environment; without it every observation event
+   records `deployed_commit=-` and evidence is refused. Diagnostic observation
+   may run with declared metadata, but enforcement authorization needs both
+   prerequisites. Then run the access-control phase 6
    Shadow Mode observation cycle of §8.8 with representative deployed data,
    following
    `RUNBOOKS/PHASE6_SHADOW_OBSERVATION.md`: every organization and role category,

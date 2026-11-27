@@ -79,6 +79,25 @@ explicit blocker. Treat a configured deployment variable, a reviewed release
 directory and the recorded commit as the available evidence; do not describe the
 build as cryptographically verified.
 
+Declared metadata is also an **independent readiness blocker**, not only a
+documented caveat. `evidence_problems()` always reports
+
+```
+the deployed build is not attested: the deployed commit is declared by the
+environment (DJANGO_DEPLOYED_COMMIT) and no build system independently ties the
+running code to that commit
+```
+
+so `rollout_ready` is false even when the process and the captured events agree,
+every role and workflow is covered, and an approval document verifies. Collecting
+diagnostic observations with declared metadata is supported and useful; it is not
+enforcement authorization. Nothing in the command clears the blocker — not a
+matching `--commit`, not `--approval`, not the mode. A record whose
+`deployed_commit_source` names anything other than
+`deployment_declared_environment` is refused, so a saved file cannot rename
+declared metadata into attestation. Removing the blocker requires an attested
+build identity, which is a separate, reviewed project decision; none exists here.
+
 Event timestamps are **not** operator input either: the application writes
 `observed_at` as a timezone-aware UTC ISO 8601 value at emission time
 (`datetime.now(datetime.UTC)`, second resolution). A line whose timestamp is
@@ -347,10 +366,13 @@ unresolved count, corrective actions, approved membership grants, reviewer, revi
 date, the mode it was collected in, the record stage, the approval document (if
 any), and `rollout_ready` with its `problems` list.
 
-`rollout_ready` is true only for an `approved` record whose approval verifies. A
-populated or reviewed record, a skeleton, any unobserved role or workflow, any
-unclassified denial, any unresolved denial or any missing field keeps it false,
-and the `problems` list names each reason.
+`rollout_ready` is true only for an `approved` record whose approval verifies
+**and** whose deployed build is attested. This project cannot attest a build, so
+no record is rollout-ready: every `problems` list carries the unattested-build
+blocker. Independently of it, a populated or reviewed record, a skeleton, any
+unobserved role or workflow, any unclassified denial, any unresolved denial or
+any missing field also keeps readiness false, and the `problems` list names each
+reason. Re-reading a saved record re-derives the same list, blocker included.
 
 `--grant` and `--fix` are free-text notes written into the record. Keep them to
 the action, the decision and safe identifiers (project/team/membership ids);
@@ -399,6 +421,9 @@ The authorized release owner, not the operator:
       `invalid_stale_or_revoked_membership_or_session` was resolved at its
       source.
 - [ ] Confirmed `unclassified` and `unresolved_denials` are zero.
+- [ ] Confirmed the record names one deployed commit and one observation
+      window, and understood that the commit is deployment-declared: this is
+      consistency evidence, not attestation of the running artefact.
 - [ ] Recorded the approval through a mechanism the project can verify. Until a
       trust source exists, record the review and treat approval as outstanding.
 - [ ] Stored the record with the release decision and dated the approval.
@@ -407,8 +432,10 @@ The authorized release owner, not the operator:
 
 An observation cycle is complete only when, for every organization in scope:
 
-- the record was produced with `rollout_ready=true` (stage `approved`, not
-  `populated`, `reviewed` or `template`);
+- the build that produced the evidence is independently attested, so
+  `rollout_ready` can be true (stage `approved`, not `populated`, `reviewed` or
+  `template`); while provenance is only deployment-declared, this criterion
+  cannot be met and no record is rollout-ready;
 - the record's organization identity was resolved from the database and every
   captured line belongs to it;
 - the covered role and workflow categories were observed in the captured
@@ -429,6 +456,8 @@ approval and do not switch the mode.
 
 Switching to `enforce` is blocked while any of these is true:
 
+- the deployed build provenance is unattested (the project's current state), so
+  no evidence record can be rollout-ready;
 - any organization in scope has not completed its cycle;
 - the organization identity is missing or the log contains another tenant's
   records;
