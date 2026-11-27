@@ -326,10 +326,17 @@ root-owned trust policy **outside** the release directory, so a signing key can 
 revoked without deploying a new release, and a release tree that is read-only for
 the service user.
 
-None of that exists yet: no signing key, key table, trust policy, manifest,
-signature or verifier, and this procedure is unchanged by it. `UNATTESTED`
-therefore still blocks rollout readiness, and following these steps does not
-produce an attested release.
+None of that exists yet: no signing key, key table, trust policy, high-water
+mark, manifest, signature, verifier or privileged installer, and this procedure
+is unchanged by it. `UNATTESTED` therefore still blocks rollout readiness, and
+following these steps does not produce an attested release.
+
+Who may write that state is fixed by the same decision. The root-owned policy and
+its high-water mark are written only by a privileged administrative installation
+procedure, never by the application: runtime verification is strictly read-only
+and cannot initialize, repair or advance either file. A policy the mark does not
+already record is refused, so an installation that did not complete leaves the
+service refused rather than half-trusted.
 
 ### Planned emergency revocation procedure (not implemented)
 
@@ -340,10 +347,13 @@ later. Do not follow it as a real procedure.
 
 1. Identify the compromised key ID and its purpose (`build-signing` or
    `release-approval`).
-2. Revoke it in the root-owned trust policy outside the release directory, and
-   confirm the new policy version and digest are accepted by the host's
-   high-water mark. A policy older than the recorded mark is refused, and
-   restoring an older backup must never lower it.
+2. Revoke it in the root-owned trust policy outside the release directory using
+   the privileged installer: it validates the candidate, raises the high-water
+   mark and installs the policy that the mark names, under an exclusive lock, and
+   records the operator, versions and outcome. The application never writes
+   either file. A policy older than the mark is refused, restoring an older
+   backup must never lower it, and an interrupted installation keeps the service
+   refused until it is completed.
 3. Confirm an existing manifest, and any existing approval, signed by the
    revoked key now fails with `revoked_signing_key` — not with a path,
    permission or parse error.

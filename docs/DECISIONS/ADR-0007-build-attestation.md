@@ -358,7 +358,7 @@ design. Revocation has to be a local, privileged, release-independent operation.
 | Layer | Content | Location | Written by | Read at verification |
 |---|---|---|---|---|
 | 1. Key definitions | Which `kid` exists, its purpose, its public key, its lifecycle intent | Repository, reviewed commit (`docs/security/trust/…`) | Maintainers through normal review | As reference data |
-| 2. Runtime trust policy | Which `kid`/purpose pairs are trusted **now**, and which are revoked | Host, outside the release tree (for example `/etc/deskflow/trust-policy.json`) | Trusted system administrator / root only | On every verification |
+| 2. Runtime trust policy | Which `kid`/purpose pairs are trusted **now**, and which are revoked | Host, outside the release tree (for example `/etc/deskflow/trust-policy.json`) | Trusted system administrator / root, through the privileged installer | On every verification |
 | 3. Build manifest signature verification | Whether this manifest was signed by a currently trusted build key | In-process | — | Startup and evidence generation |
 | 4. Approval signature verification | Whether this approval was signed by a currently trusted approval key, over this evidence and this artifact | In-process | — | Evidence generation |
 
@@ -377,6 +377,52 @@ key and records only how new an accepted policy must be. It is defined below.
   belongs to, is refused.
 - **Readable, not writable, by the application.** Verification runs as the service
   user; that account can read the policy and cannot change it.
+- **Installed only by the privileged installer.** The document is replaced only
+  by the administrative procedure in "Two components, split privileges". The
+  running application never writes, repairs or initializes it.
+
+### Two components, split privileges
+
+Two components touch this state, and their privileges do not overlap.
+
+**A. Privileged Trust Policy Installer.** The only component authorized to
+modify the trust policy or its high-water mark.
+
+| Requirement | Detail |
+|---|---|
+| Authority | Runs only through an explicitly authorized privileged administrative procedure, as root or the designated trusted system administrator |
+| Outside the request path | Not part of Django request handling, not reachable from a public endpoint, not an application hook |
+| Never automatic | Never executed by ordinary application startup, and never used to make startup succeed |
+| Not app-writable | Not executable with write privileges by the service account; no management command that account can run may install trust state |
+| Validates first | The complete candidate policy is validated before any active state changes: canonical serialization, strict schema, `policy_version`, `policy_digest`, pinned-key reconciliation, key purposes, revocation consistency |
+| Installs atomically | Takes the exclusive installation lock and follows the two-file protocol below |
+| Records | Previous and new version and digest, operator identity, timestamp and outcome, in a host-side administrative record outside the release tree — never in the release tree or the application database |
+| Refuses races | A conflicting or concurrent update is refused, never merged or overwritten |
+| Never guesses | A corrupted, missing or inconsistent policy or mark is reported, not reconstructed from whatever is present |
+
+**B. Runtime Trust Policy Verifier.** Strictly read-only.
+
+It may read the policy and the mark, validate ownership and permissions,
+validate canonical form and schema, validate `policy_version` and
+`policy_digest`, apply the anti-rollback rules, reconcile repository-pinned keys
+with policy entries, validate key purpose and revocation state, and produce a
+verdict.
+
+It never:
+
+- writes or advances the high-water mark;
+- replaces, repairs or rewrites the policy;
+- initializes missing trust state;
+- performs disaster recovery;
+- accepts a new policy by modifying persistent state;
+- uses application privileges to alter root-owned trust state.
+
+**A policy whose version is higher than the recorded mark is not accepted merely
+because the verifier can validate its contents.** Validating a candidate is not
+installing it: the privileged installer must have completed successfully,
+leaving a mark that already names that version and digest, before the runtime
+accepts the document. A policy the mark does not record — newer or older — is
+refused.
 - **Independently identified and versioned.** The document carries a schema
   version, a monotonically increasing `policy_version`, an `updated_at`
   timestamp and its own SHA-256 (`policy_digest`). Verification records the
@@ -447,7 +493,8 @@ Requirements:
   and not stored inside the document it constrains.
 - **Owned and writable only by root or the designated trusted system
   administrator.** The application service account can read it and cannot change
-  it; ownership and mode are enforced the same way they are for the policy.
+  it; ownership and mode are enforced the same way they are for the policy. The
+  privileged installer is its only writer.
 - **Never supplied or overridden by another input.** No manifest, signature
   envelope, approval document, environment variable or command-line argument may
   set, raise, lower or redirect it. Its location is a deployment fact, exactly
@@ -455,61 +502,148 @@ Requirements:
 - **Not held only in application memory.** A value that exists only in the
   running process disappears on restart, which is precisely when a rollback
   would be replayed. It must be durable host state.
-- **Read whenever a policy is loaded**, and therefore again whenever evidence is
-  generated, because that path re-loads the policy rather than reusing an older
-  decision.
+- **Read on every verification, and again whenever evidence is generated**,
+  because that path re-loads the policy rather than reusing an older decision.
+  Reading is all the runtime does with it.
 - **Refusing, never repairing.** A policy that fails the comparison below is
-  refused; the loader never rewrites the mark to match the policy it just read.
+  refused; neither component rewrites state to make a comparison pass. The
+  verifier never writes at all, and the installer refuses rather than adjusting
+  the mark to fit an unexpected policy.
 
 | Observed policy | Recorded mark | Outcome |
 |---|---|---|
-| `policy_version` lower than the mark | any | Refuse as `policy_rollback_detected`. Not "accept and warn": the point is that the older document is not used |
-| Same `policy_version`, different `policy_digest` | same version | Refuse; two distinct documents claim one version, and neither can be shown to be the accepted one |
-| Same `policy_version`, same `policy_digest` | same version and digest | Accept. Re-reading the policy that was already accepted is normal |
-| `policy_version` higher than the mark | lower | Accept **only after** ownership, canonical form, schema, digest, reconciliation and revocation checks all pass, then record the new version and digest |
+| `policy_version` lower than the mark | any | Refuse as `policy_rollback_detected`. Not "accept and warn": the older document is simply not used |
+| Same `policy_version`, different `policy_digest` | same version | Refuse as `policy_digest_mismatch_at_version`; two documents claim one version and neither can be shown to be the accepted one |
+| Same `policy_version`, same `policy_digest` | same version and digest | Accept: a completed installation recorded this pair, and re-reading it is normal |
+| `policy_version` higher than the mark | lower | Refuse as `policy_installation_incomplete`. A document the mark does not record is a candidate, not an installed policy; the verifier has no write path and does not advance the mark |
 | Policy valid, mark missing, unreadable or unparsable | — | Refuse as `trust_policy_high_water_mark_unavailable`. Absence is never read as version zero |
 
-#### Atomicity and crash consistency
+#### Crash-safe two-file installation protocol
 
-The mark is only useful if a crash cannot leave it describing a policy other
-than the one that is installed:
+The policy and the mark are separate files, so no single rename changes both
+atomically. This ADR does not pretend otherwise: it defines an ordered protocol
+in which every intermediate state is refused, and the only states that verify are
+complete, consistent pairs.
 
-- **Accepted policy and mark move together.** The update writes the new mark to a
-  temporary file in the same directory, `fsync`s it, renames it over the old
-  path, then `fsync`s the directory. A rename is atomic on a POSIX filesystem;
-  an in-place partial write is not acceptable, because a torn file is
-  indistinguishable from a corrupted one.
-- **A partial or corrupted mark is a refusal, never a default.** Empty,
-  truncated, unparsable or digest-inconsistent state fails closed with
-  `trust_policy_high_water_mark_unavailable`. It is never treated as "no previous
-  policy", which would silently reset rollback protection on the one host that
-  needs it.
-- **A policy installed without its mark is a failed installation.** If the policy
-  file is replaced and the mark update then fails, the new policy must not be
-  reported as successfully installed, and verification must keep refusing until
-  the pair is retried together. Replacing the policy alone is never enough.
-- **Concurrent updates are serialized.** A lock held across read, validate and
-  write prevents two administrators, or an administrator and a running
-  verification, from committing conflicting versions. Two different documents
-  must not both be accepted at one version number: the second writer loses, and
-  the loser re-reads and re-validates instead of overwriting.
-- **Validate before parsing content, and refuse indirection.** Ownership and mode
-  of the policy and the mark are checked before either is parsed, and neither
-  path may be a symlink into the release tree or into a directory the service
-  user can write.
+**Order: the mark is raised first, then the policy it names is installed.** The
+two mismatch windows are not equally safe to reason about. With the mark ahead,
+the readable policy is provably older than the accepted state — the same
+conclusion as any rollback. With the policy ahead, a new document would sit on
+disk that the mark does not cover, and the obvious "fix" is to raise the mark to
+match it, which is exactly the write the runtime must never make. Raising the
+mark first means it can only ever name a version and digest the installer has
+validated and committed to.
+
+| Step | Actor | Action |
+|---|---|---|
+| 1 | Installer | Validate the complete candidate policy without touching active state: canonical form, strict schema, version, digest, reconciliation, purposes, revocation consistency |
+| 2 | Installer | Acquire the exclusive installation lock; refuse if another installer holds it |
+| 3 | Installer | Read the active policy and mark and confirm they are one consistent pair. An already-inconsistent pair is an interrupted earlier installation: report it and stop, never repair it |
+| 4 | Installer | Persist the new mark — new `policy_version` and `policy_digest` — by durable atomic replacement |
+| 5 | Installer | Install the exact candidate bytes whose version and digest the mark now records, by the same durable replacement |
+| 6 | Installer | Re-read both files, re-validate them, and confirm they still describe the pair the mark records |
+| 7 | Installer | Record the outcome, then release the lock |
+
+| Interruption | State on disk | Runtime outcome |
+|---|---|---|
+| Before step 4, or during steps 1–3 | Previous policy, previous mark | Consistent; the previous policy stays in force |
+| Between steps 4 and 5 (process killed, host crash) | Old policy, **raised** mark | `policy_rollback_detected`: the readable policy is older than the accepted state. Service refused |
+| During step 5's replacement | Old policy, or the complete new policy; a partial file exists only under its temporary name | Refused against the raised mark, or a consistent new pair. A temporary file is never read as the policy |
+| After step 5, before step 6 | New policy, new mark | Consistent; the installer's re-read and the runtime's own load verify the same pair |
+
+**Retry after an interruption.** An operator re-runs the installer with the same
+candidate document. It finds the raised mark and the older policy, re-validates
+the candidate against the recorded digest, and completes step 5. It never lowers
+the mark, never re-derives the mark from whichever policy it finds, and never
+reports the interrupted attempt as successful. If the candidate no longer
+matches the digest the mark records, installation is abandoned and the host
+stays refused; the remedy is the explicit recovery procedure, not an improvised
+rewrite.
+
+**Why this ordering rather than policy first.** Policy-first has the same two
+windows but leaves a newer document on disk that the mark does not authorise, so
+an interrupted install looks like "the mark is merely behind" and invites the
+wrong repair. It also forces a retry to recompute what is installed before it
+can commit anything. Mark-first makes the refusal reason identical to a rollback
+and leaves one idempotent remaining action.
+
+**Why not a single-file transaction or a separate journal.** Packing policy and
+mark into one document would make the pair atomic, but it would put the mark
+inside the file the policy controls, which is what the anti-rollback design
+exists to prevent. A separate journal adds a third piece of state whose own crash
+consistency must be argued, and it does not remove the need for ordering. The
+staged protocol with a mandatory consistency precondition is the smallest
+mechanism that keeps every window fail-closed.
+
+#### Atomic persistence requirements
+
+Every filesystem step below is performed by the installer as root (or the
+designated trusted administrator). The runtime performs none of them.
+
+| Operation | Component | Identity | Requirement |
+|---|---|---|---|
+| Create a staging file in the target's directory | Installer | root | Same directory as the destination, so the rename is intra-filesystem |
+| Write candidate bytes, `fsync` the file | Installer | root | Complete and durable before any name refers to it |
+| Set ownership and mode on the staging file | Installer | root | `root:root`, `0644` (no group or other write), applied before activation rather than after |
+| `rename` over the active path | Installer | root | Atomic replacement of one name; never truncate-and-write in place |
+| `fsync` the parent directory | Installer | root | The rename is durable, not only the file content |
+| Create and own the lock file | Installer, at initialization | root | Fixed path outside the release tree, `root:root`, `0644`; the runtime only opens it |
+| Hold the exclusive lock | Installer | root | Across steps 1–7 of the protocol, not per file |
+| Hold a shared lock while reading both files | Verifier | service user | Read-only open; no write access is needed to participate |
+| Leftover staging files | Installer only | root | Ignored by both components, removed only by an explicit installer run |
+
+Path rules for both components: resolve the parent directory once and refuse it
+if it is writable by the service account; `lstat` the policy, the mark and the
+lock and refuse a symlink; refuse a path that resolves inside the release tree.
+
+#### Coordination with a running verifier
+
+- The lock is advisory and coordinates the two components that follow this
+  protocol. It is not a security boundary — root can ignore it, which is the
+  host compromise already out of scope.
+- The verifier takes a **shared** lock for the duration of reading both files,
+  non-blocking with a short bounded retry. If it cannot take it, it refuses as
+  `trust_policy_busy` rather than reading around an installation.
+- Reading is all it does under the lock. Opening the lock file read-only means
+  the service account needs no write permission on anything.
+- The lock is held for one verification read, never between reads. A running
+  worker therefore cannot block an installation for longer than one load, and an
+  installation cannot leave a worker holding stale state behind a lock.
+- The ordering rules are the second line of defence: a verifier that somehow
+  read without the lock still refuses an old policy against a raised mark, and
+  refuses a new policy against an unraised mark. The lock removes the
+  observation of a window; the ordering makes the window harmless when observed.
+
+#### Candidate validation, installation and verification
+
+Three events, never interchangeable:
+
+| Event | Component | Writes trust state | Establishes |
+|---|---|---|---|
+| Candidate validation | Installer, before step 4 | No | That this document is internally valid and reconcilable |
+| Successful installation | Installer, steps 4–6 | Yes, both files, under the lock | That this version and digest is the accepted pair, recorded in the mark |
+| Runtime verification | Verifier | Never | A verdict about the pair as it exists now |
+
+Validation does not accept, installation does not serve, and verification
+advances nothing.
 
 #### Initialization, restoration and recovery
 
-Five situations are distinct, and only the first may create the mark without a
-comparison:
+Five situations are distinct. The installer owns the first four; the verifier
+owns none of them.
 
 | Situation | Required behaviour |
 |---|---|
-| First initialization on a new trusted host | A deliberate, privileged administrative action records the initial accepted `policy_version` and `policy_digest`, confirmed against the reviewed source. Never initialized automatically from whichever policy file happens to be present |
-| Normal policy update | A new document with a higher `policy_version`, validated in full, then the mark advanced atomically as above |
-| Restoration from backup | The restored policy is compared with the mark like any other load. An older backup is refused, and restoring a host snapshot that also contains an older mark does not recreate trust: policy and mark must be restored as a pair a reviewer can account for |
-| Disaster recovery after the mark is lost | An explicit trusted recovery procedure only: re-establish the mark from a reviewed policy supplied by the administrator, record who authorized it and which version and digest was accepted, and keep service refused until recovery completes. Never reconstruct trust by accepting whichever policy exists, and never silently initialize from a possibly stale backup |
+| First initialization on a new trusted host | The installer's initialization mode establishes both files together, under the lock, from reviewed material, recording the operator, version and digest. Never triggered by Django startup and never inferred from whichever policy file happens to be present |
+| Normal policy update | Validate the candidate, then the two-file protocol: mark first, the matching policy second |
+| Restoration from backup | Compared like any other load, by both components. An older backup is refused, and a host snapshot containing an older mark does not recreate trust: policy and mark are restored as a pair a reviewer can account for |
+| Disaster recovery after mark loss | Installer-only, explicitly authorized: re-establish the mark from reviewed policy material, record who authorized it and the accepted version and digest, and remain refused until both files are consistent. The verifier can neither initialize nor reconstruct the mark, and no one silently lowers it |
 | Emergency key revocation | The normal update path, followed by the worker drain and restart under "Emergency key revocation for running workers". A changed policy is not a completed revocation |
+
+An authorized recovery that accepts an older policy is the one documented
+exception to monotonic operation — the only case in which the mark may move
+backwards — and it is recorded as such. It is not a normal policy update, and
+nothing in normal operation may take that path.
 
 #### What the high-water mark does not protect
 
@@ -530,21 +664,26 @@ already stated. It is not a defence against the host itself:
 ### Verification sequence
 
 Every policy load, including the re-load performed when evidence is generated,
-performs these steps in this order. Each is a refusal condition, not a warning:
+performs these steps in this order. It is read-only throughout: no step writes,
+repairs or advances anything. Each check is a refusal condition, not a warning:
 
 1. Read the repository-pinned public-key definitions from the verified release.
 2. Read the independent trust policy from its fixed, root-owned location.
 3. Read the independent trust-policy high-water mark.
-4. Validate ownership and permissions of both host files before parsing either.
-5. Validate the policy's canonical representation and strict schema.
-6. Validate `policy_version` and `policy_digest` against the document bytes.
-7. Enforce the anti-rollback rules: a lower version is refused, the same version
+4. Take the shared installation lock for both reads, so the two files come from
+   one consistent state; refuse as `trust_policy_busy` if it cannot be taken.
+5. Validate ownership and permissions of both host files before parsing either.
+6. Validate the policy's canonical representation and strict schema.
+7. Validate `policy_version` and `policy_digest` against the document bytes.
+8. Apply the anti-rollback rules: a lower version is refused, the same version
    with a different digest is refused, the same version with the same digest is
-   accepted, and a higher version is accepted only once steps 8 to 10 succeed.
-8. Reconcile pinned keys and policy entries in both directions.
-9. Verify key purpose and revocation state for the `kid` the document requires.
-10. Produce a verdict only if every check above succeeded, recording the accepted
-    `policy_version`, `policy_digest` and the mark the decision used.
+   accepted, and a higher version is refused as `policy_installation_incomplete`
+   because only a completed privileged installation may record it.
+9. Reconcile pinned keys and policy entries in both directions.
+10. Verify key purpose and revocation state for the `kid` the document requires.
+11. Produce a verdict only if every check above succeeded, recording in the
+    observation the accepted `policy_version`, `policy_digest` and the mark the
+    decision used. Recording in an observation is not writing trust state.
 
 Three rules keep the checks from substituting for one another:
 
@@ -561,6 +700,9 @@ Three rules keep the checks from substituting for one another:
   reads the policy for `release-approval` and can fail on rollback in its own
   right, but it cannot repair a refused `build-signing` decision: the gates stay
   separate and `rollout_ready` needs both.
+- **No verdict is an installation.** Delivering a verdict, recording it in the
+  runtime observation, or verifying again changes neither the policy nor the
+  mark. Only the privileged installer writes them.
 
 ### What the policy may never do
 
@@ -571,15 +713,16 @@ Three rules keep the checks from substituting for one another:
 - An **approval document may not authorize its own signing key.** The key in an
   approval envelope must already be trusted for `release-approval`; a document
   carrying a key, a key URL or a policy is malformed and refused.
-- A **policy may not be written by the application.** No management command,
-  request path or startup hook writes it; editing it is an administrative action
-  on the host.
+- A **policy may not be written by the application.** No request path, startup
+  hook or management command reachable by the service account writes it;
+  installing it is a privileged administrative action on the host.
 - A **verdict may not be cached across a policy change.** Trust and revocation
   are re-evaluated whenever evidence is generated, and the `policy_version` and
   `policy_digest` used are recorded with the verdict.
-- A **failed verification may not advance the high-water mark.** Only a policy
-  that passed every check is recorded as accepted; reading a newer document while
-  failing a key, purpose or reconciliation check must leave the mark untouched.
+- The **application may not write either file.** No request path, management
+  command, startup hook or evidence command writes, repairs, initializes or
+  advances the policy or the mark, whether verification succeeded or failed.
+  Advancing the mark is the privileged installer's job and nothing else's.
 
 ### Emergency key revocation for running workers
 
@@ -598,8 +741,9 @@ When a signing key is compromised or suspected:
    process: state `revoked`, `revoked_at`, and `superseded_by` once a
    replacement exists. Validate the document before installing it.
 3. **Ensure the new version and digest are accepted by the anti-rollback
-   mechanism.** The high-water mark advances, and re-reading the policy yields
-   the new version rather than the previous one or a restored copy.
+   mechanism.** The installer raises the high-water mark and installs the
+   matching policy, and re-reading both yields the new pair rather than the
+   previous one or a restored copy.
 4. **Confirm that verification with the revoked key now fails.** Check an
    existing manifest signed by that key and an existing approval signed by it;
    both must be refused with `revoked_signing_key`, not with a path, permission
@@ -989,15 +1133,17 @@ Intended sequence, in the order the implementation must perform it:
 1. **Verify before the server starts.** Verification is a startup step that must
    succeed before Uvicorn binds a socket. Serving first and verifying afterwards
    means unverified code has already run.
-2. **Load and validate the trust policy and its high-water mark.** Read the
-   policy from its fixed, root-owned location outside the release tree: schema
-   and canonical form, ownership and mode, `policy_version` and `policy_digest`.
-   Then read the independent high-water mark and apply the anti-rollback rules: a
-   lower version, or the same version with a different digest, is refused, and a
-   higher version counts as accepted only after every remaining check passes. A
-   missing or unusable mark is `trust_policy_high_water_mark_unavailable`, never
-   an empty state. Missing, unreadable, writable by the service user, or
-   self-contradictory policy or mark is a refusal, not a warning.
+2. **Load and validate the trust policy and its high-water mark, read-only.**
+   Take the shared lock, then read the policy from its fixed, root-owned
+   location outside the release tree: schema and canonical form, ownership and
+   mode, `policy_version` and `policy_digest`. Read the independent high-water
+   mark and apply the anti-rollback rules: a lower version, or the same version
+   with a different digest, is refused, and a higher version is refused as
+   `policy_installation_incomplete` until a completed privileged installation
+   has recorded it. A missing or unusable mark is
+   `trust_policy_high_water_mark_unavailable`, never an empty state. Missing,
+   unreadable, writable by the service user, or self-contradictory policy or mark
+   is a refusal, not a warning. Nothing in this step writes either file.
 3. **Verify the manifest schema and signature.** Reject unknown schema versions
    rather than guessing, and verify the signature over the canonical bytes.
 4. **Resolve the signer against both trust sources.** The `kid` must be defined
@@ -1083,6 +1229,9 @@ the constant and the refusal of any other source remain exactly as they are.
 | 25 | Running worker keeps the trust state it accepted before a revocation | Mitigated operationally: every worker is drained and restarted, and startup then refuses a release signed by the revoked key | A worker nobody restarts keeps serving until an operator restarts it; readiness stays blocked until then |
 | 26 | High-water mark lost, corrupted or rolled back by a privileged actor | Detected as `trust_policy_high_water_mark_unavailable` and refused; recovery needs the explicit authorized procedure | Root or storage compromise cannot be distinguished from a legitimate recovery by this mechanism |
 | 27 | Policy and mark rolled back together by root or the storage layer | **Not covered.** A coherent older pair is the state that existed before the revocation | Host compromise (14); stated, not implied |
+| 28 | A valid-looking policy accepted without being installed | Refused: a version the mark does not record is `policy_installation_incomplete`; the verifier has no write path to the mark | An actor able to run the installer already holds root (14) |
+| 29 | The application service account writes the policy or the mark | Refused by filesystem ownership and mode before parsing, and by the absence of any write path in the application | Root-equivalent access is host compromise (14) |
+| 30 | Interrupted installation treated as complete | Refused: mark-first ordering makes every partial state either consistent or refused, and the installer re-reads before releasing the lock | An operator who lowers the mark by hand is performing an unauthorized recovery (24–27) |
 
 Two further points are stated rather than defended:
 
@@ -1139,15 +1288,17 @@ Two further points are stated rather than defended:
 ### Revocation and compromise response
 
 - **Build key compromised or suspected:** follow "Emergency key revocation for
-  running workers": revoke the `kid` in each host policy (no new release needed),
-  advance the high-water mark, record the intent in the repository table in a
-  reviewed commit, drain and restart every application worker, treat every release
-  signed in the suspicion window as unattested, and re-verify installed trees
-  against a freshly signed manifest produced from a reviewed source commit on a
-  clean signer. Do not re-sign from an unverified tree.
-- **Approval key compromised or suspected:** revoke it in the policy, advance the
-  mark, treat approvals issued in the window as unverified, and require the
-  release owner to re-approve from a clean machine with a replacement key. The
+  running workers": revoke the `kid` through the privileged installer on each
+  host (no new release needed), which advances the mark and installs the matching
+  policy, record the intent in the repository table in a reviewed commit, drain
+  and restart every application worker, treat every release signed in the
+  suspicion window as unattested, and re-verify installed trees against a freshly
+  signed manifest produced from a reviewed source commit on a clean signer. Do
+  not re-sign from an unverified tree.
+- **Approval key compromised or suspected:** revoke it through the privileged
+  installer, which advances the mark, treat approvals issued in the window as
+  unverified, and require the release owner to re-approve from a clean machine
+  with a replacement key. The
   same worker drain and restart applies: a running worker's policy view is the
   one it loaded. A revoked approval cannot by itself undo an enforcement mode
   that is already enabled; mode changes are operational, not signature-driven,
@@ -1312,7 +1463,10 @@ test or workflow. In particular:
 - No host trust policy exists, no policy parser is written and no policy path is
   configured; that architecture is a requirement on the host, not a description
   of it. There is likewise no high-water mark state, no anti-rollback comparison,
-  and no procedure exercised for initializing, recovering or advancing one.
+  and no procedure exercised for initializing, recovering or advancing one. No
+  privileged installer, installation lock, two-file protocol or administrative
+  audit record exists either, so nothing can write, initialize or advance trust
+  state today and nothing can be accepted or refused by such a procedure.
 - `ACCESS_CONTROL_MODE` remains `legacy`; `EXTERNAL_MEMBERSHIP_ROLLOUT` remains
   `disabled`; no Shadow Mode observation cycle has run; no release has been
   approved; enforcement has not been enabled; Phase 7 remains out of scope.
@@ -1329,24 +1483,27 @@ until the next exists. This ADR approves the architecture, not the work.
    canonical bytes, `kid`/`purpose`, no key material in the repository, with
    fixtures and wrong-purpose, unknown-key and malformed-signature tests that
    assert identical output for repeated signing.
-3. **Trust policy loader and anti-rollback state** — root-owned policy document
-   outside the release tree, with root ownership and mode checks; strict
-   canonical parsing that rejects duplicate keys; schema validation;
-   `policy_version` and `policy_digest` verification; loading the independent
-   high-water mark; rejection of a lower version and of the same version with a
-   different digest; acceptance of the same version with the same digest; atomic
-   mark update (temporary file, `fsync`, rename, directory `fsync`) under a lock;
-   crash-consistency handling; explicit trusted initialization and recovery
-   paths; reconciliation with the repository table; key-purpose separation;
-   revocation handling; and fail-closed tests for missing, malformed,
-   contradictory, rolled-back, caller-supplied and concurrent-update cases.
-4. **Runtime verifier** — verification before the server starts and before the
-   service socket is bound, against the current policy and high-water mark;
+3. **Privileged trust policy installer** — a root-only administrative
+   procedure with an explicit authorization step, unreachable from request
+   handling and never run by application startup; candidate validation (canonical
+   form, strict schema, version, digest, pinned-key reconciliation, key purposes,
+   revocation consistency); the mark-first two-file protocol under an exclusive
+   lock with durable atomic replacement (`fsync`, rename, directory `fsync`), a
+   consistency precondition before any write, idempotent retry, and the
+   administrative audit record; tests for concurrent installers, interruption at
+   every step boundary, retry after a partial install, and refusal to run as the
+   service account.
+4. **Read-only policy loader and runtime verifier** — no write call path at all;
+   shared-lock participation without write access; refusal as
+   `trust_policy_busy` during an installation and on any incomplete pair;
    signature and purpose checks against both trust sources; digest and scope
    checks; explicit bytecode-cache handling; module-origin cross-check;
-   read-only-tree check; refusal to serve any release signed by a revoked build
-   key; fail-closed verdict, with tests proving that a restarted process cannot
-   treat a policy it accepted before an emergency revocation as current.
+   read-only-tree check; startup verification before the socket is bound;
+   verification again at evidence time; refusal to serve any release signed by a
+   revoked build key; fail-closed verdict. Tests must prove the service account
+   cannot write either trust file or advance the mark, and that a restarted
+   process cannot treat a policy it accepted before an emergency revocation as
+   current.
 5. **Evidence integration** — derive the attestation verdict instead of
    appending `UNATTESTED`, allow `deployed_commit_source` to name a verified
    manifest only after verification passed, record the policy version, digest and
@@ -1369,5 +1526,9 @@ Open questions for the implementation review, not decided here:
 - The high-water mark's exact path, format and ownership, whether one file or one
   per trust domain holds it, and the administrative tooling used to initialize,
   advance and recover it.
+- The installer's concrete form — a root-run management command, a standalone
+  script or a packaged tool — and the destination of its audit record. The
+  privilege boundary and the protocol above are fixed; the interface is not, and
+  whatever is chosen must stay unreachable from request handling.
 - Whether any manifest or key expiry policy is needed, given that approvals bind
   to a digest rather than to time.
