@@ -413,9 +413,10 @@ so the blocker still holds. Phase 7 remains out of scope.
   higher version, a read-only runtime verifier, and a drain-and-restart procedure
   for revoking a key on running workers — as a decision only. Branch protection
   on `master` is a prerequisite it imposes and the repository does not have, so
-  no new key can become trusted (a revocation still installs), and a key revoked
-  in review or in an accepted policy can never be reinstated under the same
-  `kid`. No manifest,
+  no new key can become trusted (a revocation-only change still installs, and only
+  in the shape that keeps the key set and definitions and records `revoked_at`),
+  and a key revoked in review or in an accepted policy can never be reinstated
+  under the same `kid`. No manifest,
   signature, key, reviewed key table, trust policy, high-water mark, installer or
   verifier exists, so `UNATTESTED` still blocks every evidence record.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
@@ -530,7 +531,8 @@ the file is read.
    requires enforced branch protection on `master` — pull-request-only merges,
    an independent approval and a required `django` check — before any reviewed
    key may become trusted; the repository does not have it, so no new key can be
-   installed as trusted, while a revocation still installs.
+   installed as trusted, while a revocation-only change that keeps the key set and
+   only removes trust still installs.
    Make the deployment set
    `DJANGO_DEPLOYED_COMMIT` from the released revision in the service
    environment; without it every observation event records

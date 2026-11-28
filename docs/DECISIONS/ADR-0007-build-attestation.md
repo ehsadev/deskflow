@@ -346,9 +346,11 @@ with tombstones preserved — is still installable without the prerequisite.
 Refusing it would make an emergency revocation depend on a repository setting,
 which is the one direction this design must never fail in: the anchor gates what
 becomes trusted, never what stops being trusted. Where a reviewed table snapshot
-is present it must still match its pinned digest; where none is present, the
-candidate is validated from the accepted policy's own tombstones, because
-nothing in it grants trust.
+is present it must still match its pinned digest. Where none is present, the
+candidate is accepted only if it proves, from the accepted policy and its own
+bytes, that it changes nothing but trust state in the revoking direction; the
+exact shape, and the refusal that names each violation, are in "Revocation-only
+installation without a reviewed table".
 
 The check is procedural, and this ADR does not pretend otherwise. The installer
 runs on the host and does not query GitHub, so the evidence is the operator's
@@ -472,7 +474,12 @@ key an accepted policy revoked is
 `key_revoked_in_policy`; one removing such a tombstone is
 `revoked_key_tombstone_removed`; and a table whose bytes do not match the pinned
 digest is `review_table_digest_mismatch`, with an unrecorded branch-protection
-result refused first as `review_anchor_unverified`.
+result refused first as `review_anchor_unverified`. With no table snapshot
+available at all, that validation becomes the revocation-only shape check
+described in "Revocation-only installation without a reviewed table": a
+differing `kid` set is `revocation_only_key_set_changed`, a changed definition or
+tombstone is `revocation_only_definition_changed`, and a revocation with no
+`revoked_at` is `revocation_only_missing_revoked_at`.
 
 No code path in the application accepts, loads, decrypts or derives a private
 key. Verification needs public keys only, and the release tree contains none of
@@ -538,7 +545,7 @@ modify the trust policy or its high-water mark.
 | Outside the request path | Not part of Django request handling, not reachable from a public endpoint, not an application hook |
 | Never automatic | Never executed by ordinary application startup, and never used to make startup succeed |
 | Not app-writable | Not executable with write privileges by the service account; no management command that account can run may install trust state |
-| Validates first | The reviewed table's pinned digest, and the branch-protection result wherever the candidate grants new trust, then the complete candidate policy, before any active state changes: canonical serialization including `kid` order, strict schema, `policy_version`, recomputed `policy_digest`, review reconciliation, key purposes, revocation consistency |
+| Validates first | The reviewed table's pinned digest where a snapshot is supplied, and the branch-protection result wherever the candidate grants new trust; with no snapshot, the revocation-only shape described below; then the complete candidate policy, before any active state changes: canonical serialization including `kid` order, strict schema, `policy_version`, recomputed `policy_digest`, review reconciliation, key purposes, revocation consistency |
 | Installs atomically | Takes the exclusive installation lock and follows the two-file protocol below |
 | Records | Previous and new version and digest, operator identity, timestamp, outcome, the reviewed table's commit SHA and per-file digests, and the branch-protection result it required, in a host-side administrative record outside the release tree — never in the release tree or the application database |
 | Refuses races | A conflicting or concurrent update is refused, never merged or overwritten |
@@ -680,7 +687,8 @@ second source of key material: the policy carries the key bytes, and the
 invariant is what keeps an unreviewed or revoked key from ever appearing there as
 trusted. The runtime does not re-read the table, so the release it is verifying
 cannot influence which keys it is checked against. A missing reviewed table is a
-refusal, not permission.
+refusal for anything that would trust a key, and permission only for the
+revocation-only shape below.
 
 | Disagreement | Outcome |
 |---|---|
@@ -690,6 +698,8 @@ refusal, not permission.
 | Candidate drops an entry an accepted policy recorded as revoked | `revoked_key_tombstone_removed` — installer refuses |
 | Public key or purpose differs from the table's definition for that `kid` | `policy_key_definition_mismatch` — installer refuses |
 | Candidate keeps a revoked key as a `revoked` tombstone, with matching `kid`, purpose and public key | Allowed; it grants no trust |
+| Candidate changes the `kid` set, or an entry's definition or tombstone, with no reviewed table snapshot available | `revocation_only_key_set_changed` or `revocation_only_definition_changed` — installer refuses |
+| Candidate revokes a trusted entry without recording `revoked_at` | `revocation_only_missing_revoked_at` — installer refuses |
 | Policy revokes a key the table still lists as active | Installation is allowed: the policy is the stricter source, and the table update follows in review. Refusing would make emergency revocation depend on a merge |
 | Policy schema, version, digest or key order unreadable or non-canonical | `trust_policy_unavailable` — refuse every signature check |
 
@@ -697,6 +707,69 @@ The reviewed table can therefore *define* a key only after review; only the
 host policy can *trust* it; only the installer can move a definition into that
 policy; and only with the repository trust anchor verified. No component can
 silently un-revoke or reinstate a key.
+
+#### Revocation-only installation without a reviewed table
+
+The anchor paragraph above leaves exactly one candidate installable without the
+branch-protection prerequisite: the one that only removes trust. That is the
+emergency case, and it is also the case in which no pinned table snapshot may
+exist, because an operator revoking a stolen key must not wait for a table to be
+placed on the host. The installer therefore has to decide such a candidate from
+the accepted policy and the candidate alone, and it does so by proving a shape:
+
+- **The key set is identical.** The candidate's `keys` contains exactly the
+  accepted policy's `kid` values — no addition, removal or replacement.
+- **Every entry keeps its identity.** For each `kid`, the `purpose`, the public
+  key and `created_at` are identical to the accepted policy's values, and an
+  entry the accepted policy already records as `revoked` keeps its `revoked_at`,
+  so a tombstone cannot be re-dated, repointed or dropped and re-added.
+- **The only permitted transition is `trusted` → `revoked`.** No entry's state
+  changes in any other direction, and a `revoked` entry never becomes `trusted`.
+  `superseded_by` is lifecycle rather than identity: it may be recorded on an
+  entry that transitions to `revoked`, and is otherwise unchanged. It names a
+  `kid` without trusting one, so recording it grants nothing.
+- **Every transition records `revoked_at`.** A candidate that revokes a trusted
+  entry without a non-empty `revoked_at` is refused: an unrecorded revocation
+  is a tombstone the next candidate could not tell from a fresh definition.
+
+Each violation has its own refusal: a differing key set is
+`revocation_only_key_set_changed`; a changed `purpose`, public key, `created_at`
+or tombstone `revoked_at`, or a `superseded_by` changed on an entry that does not
+transition, is `revocation_only_definition_changed`; a `trusted` → `revoked`
+transition without `revoked_at` is `revocation_only_missing_revoked_at`; and a
+revoked entry set back to `trusted` is `key_revoked_in_policy`, as on every other
+path. Where any
+of the four conditions cannot be established from those two documents, the
+installation is refused. The installer does not substitute "probably a
+revocation" for a proof, and it never accepts the candidate merely because the
+host is in a hurry.
+
+Three properties make the shape sufficient on its own:
+
+- **Review provenance is inherited, not re-established.** Every `trusted` entry
+  in an accepted policy satisfied the review invariant when it was installed,
+  and an entry that cannot change its definition cannot have acquired a
+  different one since. Checking the shape preserves the provenance the table
+  would have confirmed, without reading it.
+- **Nothing can be granted.** The candidate's trusted set can only be a subset
+  of the accepted policy's, so no key becomes usable, no key is reinstated, no
+  purpose moves and no `kid` is reused. That is why this path needs no anchor:
+  the anchor gates what becomes trusted, and this path trusts nothing.
+- **Removal and replacement are not revocation.** Deleting an entry, or defining
+  the same `kid` differently, destroys the record that its key was revoked, so
+  both are refused rather than read as a smaller trust set.
+
+The preservation test compares `keys` only. `policy_version`, `updated_at` and
+`policy_digest` belong to the installation protocol and follow it unchanged: a
+strictly higher version, a digest the installer recomputes from the candidate
+bytes, mark-first ordering and the administrative record. They are metadata
+about a generation, never evidence about which keys may change, and a candidate
+that alters a key definition fails the test whatever its version says.
+
+This path exists only while no snapshot does. With a reviewed table the ordinary
+reconciliation applies, and a newly reviewed key may be installed as `trusted`
+because the table defines it. The two never mix: a candidate that both adds a
+key and revokes one is not revocation-only, and it needs the table.
 
 #### Revoked keys are permanent
 
@@ -1180,7 +1253,8 @@ When a signing key is compromised or suspected:
 2. **Prepare and validate the candidate policy** without touching active state:
    state `revoked`, `revoked_at`, and `superseded_by` once a replacement exists.
    The privileged installer validates canonical form, schema, recomputed digest,
-   review reconciliation and revocation consistency. A prepared document is not
+   review reconciliation (the revocation-only shape when no snapshot is
+   available) and revocation consistency. A prepared document is not
    an installed one, and the running workers keep the policy they hold. This is
    the one case where the policy record precedes the reviewed table: the policy
    tombstone is what refuses reinstatement until the table entry lands.
@@ -1717,7 +1791,7 @@ the constant and the refusal of any other source remain exactly as they are.
 | 29 | The application service account writes the policy or the mark | Refused by filesystem ownership and mode before parsing, and by the absence of any write path in the application | Root-equivalent access is host compromise (14) |
 | 30 | Interrupted installation treated as complete | Refused: mark-first ordering makes every partial state either consistent or refused, and the installer re-reads before releasing the lock | An operator who lowers the mark by hand is performing an unauthorized recovery (24–27) |
 | 31 | Arbitrary older policy presented as the "previous" policy | Refused: continuation requires an exact digest match to the mark's `previous`, installs only the mark's `target`, and the runtime refuses `previous` regardless | Requires writing the root-owned mark, which is root (14) |
-| 32 | Key installed from an unprotected or unreviewed table | Refused: the installer requires a recorded branch-protection result and a pinned table digest before any entry becomes `trusted`, and refuses as `review_anchor_unverified` or `review_table_digest_mismatch` otherwise. Revocation-only candidates remain installable | The check is procedural: the installer cannot query GitHub, and the repository does not meet the prerequisite today, so no new key can become trusted |
+| 32 | Key installed from an unprotected or unreviewed table | Refused: the installer requires a recorded branch-protection result and a pinned table digest before any entry becomes `trusted`, and refuses as `review_anchor_unverified` or `review_table_digest_mismatch` otherwise. Revocation-only candidates remain installable, and only in the shape that keeps the key set and definitions and records `revoked_at` on every revocation | The check is procedural: the installer cannot query GitHub, and the repository does not meet the prerequisite today, so no new key can become trusted |
 
 Two further points are stated rather than defended:
 
@@ -1970,7 +2044,9 @@ test or workflow. In particular:
   branch is unprotected, no `django` check is required, and the latest commit is
   unsigned. The installer's branch-protection check and pinned table digest are
   requirements, this configuration satisfies neither, so no key can become
-  trusted; revocation-only candidates would still be installable.
+  trusted; a revocation-only candidate would still be installable, and only in
+  the shape that keeps the key set and definitions and records `revoked_at` on
+  every revocation.
 - No reviewed key table, host trust policy, policy document schema, policy
   digest implementation, policy parser or policy path exists; that architecture
   is a requirement on the host, not a description of it. There is likewise no
@@ -1994,7 +2070,8 @@ usable key, `master` must carry the branch protection described in "Repository
 trust anchor and branch protection", and an operator must be able to record that
 result together with a pinned reviewed-table commit and digest. Until then no key
 can become trusted, so the later stages have nothing to install as trust; a
-revocation-only candidate remains installable throughout.
+revocation-only candidate remains installable throughout, provided it preserves
+the key set and definitions and records `revoked_at` on every revocation.
 
 1. **Manifest schema and generator** — deterministic, scope-enumerating, with
    tests for ordering, exclusions, unlisted and missing files, and identical
@@ -2021,7 +2098,9 @@ revocation-only candidate remains installable throughout.
    recovered by the ordinary continuation; an abandoned generation never
    installed; a crash at every persistence boundary; concurrent installers; an
    unverified branch-protection result refusing a new `trusted` entry while a
-   revocation-only candidate is still accepted; a table digest mismatch refused;
+   revocation-only candidate that preserves the key set and records `revoked_at`
+   is still accepted, and one that adds, removes, redefines or reinstates a key
+   is refused; a table digest mismatch refused;
    `keys` in a non-canonical order or with a duplicate `kid` refused; a candidate
    reinstating a policy-revoked key refused; a candidate dropping a revoked
    tombstone refused; the candidate changed between validation and persistence

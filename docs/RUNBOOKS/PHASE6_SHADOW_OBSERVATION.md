@@ -435,7 +435,8 @@ trust anchor, not a flag. The build-side anchor in ADR-0007 has its own
 prerequisite: reviewed key definitions are usable only behind a protected
 `master` (pull-request merges, an independent approval, a required `django`
 check), and that protection is not enabled, so no new key could become trusted
-and the unattested-build blocker stands.
+and the unattested-build blocker stands; a revocation-only policy change, which
+keeps the key set and only removes trust, is still installable.
 
 ## 7. Reviewer responsibilities
 

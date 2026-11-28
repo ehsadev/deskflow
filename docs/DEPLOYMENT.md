@@ -355,9 +355,11 @@ administrator bypass refused. The repository does not satisfy that today —
 latest commit — so no new key could become trusted even if an installer existed,
 and an independently signed offline key registry is not adopted as a substitute.
 A revocation is still installable, because the prerequisite gates what becomes
-trusted, never what stops being trusted. Until protection is enabled and an
-installation records that result, `UNATTESTED` is not merely unimplemented: it is
-correct.
+trusted, never what stops being trusted — but only in the shape that removes
+trust: the same key IDs, the same definitions, existing tombstones unchanged,
+and a recorded `revoked_at` on every revocation. Until protection is enabled
+and an installation records that result, `UNATTESTED` is not merely
+unimplemented: it is correct.
 
 ### Planned emergency revocation procedure (not implemented)
 
@@ -369,13 +371,16 @@ later. Do not follow it as a real procedure.
 1. Identify the compromised key ID and its purpose (`build-signing` or
    `release-approval`).
 2. Revoke it through the privileged installer: it validates the candidate
-   against the reviewed key table, records the new pair in the high-water mark
-   first, then installs the exact policy the mark names, under an exclusive lock,
-   and records the operator, versions and outcome. The application never writes
-   either file. A policy older than the mark is refused, restoring an older
-   backup must never lower it, and an interrupted installation keeps the service
-   refused until it is completed. A candidate that must not be served is never
-   installed: abandonment records a new, higher version instead.
+   against the reviewed key table where a pinned snapshot is available, and
+   otherwise as a revocation-only candidate — identical key set and definitions,
+   preserved tombstones, `revoked_at` on every revocation — records the new pair
+   in the high-water mark first, then installs the exact policy the mark names,
+   under an exclusive lock, and records the operator, versions and outcome. The
+   application never writes either file. A policy older than the mark is
+   refused, restoring an older backup must never lower it, and an interrupted
+   installation keeps the service refused until it is completed. A candidate
+   that must not be served is never installed: abandonment records a new, higher
+   version instead.
 3. Confirm an existing manifest, and any existing approval, signed by the
    revoked key now fails with `revoked_signing_key` — not with a path,
    permission or parse error.
