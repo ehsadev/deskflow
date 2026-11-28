@@ -403,15 +403,17 @@ so the blocker still holds. Phase 7 remains out of scope.
   (`DECISIONS/ADR-0007-build-attestation.md`, accepted 2026-11-27) records the
   architecture for the attested build identity — an offline-signed release
   manifest re-verified in the running process, with an independent root-owned
-  trust policy outside the release tree so a key can be revoked without a new
-  release, a separate high-water mark that refuses a rolled-back policy, a
+  trust policy outside the release tree that carries the reviewed public keys, so
+  a key can be revoked without a new release and no key material comes from the
+  release itself, a separate high-water mark that refuses a rolled-back policy, a
   privileged installer that alone may update those two files, including the
   single continuation case for an interrupted mark-first installation, which
-  needs the mark's recorded `previous` and `target` pairs to match exactly, a
-  read-only runtime verifier, and a drain-and-restart procedure for revoking a
-  key on running workers — as a decision only. No manifest, signature, key, key
-  table, trust policy, high-water mark, installer or verifier exists, so
-  `UNATTESTED` still blocks every evidence record.
+  needs the mark's recorded `previous` and `target` pairs to match exactly, and
+  an authorized abandonment that supersedes a wrong recorded target with a new,
+  higher version, a read-only runtime verifier, and a drain-and-restart procedure
+  for revoking a key on running workers — as a decision only. No manifest,
+  signature, key, reviewed key table, trust policy, high-water mark, installer or
+  verifier exists, so `UNATTESTED` still blocks every evidence record.
 - `task.assign` (and the rest of the catalog) enforcement on task writes: still
   Phase 6 call-site conversion; Phase 4 uses organization membership.
 - Token/JWT API authentication.
@@ -518,8 +520,9 @@ the file is read.
    implementing it is a separate, reviewed effort and none of it exists yet, so
    the blocker stands. That architecture includes the anti-rollback high-water
    mark that refuses an older trust policy, the privileged installer that is the
-   only writer of the policy and mark, the read-only runtime verifier, and the
-   worker drain and restart that completes a key revocation; none is implemented.
+   only writer of the policy and mark, the authorized abandonment of a wrong
+   recorded target, the read-only runtime verifier, and the worker drain and
+   restart that completes a key revocation; none is implemented.
    Make the deployment set
    `DJANGO_DEPLOYED_COMMIT` from the released revision in the service
    environment; without it every observation event records

@@ -84,13 +84,15 @@ documented caveat. `evidence_problems()` always reports
 
 ```
 the deployed build is not attested: the deployed commit is declared by the
-environment (DJANGO_DEPLOYED_COMMIT) and no build system independently ties the
-running code to that commit
+deployment environment (DJANGO_DEPLOYED_COMMIT) and no build system independently
+ties the running code to that commit, so rollout readiness stays blocked until an
+attested build identity exists
 ```
 
-so `rollout_ready` is false even when the process and the captured events agree,
-every role and workflow is covered, and an approval document verifies. Collecting
-diagnostic observations with declared metadata is supported and useful; it is not
+The constant is one string, wrapped above for width. `rollout_ready` is therefore
+false even when the process and the captured events agree, every role and
+workflow is covered, and an approval document verifies. Collecting diagnostic
+observations with declared metadata is supported and useful; it is not
 enforcement authorization. Nothing in the command clears the blocker — not a
 matching `--commit`, not `--approval`, not the mode. A record whose
 `deployed_commit_source` names anything other than
@@ -120,7 +122,10 @@ mark does not already record is refused rather than accepted. An interrupted
 installation leaves a mismatched pair that verification refuses until the
 installer completes it from the mark's own `previous` and `target` pairs; an
 older policy that does not equal the recorded `previous` pair is refused rather
-than completed, and nothing is inferred from version ordering. No policy, mark,
+than completed, and nothing is inferred from version ordering. A recorded
+`target` that is wrong is superseded by an authorized abandonment that records a
+new, higher version; it is never completed and never removed by hand. Key material
+comes only from that root-owned policy, never from the release. No policy, mark,
 installer or verifier exists today, so the blocker and this runbook are unchanged.
 
 Event timestamps are **not** operator input either: the application writes
@@ -408,8 +413,11 @@ them. Each entry must be a short single line.
 
 `--review` records a review; it does not approve. `--approval FILE` attaches a
 JSON approval document naming the reviewer, organization, deployed commit, review
-date and the SHA-256 of the evidence content, so the approval is bound to the
-exact record and commit and any later edit invalidates it.
+date and `evidence_digest()` of the record. That digest covers the record's
+content except four derived fields — the approval, `rollout_ready`, `problems`
+and the record stage — so the approval is bound to the covered content and the
+commit, and any later edit to a covered field invalidates it. The excluded fields
+are recomputed on every read, not carried by the digest.
 
 That document only counts if the reviewer can be checked against a **trust
 source** — a deployment-controlled answer to "is this person an authorized

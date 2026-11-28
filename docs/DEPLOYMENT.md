@@ -324,12 +324,13 @@ manifest of the installed tree, verified before Uvicorn starts and again when
 Shadow Mode evidence is produced. That architecture also requires an independent,
 root-owned trust policy **outside** the release directory, so a signing key can be
 revoked without deploying a new release, and a release tree that is read-only for
-the service user.
+the service user. The policy carries the reviewed public keys themselves, so the
+running process takes no key material from the release it is checking.
 
-None of that exists yet: no signing key, key table, trust policy, high-water
-mark, manifest, signature, verifier or privileged installer, and this procedure
-is unchanged by it. `UNATTESTED` therefore still blocks rollout readiness, and
-following these steps does not produce an attested release.
+None of that exists yet: no signing key, reviewed key table, trust policy,
+high-water mark, manifest, signature, verifier or privileged installer, and this
+procedure is unchanged by it. `UNATTESTED` therefore still blocks rollout
+readiness, and the steps below do not produce an attested release.
 
 Who may write that state is fixed by the same decision. The root-owned policy and
 its high-water mark are written only by a privileged administrative installation
@@ -340,7 +341,10 @@ service refused rather than half-trusted. Completing one is still the installer'
 job, and only from proof: the active policy must be exactly the pair the mark
 records as `previous`, and the candidate exactly the pair it records as `target`.
 Every other inconsistent state — including an older policy that merely has a
-lower version — needs the separately authorized recovery procedure.
+lower version — needs the separately authorized recovery procedure. A recorded
+`target` that turns out to be wrong is not corrected by editing the mark or by
+completing it: the installer's authorized abandonment records a new, higher
+version as its own generation, and the abandoned pair is never installed.
 
 ### Planned emergency revocation procedure (not implemented)
 
@@ -351,13 +355,14 @@ later. Do not follow it as a real procedure.
 
 1. Identify the compromised key ID and its purpose (`build-signing` or
    `release-approval`).
-2. Revoke it in the root-owned trust policy outside the release directory using
-   the privileged installer: it validates the candidate, raises the high-water
-   mark and installs the policy that the mark names, under an exclusive lock, and
-   records the operator, versions and outcome. The application never writes
+2. Revoke it through the privileged installer: it validates the candidate
+   against the reviewed key table, records the new pair in the high-water mark
+   first, then installs the exact policy the mark names, under an exclusive lock,
+   and records the operator, versions and outcome. The application never writes
    either file. A policy older than the mark is refused, restoring an older
    backup must never lower it, and an interrupted installation keeps the service
-   refused until it is completed.
+   refused until it is completed. A candidate that must not be served is never
+   installed: abandonment records a new, higher version instead.
 3. Confirm an existing manifest, and any existing approval, signed by the
    revoked key now fails with `revoked_signing_key` — not with a path,
    permission or parse error.
