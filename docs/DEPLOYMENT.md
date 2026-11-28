@@ -346,6 +346,19 @@ lower version — needs the separately authorized recovery procedure. A recorded
 completing it: the installer's authorized abandonment records a new, higher
 version as its own generation, and the abandoned pair is never installed.
 
+The same decision makes branch protection on `master` a prerequisite for any of
+it: reviewed key definitions count only if they arrived through a pull request
+with an independent approval, stale approvals dismissed after new commits, and a
+required `django` check that must pass, with direct pushes, force pushes and
+administrator bypass refused. The repository does not satisfy that today —
+`master` reports `protected=false`, no required status check, and an unsigned
+latest commit — so no new key could become trusted even if an installer existed,
+and an independently signed offline key registry is not adopted as a substitute.
+A revocation is still installable, because the prerequisite gates what becomes
+trusted, never what stops being trusted. Until protection is enabled and an
+installation records that result, `UNATTESTED` is not merely unimplemented: it is
+correct.
+
 ### Planned emergency revocation procedure (not implemented)
 
 This is the intended procedure once ADR-0007 is implemented. It cannot be

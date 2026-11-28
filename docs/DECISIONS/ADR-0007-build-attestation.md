@@ -76,10 +76,13 @@ must not be used as a trust boundary:
 
 - Public keys, the manifest schema, the verification code and this document are
   public by design. A public key is not a secret.
-- The trust anchor is **repository write access plus review**, not secrecy: a
-  key definition is reviewable because it was added to a branch the release
-  process watches, and it becomes usable only when a privileged installation on
-  the host records it in the root-owned trust policy.
+- The trust anchor is **repository write access under enforced branch
+  protection, plus review**, not secrecy: a key definition is reviewable because
+  it reached the released branch through a reviewed pull request, and it becomes
+  usable only when a privileged installation on the host records it in the
+  root-owned trust policy. The first half of that sentence is a prerequisite the
+  repository does not satisfy today — see "Repository trust anchor and branch
+  protection".
 - Private keys, production secrets and sensitive deployment details must never
   be committed, and must not be the only thing standing between an attacker and
   a forged release.
@@ -87,9 +90,12 @@ must not be used as a trust boundary:
   must therefore stay free of secrets, hostnames, credentials and personal data.
 
 Git commits in this repository are unsigned, and `AGENTS.md` places Git signing
-configuration out of scope. The source-commit identity is consequently bound by
-repository write access and review, not by a commit signature. That limitation
-carries into every guarantee below.
+configuration out of scope. An unsigned commit carries no cryptographic evidence
+about who wrote it or when, so the source-commit identity is bound by how the
+commit reached the released branch and not by the commit itself. That places the
+whole anchor on branch protection and review, which is why "Repository trust
+anchor and branch protection" makes protection a prerequisite rather than an
+assumption. The limitation carries into every guarantee below.
 
 ## Options considered
 
@@ -291,6 +297,76 @@ artifact_digest = hex(SHA-256(canonical_manifest_bytes))
   internal convenience for diffing two manifests. `artifact_digest` remains the
   binding object; `tree_root` is never accepted in its place.
 
+### Repository trust anchor and branch protection
+
+Unsigned Git commits provide no cryptographic evidence, so the only thing that
+distinguishes a reviewed key definition from an unreviewed one is the path a
+change is allowed to take into `master`. Branch protection is therefore a **hard
+prerequisite** for using the reviewed key table, not an operational preference.
+Without it, "reviewed" describes an intention, and the installer would be
+validating candidates against a file anyone with write access can change
+directly.
+
+Every one of the following is required, together:
+
+- Changes to `master` arrive only through a pull request; direct pushes are
+  refused for every account.
+- At least one approving review from someone other than the author is required
+  before merge.
+- Approvals are dismissed when new commits are pushed to the pull request, so an
+  approval covers the diff that actually merges.
+- A required status check named `django` must pass before merge. A skipped,
+  cancelled, missing or still-running check is not a pass.
+- Force pushes and branch deletion are refused.
+- No account has an unrestricted bypass. An administrator override that can
+  merge without the review or the check is equivalent to no protection, and the
+  prerequisite counts as unmet while one exists.
+
+**Current state: the prerequisite is not satisfied.** As observed on 2026-11-28,
+the GitHub `master` branch reports `protected=false`, no required status checks,
+and the latest commit is unsigned. GitHub Actions success is consequently
+informational: nothing makes a failing or absent `django` run block a merge. This
+document does not claim those settings are in place, and no sentence elsewhere in
+it may be read as though they were.
+
+**New trust is refused while the prerequisite is unverified.** The installer
+requires a recorded result for each item above before it validates any candidate
+entry, and refuses with `review_anchor_unverified` when that result is missing or
+negative. The refusal is specifically about granting trust: a candidate that
+would make any entry `trusted` which the currently accepted policy does not
+already record as `trusted` is refused, so no new key is installed from an
+unverified or unreviewed table and no revoked key is reinstalled from one.
+Nothing else in this ADR works around that refusal: not a manifest, not an
+approval, not an environment variable, not an operator's assurance that the
+change "was reviewed anyway", and not an older policy that already trusted the
+key.
+
+A candidate that only *removes* trust — every changed entry moving to `revoked`,
+with tombstones preserved — is still installable without the prerequisite.
+Refusing it would make an emergency revocation depend on a repository setting,
+which is the one direction this design must never fail in: the anchor gates what
+becomes trusted, never what stops being trusted. Where a reviewed table snapshot
+is present it must still match its pinned digest; where none is present, the
+candidate is validated from the accepted policy's own tombstones, because
+nothing in it grants trust.
+
+The check is procedural, and this ADR does not pretend otherwise. The installer
+runs on the host and does not query GitHub, so the evidence is the operator's
+recorded observation of the settings at installation time, kept in the
+administrative record alongside the table identity described in "Key material,
+review and pinning". Its strength is that it is explicit, attributable and
+auditable — not that it is cryptographic.
+
+**An independently signed offline key registry is not adopted.** If branch
+protection cannot be enforced at all, the reviewed table cannot carry the
+anchor, and the architecture that would replace it is a key registry signed
+offline by a key whose fingerprint reaches each host out of band. That moves the
+trust root out of the repository entirely, which is a different bootstrap problem
+with its own distribution, rotation and compromise procedures; it is not decided
+here, not implemented here, and must not be improvised from this paragraph. Until
+a separate decision adopts one, the answer to an unprotected repository is
+refusal: no key installation, and therefore no attested release.
+
 ### Key material, review and pinning
 
 Two artifacts carry key material, and only one of them is a source of trust.
@@ -308,6 +384,30 @@ excluded, and that is now intentional rather than incidental: a release must not
 carry its own trust state, so key definitions inside the tree would be exactly
 the circular input this design forbids. The exclusion cannot weaken a verdict,
 because the runtime never reads the table to decide anything.
+
+**How the installer obtains the table.** Only from a root-owned snapshot outside
+the release tree (for example `/etc/deskflow/reviewed-keys/`), placed there by the
+same privileged procedure from one reviewed commit. The installer never reads a
+Git working tree, a branch or tag that can move, the release tree, the candidate
+policy, the manifest, or a path taken from an environment variable, and it
+accepts no caller-supplied replacement in place of the pinned content. Two values
+identify the input, and the operator supplies both:
+
+- The **full 40-hex commit SHA** of the reviewed commit the snapshot was taken
+  from, recorded as the provenance label. The installer cannot verify a commit
+  SHA offline and does not claim to: with unsigned commits this value is a
+  record, not evidence, and it means nothing without the branch-protection
+  prerequisite above.
+- The **SHA-256 of each table file's exact bytes**, which the installer
+  recomputes from the snapshot before validating any entry and refuses as
+  `review_table_digest_mismatch` when it differs. A table that does not match its
+  recorded digest is not the reviewed table, whatever its path.
+
+Both values, the branch-protection result and the outcome go into the
+administrative record, so a later reviewer can tell which table authorized which
+policy generation. A table update is therefore a new pinned digest and a new
+installation; it is never a silent substitution of content behind an unchanged
+path.
 
 **The Trust Policy Key Set** is the runtime source of key material. Every policy
 entry carries `kid`, `purpose`, the same 32-byte public key, its state and the
@@ -333,7 +433,8 @@ signature from that document alone.
   host's trust policy before the first release it signs, announce the effective
   release, keep the old key trusted while installed releases still depend on it,
   then revoke it in the policy (and mark it revoked in the table) once nothing
-  depends on it.
+  depends on it. A retired `kid` is never reinstated; returning a key to service
+  means a new `kid` and a new key pair — see "Revoked keys are permanent".
 
 ### Verification behaviour (fail closed)
 
@@ -364,8 +465,14 @@ signature from that document alone.
 
 Installer-time refusals are separate from these runtime checks and happen before
 any active state changes: a candidate entry absent from the reviewed key table is
-`policy_key_not_pinned`, and one the table marks `revoked_at` is
-`key_revoked_in_review`.
+`policy_key_not_pinned`; one the table marks `revoked_at` is
+`key_revoked_in_review`; one whose public key or purpose differs from the table's
+definition for that `kid` is `policy_key_definition_mismatch`; one reinstating a
+key an accepted policy revoked is
+`key_revoked_in_policy`; one removing such a tombstone is
+`revoked_key_tombstone_removed`; and a table whose bytes do not match the pinned
+digest is `review_table_digest_mismatch`, with an unrecorded branch-protection
+result refused first as `review_anchor_unverified`.
 
 No code path in the application accepts, loads, decrypts or derives a private
 key. Verification needs public keys only, and the release tree contains none of
@@ -387,7 +494,7 @@ local, privileged, release-independent operation.
 
 | Layer | Content | Location | Written by | Read at verification |
 |---|---|---|---|---|
-| 1. Key definitions | Which `kid` exists, its purpose, its public key, its lifecycle intent | Repository, reviewed commit (`docs/security/trust/…`) | Maintainers through normal review | Never, at runtime; validated by the installer only |
+| 1. Key definitions | Which `kid` exists, its purpose, its public key, its lifecycle intent | Repository, reviewed commit (`docs/security/trust/…`) | Maintainers through pull requests merged under the branch-protection prerequisite | Never, at runtime; validated by the installer only |
 | 2. Runtime trust policy | Which `kid`/purpose/public-key entries are trusted **now**, and which are revoked | Host, outside the release tree (for example `/etc/deskflow/trust-policy.json`) | Trusted system administrator / root, through the privileged installer | On every verification |
 | 3. Build manifest signature verification | Whether this manifest was signed by a currently trusted build key | In-process | — | Startup and evidence generation |
 | 4. Approval signature verification | Whether this approval was signed by a currently trusted approval key, over this evidence and this artifact | In-process | — | Evidence generation |
@@ -431,9 +538,9 @@ modify the trust policy or its high-water mark.
 | Outside the request path | Not part of Django request handling, not reachable from a public endpoint, not an application hook |
 | Never automatic | Never executed by ordinary application startup, and never used to make startup succeed |
 | Not app-writable | Not executable with write privileges by the service account; no management command that account can run may install trust state |
-| Validates first | The complete candidate policy is validated before any active state changes: canonical serialization, strict schema, `policy_version`, recomputed `policy_digest`, review reconciliation, key purposes, revocation consistency |
+| Validates first | The reviewed table's pinned digest, and the branch-protection result wherever the candidate grants new trust, then the complete candidate policy, before any active state changes: canonical serialization including `kid` order, strict schema, `policy_version`, recomputed `policy_digest`, review reconciliation, key purposes, revocation consistency |
 | Installs atomically | Takes the exclusive installation lock and follows the two-file protocol below |
-| Records | Previous and new version and digest, operator identity, timestamp and outcome, in a host-side administrative record outside the release tree — never in the release tree or the application database |
+| Records | Previous and new version and digest, operator identity, timestamp, outcome, the reviewed table's commit SHA and per-file digests, and the branch-protection result it required, in a host-side administrative record outside the release tree — never in the release tree or the application database |
 | Refuses races | A conflicting or concurrent update is refused, never merged or overwritten |
 | Never guesses | A corrupted, missing or unexplained inconsistent policy or mark is reported, not reconstructed. The one provable interrupted mark-first transition is completed under the continuation rules, and nothing else is |
 
@@ -464,6 +571,14 @@ key, a state (`trusted` / `revoked`) and optional `revoked_at` and
 
 - **Purpose-aware.** A key is trusted for exactly the purpose its entry names;
   the same public key cannot serve both purposes by entry reuse.
+- **Deterministic key order.** The `keys` array is sorted byte-wise by `kid`, and
+  a `kid` appears at most once in the document. The order carries no meaning, so
+  fixing it costs nothing and leaves exactly one canonical form for a given key
+  set. A document whose entries are in another order is refused as
+  `trust_policy_keys_unordered`, and a repeated `kid` as
+  `trust_policy_duplicate_kid`. Both are refusals, not normalizations: rewriting
+  a candidate into canonical order would install content the operator did not
+  validate, and would let two different inputs share one digest.
 - **Revocation without a release.** Revoking a `kid` is a policy edit plus a
   verified restart of the workers; no code, manifest or key changes. A running
   worker keeps the policy it accepted at startup, so the drain and restart in
@@ -541,34 +656,81 @@ Four roles stay distinct, and none of them can substitute for another:
 | Trust policy and mark (root-owned host state) | Decide which keys are trusted now and how new a policy must be | Define a key nobody reviewed, or be written by the application |
 | Runtime verifier | Read that state, check signatures, hash the tree, refuse | Write trust state, accept an unrecorded policy, repair anything |
 
-Effective trust for a `kid` and purpose is therefore:
+Effective trust at runtime is decided from root-owned state alone:
 
 ```text
 trusted(kid, purpose) =
-    defined_in_reviewed_table(kid, purpose)   # enforced at installation
-    AND installed_in_accepted_policy(kid, purpose)
+    installed_in_accepted_policy(kid, purpose)
     AND policy_state(kid) == trusted
-    AND reviewed_revoked_at(kid) is null
 ```
 
-The first term is checked once, under privilege, when the policy is installed;
-the remaining terms are checked on every verification from root-owned state
-alone. The runtime does not re-read the table, so the release it is verifying
-cannot influence which keys it is checked against, and the installer cannot
-install a key review never defined. A missing reviewed table is a refusal, not
-permission: without a definition there is nothing to install.
+Review does not appear in that expression, because the verifier never reads the
+table: repository review is an **installation-time gate**, not a runtime key
+lookup. The gate is an invariant the installer establishes once, under privilege,
+and that every accepted policy then satisfies by construction:
+
+```text
+every accepted policy entry with state == trusted
+    has a reviewed-table definition with the same kid, purpose and public key,
+    and no reviewed revoked_at
+```
+
+That keeps the accepted policy the single runtime authority without making it a
+second source of key material: the policy carries the key bytes, and the
+invariant is what keeps an unreviewed or revoked key from ever appearing there as
+trusted. The runtime does not re-read the table, so the release it is verifying
+cannot influence which keys it is checked against. A missing reviewed table is a
+refusal, not permission.
 
 | Disagreement | Outcome |
 |---|---|
 | Candidate entry absent from the reviewed table | `policy_key_not_pinned` — installer refuses; nothing is written |
 | Candidate installs a table-revoked key as `trusted` | `key_revoked_in_review` — installer refuses |
-| Public key or purpose differs between table and candidate | `key_purpose_mismatch` — installer refuses |
+| Candidate reinstates a key an accepted policy revoked | `key_revoked_in_policy` — installer refuses |
+| Candidate drops an entry an accepted policy recorded as revoked | `revoked_key_tombstone_removed` — installer refuses |
+| Public key or purpose differs from the table's definition for that `kid` | `policy_key_definition_mismatch` — installer refuses |
+| Candidate keeps a revoked key as a `revoked` tombstone, with matching `kid`, purpose and public key | Allowed; it grants no trust |
 | Policy revokes a key the table still lists as active | Installation is allowed: the policy is the stricter source, and the table update follows in review. Refusing would make emergency revocation depend on a merge |
-| Policy schema, version or digest unreadable | `trust_policy_unavailable` — refuse every signature check |
+| Policy schema, version, digest or key order unreadable or non-canonical | `trust_policy_unavailable` — refuse every signature check |
 
 The reviewed table can therefore *define* a key only after review; only the
-host policy can *trust* it; and only the installer can move a definition into
-that policy. No component can silently un-revoke a key.
+host policy can *trust* it; only the installer can move a definition into that
+policy; and only with the repository trust anchor verified. No component can
+silently un-revoke or reinstate a key.
+
+#### Revoked keys are permanent
+
+A key that has been revoked is never reactivated and its `kid` is never reused.
+Three rules make that true, and each closes a different hole:
+
+1. **The reviewed table's revocation is permanent.** `revoked_at` is set in a
+   reviewed commit and never cleared, and the entry is never deleted, so a later
+   attempt to install the key as `trusted` is refused (`key_revoked_in_review`).
+2. **An accepted policy's tombstone is retained.** A candidate may keep a
+   revoked entry as a tombstone — same `kid`, same purpose, same public key,
+   state `revoked` — and it grants nothing, because `trusted()` requires state
+   `trusted`. Once an accepted policy has recorded a `kid` as revoked, the
+   installer refuses a candidate that sets it back to `trusted`
+   (`key_revoked_in_policy`) or that removes the entry
+   (`revoked_key_tombstone_removed`). This covers the interval in which the
+   policy has revoked a key but the reviewed table has not yet been updated:
+   without it, dropping the tombstone and re-adding the key would undo the
+   revocation.
+3. **A `kid` is not reused.** A replacement key is a new `kid` with a new key
+   pair, reviewed and installed like any other; nothing about the revoked entry
+   is copied forward or repointed.
+
+The tombstone's `revoked_at` and the reviewed table's `revoked_at` are separate
+records and need not agree: the policy decides what the runtime accepts, and the
+table decides what may ever be installed.
+
+The order of the two records differs by situation. Routine rotation marks the key
+revoked in the policy and in the table in the same reviewed change. Emergency
+revocation writes the policy first, because it must not wait for a merge: the
+policy tombstone stops new releases immediately, and the table entry follows in a
+reviewed pull request. Policy-first is permitted; table-first is not possible,
+because a table revocation changes nothing at runtime until a policy naming it is
+installed.
 
 ### Trust Policy High-Water Mark (anti-rollback)
 
@@ -655,13 +817,24 @@ validated and committed to.
 
 | Step | Actor | Action |
 |---|---|---|
-| 1 | Installer | Validate the complete candidate policy without touching active state: canonical form, strict schema, version, digest, reconciliation, purposes, revocation consistency |
+| 1 | Installer | Read the candidate bytes once and validate that buffer without touching active state: canonical form, strict schema, version, digest, key order, reconciliation, purposes, revocation consistency. The digest the mark will record is computed from this buffer, not from a later read of the path |
 | 2 | Installer | Acquire the exclusive installation lock; refuse if another installer holds it |
 | 3 | Installer | Read the active policy and mark. Either the active policy equals the mark's `target` in version and digest (consistent: proceed with a candidate whose version is higher), or it equals `previous` exactly while a complete `previous`/`target` pair is recorded (the interrupted transition, handled below), or the state is unexplained: report that and stop |
 | 4 | Installer | Persist the new mark by durable atomic replacement: `previous` = the accepted pair read at step 3, `target` = the candidate's version and digest, both in one document |
-| 5 | Installer | Install the exact candidate bytes the mark now records as `target`, by the same durable replacement |
+| 5 | Installer | Install the buffered candidate bytes validated at step 1 — the same bytes whose digest the mark now records as `target` — by the same durable replacement |
 | 6 | Installer | Re-read both files, re-validate them, and confirm they still describe the pair the mark records |
 | 7 | Installer | Record the outcome, then release the lock |
+
+**One buffer, from validation to persistence.** The candidate is read once, and
+everything downstream uses those bytes: the digest written into the mark, the
+validation verdict and the file that lands on disk. An installer that reopened
+the candidate path to copy it would accept a file changed after validation, so a
+second read is either avoided or immediately re-hashed and refused as
+`policy_candidate_changed` when its digest differs from the validated one. Step 6
+then re-reads the stored file and confirms it still equals the pair the mark
+records, which checks the result rather than substituting for one set of bytes.
+The mark's `target` digest and the installed file's recomputed digest are
+therefore the same value by construction, not by a later comparison.
 
 | Interruption | State on disk | Runtime outcome |
 |---|---|---|
@@ -922,7 +1095,7 @@ split into two phases, and no step may be reordered across the boundary.
 |---|---|---|---|
 | 1 | Take the shared installation lock, so the two host files come from one consistent state; refuse as `trust_policy_busy` if it cannot be taken | Installer's lock protocol | Verifier, read-only |
 | 2 | Read the policy and the mark from their fixed paths; refuse a symlink, a parent directory or file writable by the service user, or a wrong owner or mode, before parsing either | Root-owned host state | Verifier |
-| 3 | Validate canonical form and strict schema, then recompute `policy_digest` from the stored bytes; refuse `trust_policy_digest_invalid` if the embedded field disagrees | Recomputation from the bytes | Verifier |
+| 3 | Validate canonical form and strict schema, including `kid` order and uniqueness, then recompute `policy_digest` from the stored bytes; refuse `trust_policy_digest_invalid` if the embedded field disagrees | Recomputation from the bytes | Verifier |
 | 4 | Compare the **recomputed** version and digest with the mark: equal to `target` accepts; equal to `previous` is `policy_installation_incomplete`; any other lower version is `policy_rollback_detected`; a higher version is `policy_installation_incomplete`; the same version with a different digest is `policy_digest_mismatch_at_version` | Root-owned mark | Verifier |
 | 5 | Build the accepted key set from the policy entries: `kid`, purpose, public key, state | Root-owned policy | Verifier |
 
@@ -1008,7 +1181,9 @@ When a signing key is compromised or suspected:
    state `revoked`, `revoked_at`, and `superseded_by` once a replacement exists.
    The privileged installer validates canonical form, schema, recomputed digest,
    review reconciliation and revocation consistency. A prepared document is not
-   an installed one, and the running workers keep the policy they hold.
+   an installed one, and the running workers keep the policy they hold. This is
+   the one case where the policy record precedes the reviewed table: the policy
+   tombstone is what refuses reinstatement until the table entry lands.
 3. **Install it through the mark-first protocol.** The installer records the new
    pair as the mark's `target` in one atomic replacement, then installs the exact
    policy bytes the mark names, under the exclusive lock, and re-reads both.
@@ -1036,7 +1211,12 @@ When a signing key is compromised or suspected:
    Evidence produced under the revoked key is not attested; recollect it under
    the new build rather than editing it, and treat any approval bound to it as
    void.
-10. **Record the incident**: affected `kid` and purpose, new `policy_version` and
+10. **Record the permanent revocation in the reviewed key table** in a reviewed
+    pull request: `revoked_at`, and `superseded_by` once a replacement exists.
+    Until it merges, the retained policy tombstone is what refuses
+    reinstatement; after it merges, the installer refuses it as well. Neither
+    record alone completes the revocation, and neither is optional.
+11. **Record the incident**: affected `kid` and purpose, new `policy_version` and
     `policy_digest`, the mark before and after, affected `release_id` and
     `artifact_digest` values, per-host worker restart results, evidence
     invalidated, and the reviewing operator.
@@ -1508,7 +1688,7 @@ the constant and the refusal of any other source remain exactly as they are.
 |---|---|---|---|
 | 1 | Forged manifest (fabricated tree, no key) | Detected: signature does not verify | None beyond key compromise |
 | 2 | Invalid or malformed signature | Detected: reject on decode, length, `alg`, cryptography failure | None |
-| 3 | Untrusted signer (`kid` absent from the accepted policy, wrong purpose, or never reviewed) | Detected: `unknown_signing_key` and `key_purpose_mismatch` at runtime; `policy_key_not_pinned` and `key_revoked_in_review` refuse the installation that would have trusted the key | None |
+| 3 | Untrusted signer (`kid` absent from the accepted policy, wrong purpose, or never reviewed) | Detected: `unknown_signing_key` and `key_purpose_mismatch` at runtime; `policy_key_not_pinned`, `key_revoked_in_review` and `key_revoked_in_policy` refuse the installation that would have trusted the key | None |
 | 4 | Revoked signer | Detected from the host trust policy once the workers reload it: `revoked_signing_key`, including for releases signed before revocation, without deploying a new release | Requires an operator to perform the revocation and restart the workers |
 | 5 | Modified application file | Detected: digest mismatch, path named | Only if the change happens after verification (see 17) |
 | 6 | Added import-shadowing file inside the tree | Detected: `unlisted_file` | Shadowing outside the root (site-packages, `.pth`) is recorded, not attested |
@@ -1524,7 +1704,7 @@ the constant and the refusal of any other source remain exactly as they are.
 | 16 | Writable release directory | Detected as a verification failure and refused; ownership is an install requirement | A privileged actor can still change the tree between checks |
 | 17 | TOCTOU between verification and execution | Partially mitigated: read-only tree, early verification, re-verification at evidence time | The race is narrowed, not eliminated |
 | 18 | Clock skew | Mitigated: signatures carry no validity window, so skew cannot expire a release; `created_at` and `reviewed_at` are advisory ordering data | Ordering and "newer than" claims are not cryptographically enforced |
-| 19 | Repository pin tampering (adding an attacker key) | Detected in review of a small, ordinary diff. The key stays inert: a host policy can only trust it if a privileged installation validates it against that reviewed table | A merged malicious pin **and** a root policy installation defeat the anchor; two independent privileged actions are needed |
+| 19 | Repository pin tampering (adding an attacker key) | Detected only where branch protection makes the diff reviewable: a pull request, a required `django` check and an independent approval. The pin stays inert until a privileged installation validates it against that table and records it in the host policy | On today's unprotected `master` this control does not exist: a direct push can add a pin, and an installation that trusts the unverified table would then trust an attacker key (see "Repository trust anchor and branch protection") |
 | 20 | Stale trust policy on an old release | Mitigated by design: revocation is a host-policy edit plus a verified restart, so an old release stops trusting a revoked key once the policy changes and its workers reload it | A host whose operator never revokes, or never restarts, keeps trusting the key |
 | 21 | Policy file replaced by the application service user | Detected: ownership and mode are enforced and a writable policy is refused | Root-level replacement is host compromise (14) |
 | 22 | Approval document naming its own signing key | Refused: the key must be reviewed, installed in the policy and of purpose `release-approval`; a document cannot add one | A malicious policy edit can, but that is a root action (21) |
@@ -1537,6 +1717,7 @@ the constant and the refusal of any other source remain exactly as they are.
 | 29 | The application service account writes the policy or the mark | Refused by filesystem ownership and mode before parsing, and by the absence of any write path in the application | Root-equivalent access is host compromise (14) |
 | 30 | Interrupted installation treated as complete | Refused: mark-first ordering makes every partial state either consistent or refused, and the installer re-reads before releasing the lock | An operator who lowers the mark by hand is performing an unauthorized recovery (24–27) |
 | 31 | Arbitrary older policy presented as the "previous" policy | Refused: continuation requires an exact digest match to the mark's `previous`, installs only the mark's `target`, and the runtime refuses `previous` regardless | Requires writing the root-owned mark, which is root (14) |
+| 32 | Key installed from an unprotected or unreviewed table | Refused: the installer requires a recorded branch-protection result and a pinned table digest before any entry becomes `trusted`, and refuses as `review_anchor_unverified` or `review_table_digest_mismatch` otherwise. Revocation-only candidates remain installable | The check is procedural: the installer cannot query GitHub, and the repository does not meet the prerequisite today, so no new key can become trusted |
 
 Two further points are stated rather than defended:
 
@@ -1544,9 +1725,10 @@ Two further points are stated rather than defended:
   works identically against a private repository, except that a private one would
   make the reviewed key definitions less scrutinised.
 - Without Git commit signing, the source-commit identity rests on branch
-  protection and review. An attacker who can push to the released branch can
-  cause a release to be built and signed from code nobody reviewed — the
-  signature would be genuine.
+  protection and review — a prerequisite this repository does not meet today.
+  Until it does, no new key can become trusted, and an attacker who can push to
+  the released branch could cause a release to be built and signed from code
+  nobody reviewed, with a genuine signature.
 
 ## Key management
 
@@ -1571,7 +1753,8 @@ Two further points are stated rather than defended:
 
 - Key **definitions** live in the repository as reviewed content: `kid`, purpose,
   key, dates and lifecycle state. Because the repository is public they are
-  public by design; review is a gate, not a source of trust.
+  public by design; review is a gate, not a source of trust, and the gate exists
+  only while branch protection makes those revisions arrive by review.
 - Which key is **currently trusted**, and which public key the runtime uses, is
   decided by the host trust policy outside the release tree, owned by root. The
   policy carries the public key bytes, so no release file is consulted for key
@@ -1597,12 +1780,12 @@ Two further points are stated rather than defended:
 - **Build key compromised or suspected:** follow "Emergency key revocation for
   running workers": revoke the `kid` through the privileged installer on each
   host (no new release needed), which records the new pair in the mark first and
-  then installs the matching policy, record the intent in the reviewed key table
-  in a reviewed commit, drain
-  and restart every application worker, treat every release signed in the
-  suspicion window as unattested, and re-verify installed trees against a freshly
-  signed manifest produced from a reviewed source commit on a clean signer. Do
-  not re-sign from an unverified tree.
+  then installs the matching policy, record the permanent revocation in the
+  reviewed key table in a reviewed commit (the policy tombstone covers the
+  interval before that merge), drain and restart every application worker, treat
+  every release signed in the suspicion window as unattested, and re-verify
+  installed trees against a freshly signed manifest produced from a reviewed
+  source commit on a clean signer. Do not re-sign from an unverified tree.
 - **Approval key compromised or suspected:** revoke it through the privileged
   installer, which records the new pair in the mark first and then installs the
   matching policy, treat approvals issued in the window as
@@ -1661,8 +1844,8 @@ it.
   drain and restart are one procedure with one set of recorded results.
 - No new infrastructure: no registry, no image build, no hosted service, no
   network path in the signing step.
-- The trust anchor is reviewable: key definitions in a public repository, a
-  root-owned policy that alone decides trust, and verification code anyone can
+- The trust anchor is reviewable while it is enforced: reviewed key definitions,
+  a root-owned policy that alone decides trust, and verification code anyone can
   read.
 - Two independent gates — build attestation and release-owner approval — so a
   compromised approval cannot launder an unattested build, and a verified build
@@ -1691,9 +1874,12 @@ it.
 
 ### Trust assumptions
 
-- The reviewed key table and the host trust policy together are the anchor: a
-  merge to the released branch can *define* a key, and only a root installation
-  that validates the candidate against that table can *trust* it and supply its
+- The reviewed key table and the host trust policy together are the anchor, and
+  the table is an anchor only because branch protection makes its revisions
+  reviewable — a prerequisite this repository does not meet today. A pull
+  request merged under that protection can *define* a key; only an installation
+  that
+  validates the candidate against the pinned table can *trust* it and supply its
   public key. Both are privileged actions.
 - The host trust policy is correct and current; an operator who never revokes a
   compromised key leaves it trusted.
@@ -1705,8 +1891,9 @@ it.
 - The Production host's root account and OS are trusted; they are explicitly out
   of scope.
 - The service user cannot write the release tree.
-- Source commits are trusted because of branch protection and review, not because
-  they are signed.
+- Source commits are trusted only if branch protection with review and a
+  required `django` check is actually enforced on `master`. It is required above
+  and not enabled today, and unsigned commits add no evidence of their own.
 
 ### Residual risks
 
@@ -1729,6 +1916,13 @@ it.
   trust state that existed before the revocation.
 - In-memory code integrity is not attested. A process whose disk tree verified
   can still be running mutated or shadowed code.
+- The repository trust anchor is procedural and currently unmet: `master` is
+  unprotected, so no new key can become trusted and no attested release can
+  exist. Enabling it later still depends on GitHub settings a privileged actor
+  can change, and on an operator recording them truthfully.
+- Revocation is permanent through two records, a retained policy tombstone and a
+  reviewed table entry, and a root actor can edit either. The installer refuses
+  every candidate that tries, but direct root editing is host compromise (14).
 
 ### Explicit statement
 
@@ -1772,6 +1966,11 @@ test or workflow. In particular:
 - `apps/access/approval.py` still returns `None` from `approval_trust_source()`;
   there is no approval key and no trust source.
 - No key, manifest, signature or verifier exists.
+- The repository trust anchor is not in place operationally: the GitHub `master`
+  branch is unprotected, no `django` check is required, and the latest commit is
+  unsigned. The installer's branch-protection check and pinned table digest are
+  requirements, this configuration satisfies neither, so no key can become
+  trusted; revocation-only candidates would still be installable.
 - No reviewed key table, host trust policy, policy document schema, policy
   digest implementation, policy parser or policy path exists; that architecture
   is a requirement on the host, not a description of it. There is likewise no
@@ -1789,6 +1988,13 @@ test or workflow. In particular:
 
 Implementation is a staged, separately reviewed effort; each stage fails closed
 until the next exists. This ADR approves the architecture, not the work.
+
+**Stage 0 is not code and is not optional.** Before any stage below can produce a
+usable key, `master` must carry the branch protection described in "Repository
+trust anchor and branch protection", and an operator must be able to record that
+result together with a pinned reviewed-table commit and digest. Until then no key
+can become trusted, so the later stages have nothing to install as trust; a
+revocation-only candidate remains installable throughout.
 
 1. **Manifest schema and generator** — deterministic, scope-enumerating, with
    tests for ordering, exclusions, unlisted and missing files, and identical
@@ -1813,8 +2019,13 @@ until the next exists. This ADR approves the architecture, not the work.
    pair and writing nothing; a normal installation following a continuation; an
    abandonment to an equal or lower version refused; a crash during abandonment
    recovered by the ordinary continuation; an abandoned generation never
-   installed; a crash at every persistence boundary; concurrent installers; and
-   refusal to run as the service account.
+   installed; a crash at every persistence boundary; concurrent installers; an
+   unverified branch-protection result refusing a new `trusted` entry while a
+   revocation-only candidate is still accepted; a table digest mismatch refused;
+   `keys` in a non-canonical order or with a duplicate `kid` refused; a candidate
+   reinstating a policy-revoked key refused; a candidate dropping a revoked
+   tombstone refused; the candidate changed between validation and persistence
+   refused; and refusal to run as the service account.
 4. **Read-only policy loader and runtime verifier** — no write call path at all;
    shared-lock participation without write access; refusal as
    `trust_policy_busy` during an installation and on any incomplete pair;

@@ -431,7 +431,11 @@ problem `release-owner approval cannot be verified: this project has no configur
 trust source for release-owner identity`, and `rollout_ready` stays false. This is
 deliberate: an approval entered by the same operator who produced the evidence is
 not an authorized release approval. Resolving it is a project decision about the
-trust anchor, not a flag.
+trust anchor, not a flag. The build-side anchor in ADR-0007 has its own
+prerequisite: reviewed key definitions are usable only behind a protected
+`master` (pull-request merges, an independent approval, a required `django`
+check), and that protection is not enabled, so no new key could become trusted
+and the unattested-build blocker stands.
 
 ## 7. Reviewer responsibilities
 
