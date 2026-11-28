@@ -19,7 +19,7 @@ from apps.accounts import throttling
 from apps.accounts.middleware import SESSION_STARTED_AT_KEY
 from apps.accounts.models import ThrottleCounter
 
-from .factories import make_org, make_user
+from .factories import PASSWORD, make_org, make_user
 
 
 class ResendAdmissionTests(TestCase):
@@ -91,6 +91,68 @@ class ConcurrentResendTests(TransactionTestCase):
                 "burst@example.com",
             )
         )
+
+
+class ConcurrentLoginTests(TransactionTestCase):
+    """SV-08: concurrent failures are all counted and latch the lockout."""
+
+    @override_settings(
+        LOGIN_MAX_FAILURES=5,
+        LOGIN_IP_MAX_FAILURES=99,
+        LOGIN_FAILURE_WINDOW=900,
+        LOGIN_LOCKOUT_DURATION=900,
+    )
+    def test_concurrent_failures_are_counted_without_exceeding_the_limit(self):
+        make_user("probe@example.com")
+        ip = "198.51.100.21"
+        barrier = threading.Barrier(8)
+
+        def attempt(_index: int) -> None:
+            request = RequestFactory().post("/accounts/login/", REMOTE_ADDR=ip)
+            try:
+                barrier.wait(timeout=20)
+                throttling.record_login_failure(request, "probe@example.com")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(attempt, range(8)))
+
+        # `record_attempt()` starts with an unlocked `select_for_update()`, so
+        # first-time callers race on an INSERT that `unique_throttle_counter`
+        # rejects. Every loser must recover inside its savepoint and still
+        # count its own failure.
+        counters = {
+            (counter.scope, counter.identifier): counter
+            for counter in ThrottleCounter.objects.all()
+        }
+        pair_identifier = f"probe@example.com|{ip}"
+        self.assertEqual(
+            set(counters),
+            {("login_pair", pair_identifier), ("login_ip", ip)},
+            counters,
+        )
+        pair = counters[("login_pair", pair_identifier)]
+        ip_counter = counters[("login_ip", ip)]
+
+        # The pair cap is exact: the fifth failure latches the lockout and the
+        # three late probes neither increment past it nor extend it.
+        self.assertEqual(pair.failures, 5)
+        self.assertIsNotNone(pair.locked_until)
+
+        # The IP scope cannot lock out here, so all eight attempts must count;
+        # a lost increment from the insert race shows up as a shortfall.
+        self.assertEqual(ip_counter.failures, 8)
+        self.assertIsNone(ip_counter.locked_until)
+
+        # And that latched lockout is what the next attempt actually sees.
+        response = self.client.post(
+            reverse("accounts:login"),
+            {"username": "probe@example.com", "password": PASSWORD},
+            REMOTE_ADDR=ip,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("_auth_user_id", self.client.session)
 
 
 class ThrottleRetentionTests(TestCase):
