@@ -63,6 +63,35 @@ class ConcurrentResendTests(TransactionTestCase):
 
         self.assertEqual(sum(results), 2, results)
 
+        # The losing inserts hit `unique_throttle_counter`; `get_or_create`
+        # absorbs that inside a savepoint. A pass above only shows the
+        # exception did not escape, so also assert what the recovery left: one
+        # row per logical counter, both admitted increments recorded, and a
+        # connection still usable for the follow-up call.
+        counters = {
+            (counter.scope, counter.identifier): counter
+            for counter in ThrottleCounter.objects.all()
+        }
+        self.assertEqual(
+            set(counters),
+            {
+                ("verify_resend_email", "burst@example.com"),
+                ("verify_resend_ip", "198.51.100.11"),
+            },
+        )
+        for counter in counters.values():
+            self.assertEqual(counter.failures, 2)
+            self.assertIsNotNone(counter.locked_until)
+
+        self.assertFalse(
+            throttling.verification_resend_allowed(
+                RequestFactory().post(
+                    "/accounts/verify/resend/", REMOTE_ADDR="198.51.100.11"
+                ),
+                "burst@example.com",
+            )
+        )
+
 
 class ThrottleRetentionTests(TestCase):
     """SV-05: expired counters are removable without touching live ones."""
