@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  django:
+  DeskFlow CI:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
