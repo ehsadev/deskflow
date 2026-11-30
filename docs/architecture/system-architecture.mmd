@@ -1,0 +1,171 @@
+%% DeskFlow — Complete System Architecture (A)
+%% Based on code inspection of apps/, config/, and database schema.
+%% Verified against: models.py, views.py, urls.py, services/ across all apps.
+
+flowchart TD
+    %% Infrastructure
+    subgraph Infrastructure
+        PG[PostgreSQL 17<br/>(host:5433)]
+        WQ[Workerd / Uvicorn]
+        DR[Nginx / Reverse Proxy]
+    end
+
+    %% User-facing entry point
+    UI[Public Landing Page<br/>http://127.0.0.1:8000/]
+
+    %% Authentication domain
+    subgraph Auth["Authentication & Identity"]
+        AUTH[Custom User Model<br/>apps/accounts/models.py<br/>UUIDv7, email normalization]
+        MANAGER[UserManager<br/>normalize_email, throttle counters]
+        THROTTLE[Login Throttle Counter<br/>unique_throttle_constraint]
+        VERIFY[Email Verification<br/>gates org creation & membership]
+    end
+
+    %% Organization domain
+    subgraph Org["Organization Tenancy"]
+        ORG[Organization<br/>apps/organizations/models.py<br/>UUIDv7, slug, active flag]
+        MEMBERSHIP[Membership<br/>apps/organizations/models.py<br/>role, membership_type, legacy_role]
+        INVITATION[Invitation<br/>apps/organizations/models.py<br/>token, expires_at, accept()]
+        ROLE[access.Role<br/>organization-scoped, templates, dual-write]
+    end
+
+    %% Team domain
+    subgraph Team["Team Scoping"]
+        TEAM[Team<br/>apps/teams/models.py<br/>UUIDv7, organization, name, membership]
+        TEAM_MEMBERSHIP[TeamMembership<br/>apps/teams/models.py<br/>role, legacy_role, clean()]
+    end
+
+    %% Project domain
+    subgraph Project["Project Layer"]
+        PROJECT[Project<br/>apps/projects/models.py<br/>UUIDv7, organization, team, status, members M2M]
+        PROJECT_TEAM[ProjectTeam<br/>apps/projects/models.py<br/>project + team join (Phase 6)]
+        PROJECT_MEMBERSHIP[ProjectMembership<br/>apps/projects/models.py<br/>role, legacy_role, clean()]
+    end
+
+    %% Task domain
+    subgraph Task["Task Layer"]
+        TASK[Task<br/>apps/tasks/models.py<br/>UUIDv7, organization, project, team, assignee, status, priority, visibility]
+        TASK_TRANS[Task Transition<br/>apps/tasks/services/ create_task, change_task_status, assign_task, update_task]
+    end
+
+    %% Ticket domain
+    subgraph Ticket["Ticket Layer"]
+        TICKET[Ticket<br/>apps/tickets/models.py<br/>UUIDv7, organization, number (seq per org), subject, assignee, status, priority, category]
+        TICKET_TRANS[Ticket Transition<br/>apps/tickets/services/ create_ticket, change_ticket_status, update_ticket]
+    end
+
+    %% Activity domain
+    subgraph Activity["Audit & Activity"]
+        ACTIVITY[Activity<br/>apps/activity/models.py<br/>ledger, comments]
+        COMMENT[Comment<br/>add_comment service, TaskViewSet.comments]
+    end
+
+    %% Notification domain
+    subgraph Notification["Notification System"]
+        NOTIF[Notification<br/>apps/notifications/models.py<br/>event_type, title, body, recipient, task/ticket ref, audience]
+        DELIVERY[NotificationDelivery<br/>apps/notifications/models.py<br/>channel, status, attempts, next_attempt_at, schedule_retry()]
+        PREF[NotificationPreference<br/>apps/notifications/models.py<br/>user + channel + event_type + is_enabled]
+        PUSH[PushSubscription<br/>apps/notifications/models.py<br/>endpoint, p256dh, auth]
+        TELINK[TelegramLink<br/>apps/notifications/models.py<br/>chat_id, is_verified]
+        WALINK[WhatsAppLink<br/>apps/notifications/models.py<br/>phone_number, is_verified]
+    end
+
+    %% API domain
+    subgraph API["REST API /api/v1/"]
+        API_GATE[Organization-scoped Gate<br/>IsOrganizationMember, HasPermission]
+        ORG_VS[OrganizationViewSet<br/>list, retrieve]
+        MEMB_VS[MembershipViewSet<br/>list, create/manage]
+        TEAM_VS[TeamViewSet<br/>list, create, update, destroy]
+        PROJ_VS[ProjectViewSet<br/>list, create, update, destroy, members]
+        TASK_VS[TaskViewSet<br/>list, create, retrieve, update, assign, transition, comments]
+        TICKET_VS[TicketViewSet<br/>list, create, retrieve, update, transition]
+        NOTIF_VS[NotificationViewSet<br/>list, retrieve, mark_read]
+    end
+
+    %% Data flows
+    UI -->|HTTP request| API_GATE
+    API_GATE -->|resolves org| ORG_VS
+    API_GATE -->|resolves org| MEMB_VS
+    API_GATE -->|resolves org| TEAM_VS
+    API_GATE -->|resolves org| PROJ_VS
+    API_GATE -->|resolves org| TASK_VS
+    API_GATE -->|resolves org| TICKET_VS
+    API_GATE -->|resolves org| NOTIF_VS
+
+    %% Auth flow
+    API_GATE -->|session auth| MANAGER
+    MANAGER -->|create_user| AUTH
+    AUTH -->|email normalize| VERIFY
+    VERIFY -->|gates| ORG
+    ORG -->|requires verified| INVITATION
+    INVITATION -->|accept->MEMBERSHIP| MEMBERSHIP
+
+    %% Organization lifecycle
+    ORG -->|create| MEMBERSHIP
+    MEMBERSHIP -->|role assignment| ROLE
+    MEMBERSHIP -->|internal| TEAM
+    MEMBERSHIP -->|external| (no role)
+
+    %% Team <-> Project flow
+    TEAM -->|projects| PROJECT
+    PROJECT -->|team_links| PROJECT_TEAM
+    PROJECT -->|memberships| PROJECT_MEMBERSHIP
+    PROJECT_TEAM -->|enables| TASK team assignment
+    PROJECT_MEMBERSHIP -->|role grants| TASK assignee access
+
+    %% Task lifecycle
+    TASK -->|status transition| TASK_TRANS
+    TASK -->|assign assignee| TASK_TRANS
+    TASK -->|comment| COMMENT
+    TASK -->|notifications| NOTIF
+
+    %% Ticket lifecycle
+    TICKET -->|create| TICKET_TRANS
+    TICKET -->|status change| TICKET_TRANS
+    TICKET -->|category| TicketCategory
+    TICKET -->|notifications| NOTIF
+
+    %% Activity flow
+    ACTIVITY <--|comments| TASK
+    ACTIVITY <--|comments| TICKET
+
+    %% Notification creation flow
+    TASK_TRANS -->|triggers| NOTIF
+    TICKET_TRANS -->|triggers| NOTIF
+    MEMBERSHIP -->|triggers| NOTIF
+    NOTIF -->|writes| DELIVERY
+    DELIVERY -->|retry via| management command<br/>dispatch_notifications
+    DELIVERY -->|external| CHANNELS[External Channels<br/>SMTP, Web Push, Telegram, WhatsApp]
+    CHANNELS -->|provider response| DELIVERY
+    DELIVERY -->|updates status| PREF
+
+    %% API request flows
+    ORG_VS -->|GET/POST| ORG
+    TEAM_VS -->|GET/POST/DELETE| TEAM
+    PROJ_VS -->|GET/POST/DELETE| PROJECT
+    TASK_VS -->|GET/POST/PATCH| TASK
+    TICKET_VS -->|GET/POST/PATCH| TICKET
+    NOTIF_VS -->|GET| NOTIFICATION
+
+    %% Database layer
+    PG -->| stores all tables | ORG
+    PG -->| stores all tables | MEMBERSHIP
+    PG -->| stores all tables | TEAM
+    PG -->| stores all tables | PROJECT
+    PG -->| stores all tables | TASK
+    PG -->| stores all tables | TICKET
+    PG -->| stores all tables | NOTIFICATION
+    PG -->| stores all tables | DELIVERY
+    PG -->| stores all tables | PREF
+    PG -->| stores all tables | PUSH / TELINK / WALINK
+
+    %% Style directives
+    classDef infra fill:#f9f9f9,stroke:#333,stroke-width:2px;
+    classDef domain fill:#e8f5ff,stroke:#0066cc,stroke-width:2px;
+    classDef api fill:#ffe0b2,stroke:#cc6600,stroke-width:2px;
+    classDef storage fill:#e0e0e0,stroke:#666,stroke-width:1px,stroke-dasharray: 5 5;
+
+    class PG,WQ,DR infra;
+    class AUTH,ORG,TEAM,PROJECT,TASK,TICKET,ACTIVITY,Notification,Delivery,PREF,PUSH,TELINK,WALINK domain;
+    class API_GATE,API_VS api;
+    class PG storage;

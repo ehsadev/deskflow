@@ -1,0 +1,74 @@
+%% DeskFlow — Organization and Membership Lifecycle (D)
+%% Based on: apps/organizations/models.py (Organization, Membership, Invitation, MembershipType, MembershipTransition)
+%% Verified against: invitation accept(), membership clean(), role assignment, dual-write, Phase 6.
+
+flowchart TD
+    %% Organization lifecycle
+    OrgCreate[Create Organization] -->|creator auto-becomes owner| OrgExist[Organization Exists]
+    OrgExist -->|is_active=True| OrgOperations[Organization Operations]
+    OrgOperations -->|inactive| OrgInactive[Organization Inactive<br/>no new members]
+
+    %% Membership types
+    subgraph MembershipTypes["Membership Types"]
+        dir[Internal Membership<br/>membership_type=internal]
+        ext[External Membership<br/>membership_type=external]
+    end
+
+    dir -->|requires role| dirNeedsRole[Needs organization_role]
+    ext -->|no role| extNoRole[No organization_role allowed]
+
+    %% Membership creation
+    OrgOperations -->|invite by email| Invitation[Create Invitation<br/>apps/organizations/models.py<br/>token, role, expires_at, invited_by]
+    Invitation -->|sent to email| Recipient[Recipient Receives Invite]
+
+    %% Invitation acceptance
+    Recipient -->|accept()| MembershipCreate
+    MembershipCreate -->|email match + is_email_verified| ActiveMembership[Active Membership]
+    ActiveMembership -->|membership_type=internal + role assigned| HasRole[Has Organization Role]
+    ActiveMembership -->|membership_type=external| NoRole[No Role (read-only access)]
+
+    %% Role assignment
+    HasRole -->|organization_role FK| Role[access.Role<br/>organization-scoped, templates, dual-write]
+    Role -->|legacy_role projection| LegacyRole[legacy_role column<br/>clean() projection]
+
+    %% Dual write (Phase 6)
+    subgraph DualWrite["Phase 6: Dual Write"]
+        dir -->|ACCESS_ROLE_DUAL_WRITE| projRole[Project role column update]
+        ext -->|ACCESS_ROLE_DUAL_WRITE| projRole
+    end
+
+    %% Membership transitions
+    subgraph MembershipTransitions["Membership Transitions (audit)"]
+        MT1[Transition: external → internal<br/>MembershipTransition row<br/>granted_role, revoked_assignments]
+        MT2[Transition: role change<br/>MembershipTransition row<br/>previous_type, new_type]
+    end
+
+    HasRole -->|transition audit| MT1
+    Role change -->|audit entry| MT2
+
+    %% Membership properties
+    ActiveMembership -->|can_manage_members| CanManage[can_manage_members<br/>role_at_least(legacy_role, Role.ADMIN)]
+    ActiveMembership -->|is_owner| IsOwner[is_owner<br/>legacy_role == Role.OWNER]
+    ActiveMembership -->|get_role_display| RoleDisplay[get_role_display<br/>organization_role.name or legacy_role]
+
+    %% Clean validation
+    MembershipCreate -->|clean() validation| CleanValid[clean() Passes<br/>organization_active, membership_type/role consistency]
+
+    %% Revocation
+    ActiveMembership -->|revoke()| Revoked[Revoked Membership<br/>revoked_at set, never reactivated]
+
+    %% Style blocks
+    classDef org fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    classDef membership fill:#f0fff4,stroke:#33a857,stroke-width:2px;
+    classDef role fill:#fff5eb,stroke:#cc6600,stroke-width:2px;
+    classDef audit fill:#fef3c7,stroke:#d97706,stroke-width:2px;
+    classDef invalid fill:#fee2e2,stroke:#dc2626,stroke-width:2px;
+
+    class OrgCreate,OrgExist,OrgOperations,OrgInactive org;
+    class dir,ext,dirNeedsRole,extNoRole membership;
+    class Invitation,Recipient,MembershipCreate,ActiveMembership membership;
+    class Role,LegacyRole role;
+    class MT1,MT2 audit;
+    class CanManage,IsOwner,RoleDisplay membership;
+    class CleanValid membership;
+    class Revoked membership;

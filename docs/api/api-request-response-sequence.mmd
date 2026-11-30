@@ -1,0 +1,114 @@
+%% DeskFlow — API Request and Response Sequence (H)
+%% Based on: apps/api/views.py, apps/api/urls.py, apps/api/permissions.py, apps/api/services (via permission checks)
+%% Verified against: Organization-scoped gate, permission classes, error responses, throttling.
+
+sequenceDiagram
+    participant C as Client
+    participant GW as Nginx / Gateway
+    participant S as Django Server (Uvicorn)
+    participant MA as Accounts Auth
+    participant Org as Organization Gate
+    participant HP as HasPermission
+    participant API as API ViewSet
+    participant DB as PostgreSQL
+    participant T as Task/Ticket/Org
+
+    %% Login flow
+    C->>S: POST /api/v1/organizations/{slug}/login<br/>(email, password)
+    S->>MA: authenticate(email, password)
+    MA->>DB: query User (email normalized)
+    DB-->>MA: User row
+    MA->>THROTTLE: check ThrottleCounter (per-pair + per-IP)
+    THROTTLE-->>MA: failure count, locked_until
+    alt login success
+        MA->>S: login(request, user)
+        S->>Session: set session cookie (HttpOnly)
+        S-->>C: 200 OK + session
+    else login failure
+        THROTTLE->>DB: increment failures
+        DB-->>THROTTLE: updated count
+        alt locked
+            THROTTLE->>C: 403 Lockout
+        else not locked
+            C->>S: retry
+        end
+    end
+
+    %% Organization-scoped API request
+    C->>S: GET /api/v1/organizations/{org_slug}/tasks/
+    S->>Org: IsOrganizationMember<br/>(memberships__is_active, organization__is_active)
+    Org-->>S: admits user
+    S->>HP: HasPermission(resource, action, legacy_key)
+    HP->>DB: query Membership + Role
+    DB-->>HP: membership rows + role
+    alt has permission
+        HP-->>S: grant
+        S->>API: dispatch viewset action
+        API->>T: fetch task/ticket data<br/>select_related, filter by org
+        T-->>API: data rows
+        API-->>S: serializer data
+        S-->>C: 200 JSON response
+    else no permission
+        HP-->>S: deny
+        S-->>C: 403 Forbidden
+    end
+
+    %% Task creation flow
+    C->>S: POST /api/v1/organizations/{org_slug}/tasks/
+    S->>Org: IsOrganizationMember check
+    Org-->>S: admits
+    S->>HP: HasPermission("task.create", legacy=MEMBER)
+    HP->>DB: check project membership + team assignment
+    DB-->>HP: valid membership
+    HP-->>S: grant
+    S->>API: TaskViewSet.create()
+    API->>DB: create_task(org, project, team, title, priority, assignee, due_date)
+    DB-->>API: new Task row
+    API->>DB: write Delivery rows (notification)<br/>Notification.objects.create + NotificationDelivery.create
+    DB-->>API: Notification + Delivery rows
+    API-->>S: serialized Task + notifications
+    S-->>C: 201 Created + JSON
+
+    %% Ticket creation flow
+    C->>S: POST /api/v1/organizations/{org_slug}/tickets/
+    S->>Org: IsOrganizationMember check
+    Org-->>S: admits
+    S->>HP: HasPermission("ticket.create", legacy=MEMBER)
+    HP->>DB: validate category org, assignee membership
+    DB-->>HP: valid
+    HP-->>S: grant
+    S->>API: TicketViewSet.create()
+    API->>DB: create_ticket(org, requester, subject, description, category, priority)
+    DB-->>API: new Ticket row (number assigned seq per org)
+    API-->>S: serialized Ticket
+    S-->>C: 201 Created + JSON
+
+    %% Task status transition flow
+    C->>S: POST /api/v1/organizations/{org_slug}/tasks/{pk}/transition/
+    S->>Org: IsOrganizationMember check
+    Org-->>S: admits
+    S->>HP: HasPermission("task.change_status", legacy=MEMBER)
+    HP->>DB: read task status + allowed_targets
+    DB-->>HP: current status
+    HP->>S: validate new status ∈ allowed_targets(current) ∪ {current}
+    alt valid
+        S->>API: change_task_status(task, new_status, actor)
+        DB-->>API: updated Task row
+        API->>Notification: trigger notification event<br/>event_type=t.task.status_changed
+        Notification-->>Delivery: write Delivery row<br/>channel, status=pending
+        Delivery-->|queued| dispatcher management command
+        dispatcher-->|retry via HTTP| External Channels
+        API-->>S: serialized updated Task
+        S-->>C: 200 OK + JSON
+    else invalid
+        S-->>C: 400 Bad Request<br/>["Invalid transition..."]
+    end
+
+    %% Permission denied
+    C->>S: GET /api/v1/organizations/{org_slug}/projects/<org-inaccessible>/
+    S->>Org: IsOrganizationMember check
+    Org-->>S: denies (user not in org)
+    S-->>C: 404 Not Found (no info leak)
+
+    %% API throttling on endpoints
+    note right of C: /api/v1/ endpoints use<br/>DRF throttling per user or org<br/>(settings-dependent)
