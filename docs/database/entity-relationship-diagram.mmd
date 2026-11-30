@@ -1,0 +1,312 @@
+%% DeskFlow — Database Entity Relationship Diagram (G)
+%% Based on: all apps/models.py files
+%% Verified against: constraints, indexes, UUIDv7 primary keys, model relationships.
+
+erDiagram
+    %% Core identity
+    USER {
+        uuid id PK "UUIDv7"
+        string email "unique, normalized (lowercase + strip)"
+        string full_name "nullable"
+        bool is_active "default True"
+        bool is_staff "default False"
+        bool is_superuser "default False"
+        datetime date_joined
+        datetime email_verified_at "nullable"
+    }
+
+    ORGANIZATION {
+        uuid id PK "UUIDv7"
+        string name "not empty, checked"
+        string slug "unique, auto-generated from name"
+        text description "nullable"
+        bool is_active "default True"
+        uuid created_by FK "User SET_NULL"
+        datetime created_at
+        datetime updated_at
+    }
+
+    MEMBERSHIP {
+        uuid id PK "UUIDv7"
+        uuid organization FK "Organization CASCADE"
+        uuid user FK "User CASCADE"
+        membership_type "internal / external, checked"
+        uuid organization_role FK "access.Role PROTECT" "NULL for external"
+        char legacy_role "16 choices, nullable, compatibility column"
+        bool is_active "default True"
+        positive_int authorization_version "default 0"
+        datetime updated_at
+    }
+
+    INVITATION {
+        uuid id PK "UUIDv7"
+        uuid organization FK "Organization CASCADE"
+        email "unique per org (pending constraint)"
+        char role "MEMBER / ADMIN, default MEMBER"
+        uuid token "unique"
+        uuid invited_by FK "User SET_NULL" "nullable"
+        datetime expires_at
+        datetime accepted_at "nullable"
+        datetime revoked_at "nullable"
+    }
+
+    TEAM {
+        uuid id PK "UUIDv7"
+        uuid organization FK "Organization CASCADE"
+        string name "unique per organization"
+        text description "nullable"
+        uuid created_by FK "User SET_NULL"
+        datetime created_at
+        datetime updated_at
+    }
+
+    TEAM_MEMBERSHIP {
+        uuid id PK "UUIDv7"
+        uuid team FK "Team CASCADE"
+        uuid user FK "User CASCADE"
+        char legacy_role "manager / member / NULL, compatibility column"
+        uuid role FK "access.Role PROTECT" "team-scoped"
+        bool is_active "default True"
+        datetime updated_at
+    }
+
+    PROJECT {
+        uuid id PK "UUIDv7"
+        uuid organization FK "Organization CASCADE"
+        string name "unique per organization"
+        text description "nullable"
+        char status "planned / active / on_hold / completed / archived"
+        datetime start_date "nullable"
+        datetime due_date "nullable, >= start_date check"
+        uuid created_by FK "User SET_NULL"
+        uuid team FK "Team SET_NULL" "nullable"
+        datetime created_at
+        datetime updated_at
+    }
+
+    PROJECT_TEAM {
+        uuid id PK "UUIDv7"
+        uuid project FK "Project CASCADE"
+        uuid team FK "Team CASCADE"
+        unique "project + team"
+        datetime created_at
+        datetime updated_at
+    }
+
+    PROJECT_MEMBERSHIP {
+        uuid id PK "UUIDv7"
+        uuid project FK "Project CASCADE"
+        uuid user FK "User CASCADE"
+        char legacy_role "lead / member / NULL, compatibility column"
+        uuid role FK "access.Role PROTECT" "project-scoped"
+        bool is_active "default True"
+        datetime updated_at
+    }
+
+    TASK {
+        uuid id PK "UUIDv7"
+        uuid organization FK "Organization CASCADE" "denormalized from project"
+        uuid project FK "Project CASCADE"
+        uuid team FK "Team PROTECT" "nullable (legacy rows NULL)"
+        string title "not empty, checked"
+        text description "nullable"
+        char status "backlog / todo / in_progress / blocked / in_review / done / cancelled"
+        char priority "low / medium / high / urgent, default medium"
+        uuid assignee FK "User SET_NULL" "nullable"
+        uuid created_by FK "User SET_NULL" "nullable"
+        datetime due_date "nullable"
+        datetime completed_at "nullable"
+        char visibility "internal / project / client, default internal"
+        datetime published_at "nullable"
+        uuid published_by FK "User SET_NULL" "nullable"
+        string client_title "nullable"
+        string client_summary "nullable, default ''"
+        datetime created_at
+        datetime updated_at
+    }
+
+    TICKET {
+        uuid id PK "UUIDv7"
+        uuid organization FK "Organization CASCADE"
+        positive_int number "sequential per org, unique (org, number)"
+        string subject "max 200"
+        text description "nullable"
+        uuid category FK "TicketCategory SET_NULL"
+        char status "open / in_progress / waiting_on_requester / resolved / closed"
+        char priority "low / medium / high / urgent, default medium"
+        uuid requester FK "User CASCADE"
+        uuid assignee FK "User SET_NULL" "nullable"
+        datetime resolved_at "nullable"
+        datetime closed_at "nullable"
+        datetime created_at
+        datetime updated_at
+    }
+
+    NOTIFICATION {
+        uuid id PK "UUIDv7"
+        uuid recipient FK "User CASCADE"
+        uuid actor FK "User SET_NULL" "nullable"
+        uuid organization FK "Organization CASCADE" "nullable"
+        char event_type "task.assigned / task.status_changed / task.commented / ticket.created / ticket.assigned / ticket.commented / ticket.status_changed / membership.changed / channel.test"
+        char audience "internal / client, default internal"
+        string title "max 200"
+        string body "nullable, max 500"
+        string url "nullable, max 300"
+        bool is_read "default False"
+        datetime read_at "nullable"
+        uuid task FK "Task CASCADE" "nullable"
+        uuid ticket FK "Ticket CASCADE" "nullable"
+        char object_type "nullable, max 32"
+        uuid object_id "nullable"
+        bool payload_safe "default True"
+        datetime created_at
+        datetime updated_at
+    }
+
+    NOTIFICATION_DELIVERY {
+        uuid id PK "UUIDv7"
+        uuid notification FK "Notification CASCADE"
+        char channel "in_app / web_push / telegram / whatsapp"
+        char status "pending / sent / failed / skipped"
+        small_int attempts "default 0"
+        small_int max_attempts "from setting"
+        text last_error "nullable, max 2000"
+        datetime next_attempt_at
+        datetime sent_at "nullable"
+        char provider_message_id "nullable, max 128"
+        char provider_status "nullable, max 32"
+        datetime provider_status_at "nullable"
+    }
+
+    NOTIFICATION_PREFERENCE {
+        uuid id PK "UUIDv7"
+        uuid user FK "User CASCADE"
+        char channel "in_app / web_push / telegram / whatsapp"
+        char event_type "event_type choices"
+        bool is_enabled "default True"
+    }
+
+    PUSH_SUBSCRIPTION {
+        uuid id PK "UUIDv7"
+        uuid user FK "User CASCADE"
+        url endpoint "unique, max 500"
+        string p256dh "max 200"
+        string auth "max 100"
+        string user_agent "nullable, max 255"
+        bool is_active "default True"
+        datetime last_success_at "nullable"
+    }
+
+    TELEGRAM_LINK {
+        uuid id PK "UUIDv7"
+        uuid user FK "User CASCADE" "ONE TO ONE"
+        chat_id "unique, max 64, verified link"
+        bool is_verified "default False"
+        datetime verified_at "nullable"
+    }
+
+    WHATSAPP_LINK {
+        uuid id PK "UUIDv7"
+        uuid user FK "User CASCADE" "ONE TO ONE"
+        phone_number "unique, max 20, verified"
+        bool is_verified "default False"
+        datetime verified_at "nullable"
+        datetime opted_in_at "nullable"
+        datetime opted_out_at "nullable"
+    }
+
+    TELEGRAM_LINK_TOKEN {
+        uuid id PK "UUIDv7"
+        uuid user FK "User CASCADE"
+        char token_hash "unique, SHA-256, max 64"
+        datetime expires_at
+        datetime consumed_at "nullable"
+    }
+
+    WHATSAPP_VERIFICATION {
+        uuid id PK "UUIDv7"
+        uuid user FK "User CASCADE"
+        phone_number "max 20"
+        char code_hash "max 64"
+        small_int attempts "default 0"
+        datetime consumed_at "nullable"
+    }
+
+    %% Category
+    TICKET_CATEGORY {
+        uuid id PK "UUIDv7"
+        uuid organization FK "Organization CASCADE"
+        string name "unique per organization"
+        string description "nullable, max 255"
+        datetime created_at
+        datetime updated_at
+    }
+
+    %% Relationships
+    USER ||--o{ MEMBERSHIP : "is member of"
+    USER ||--o{ INVITATION : "receives / sends"
+    USER ||--o{ TEAM_MEMBERSHIP : "is member of"
+    USER ||--o{ PROJECT_MEMBERSHIP : "is member of"
+    USER ||--o{ TASK : "assigned as assignee"
+    USER ||--o{ TASK : "creates as created_by"
+    USER ||--o{ TICKET : "requests as requester"
+    USER ||--o{ TICKET : "assignee on"
+    USER ||--o{ NOTIFICATION : "receives"
+    USER ||--o{ NOTIFICATION_PREFERENCE : "has preferences"
+    USER ||--o{ PUSH_SUBSCRIPTION : "has push endpoint"
+    USER ||--o{ TELEGRAM_LINK : "links account"
+    USER ||--o{ WHATSAPP_LINK : "links account"
+    USER ||--o{ TELEGRAM_LINK_TOKEN : "has link token"
+    USER ||--o{ WHATSAPP_VERIFICATION : "undergoes verification"
+
+    ORGANIZATION ||--o{ MEMBERSHIP : "has members"
+    ORGANIZATION ||--o{ INVITATION : "issues invitations"
+    ORGANIZATION ||--o{ TEAM : "has teams"
+    ORGANIZATION ||--o{ PROJECT : "has projects"
+    ORGANIZATION ||--o{ TASK : "owns tasks"
+    ORGANIZATION ||--o{ TICKET : "owns tickets"
+    ORGANIZATION ||--o{ NOTIFICATION : "owns notifications"
+    ORGANIZATION ||--o{ TICKET_CATEGORY : "owns categories"
+
+    MEMBERSHIP }o--|| Organization : "belongs to"
+    INVITATION }o--|| Organization : "for"
+    TEAM }o--|| Organization : "belongs to"
+    PROJECT }o--|| Organization : "belongs to"
+    TASK }o--|| Project : "belongs to project"
+    TASK }o--|| Team : "belongs to team (Phase 4)"
+    TICKET }o--|| Organization : "belongs to"
+    TICKET_CATEGORY }o--|| Organization : "belongs to"
+    NOTIFICATION }o--|| Organization : "belongs to (nullable)"
+    NOTIFICATION_DELIVERY }o--|| Notification : "per notification"
+    NOTIFICATION_PREFERENCE }o--|| User : "per user"
+    PUSH_SUBSCRIPTION }o--|| User : "per user"
+    TELEGRAM_LINK }o--|| User : "one-to-one"
+    WHATSAPP_LINK }o--|| User : "one-to-one"
+    TELEGRAM_LINK_TOKEN }o--|| User : "per user"
+    WHATSAPP_VERIFICATION }o--|| User : "per user"
+
+    %% TICKET --|| TICKET_CATEGORY : "categorized as"
+    TICKET {
+        uuid category FK "TicketCategory SET_NULL"
+    }
+
+    %% Project-team join
+    PROJECT ||--o{ PROJECT_TEAM : "team links"
+    PROJECT_TEAM }o--|| PROJECT : "project link"
+    PROJECT_TEAM }o--|| TEAM : "team link"
+
+    %% Task status / priority checks
+    TASK ||--o{ NOTIFICATION : "triggers notifications"
+
+    %% Constraint notes
+    %% unique_throttle_counter on ThrottleCounter (seen in accounts/models.py)
+    %% unique_ticket_number_per_org on Ticket (org + number)
+    %% unique_pending_invitation_per_email on Invitation (org + email + accepted/revoked null)
+    %% unique_project_name_per_org on Project (org + name)
+    %% unique_team_name_per_org on Team (org + name)
+    %% unique_ticket_category_per_org on TicketCategory (org + name)
+    %% unique_delivery_per_notification_channel on Delivery (notification + channel)
+    %% unique_preference_per_user_channel_event on Preference (user + channel + event)
+    %% unique_membership_per_organization on Membership (org + user)
+    %% unique_team_membership on TeamMembership (team + user)
+    %% unique_project_membership on ProjectMembership (project + user)

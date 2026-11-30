@@ -1,0 +1,91 @@
+%% DeskFlow — User Authentication and Authorization Flow (C)
+%% Based on: apps/accounts/models.py, apps/organizations/models.py, apps/access/,
+%%           apps/access/permissions.py, apps/access/mode.py, apps/api/permissions.py
+%% Verified against: login flow, throttle counters, email verification, role checks.
+
+flowchart TD
+    %% Entry points
+    Login[User signs in<br/>POST /api/v1/organizations/{slug}/login<br/>or GET /]
+    Register[User registers<br/>POST /api/v1/organizations/{slug}/register]
+    Verify[User opens verification<br/>link from email]
+
+    %% Auth components
+    Auth[Custom User Model<br/>apps/accounts/models.py<br/>UUIDv7, email normalization]
+    Manager[UserManager<br/>normalize_email, create_user, get_queryset]
+    Throttle[Login Throttle Counter<br/>unique_throttle_counter constraint<br/>per-pair + per-IP]
+
+    %% Verification gate
+    VerGate[Email Verification Gate<br/>is_email_verified property<br/>gates: org creation, membership acceptance]
+
+    %% Organization gate
+    OrgGate[IsOrganizationMember<br/>apps/api/permissions.py<br/>memberships__is_active + organization__is_active]
+
+    %% Role-based access
+    HasPerm[HasPermission<br/>apps/api/permissions.py<br/>per-resource, per-action, legacy + role key]
+
+    %% Session & cookies
+    Session[Django Session<br/>set after auth middleware<br/> HttpOnly cookie]
+
+    style Session fill:#e0f2fe,stroke:#0891b2,stroke-width:2px;
+
+    %% Flow: Login
+    Login -->|email + password| Manager
+    Manager -->|normalize email| Auth
+    Auth -->|verify password| DjangoAuth[django authenticate()]
+    DjangoAuth -->|success| Session
+    DjangoAuth -->|failure| Throttle
+    Throttle -->|increment failure| ThrottleDB[ThrottleCounter rows<br/>unique_throttle_constraint]
+    ThrottleDB -->|locked_until set| Login
+    Login -->|after success| OrgGate
+
+    %% Flow: Registration
+    Register -->|email + password| Manager
+    Manager -->|create_user| Auth
+    Auth -->|save with email normalized| DB
+    DB -->|email_verified_at = None| Verify
+    Verify -->|opens link| set_email_verified
+    set_email_verified -->|is_email_verified = True| OrgGate
+
+    %% Flow: Organization creation
+    OrgCreation[Create Organization] -->|requires| VerGate
+    VerGate -->|is_email_verified| OrgCreation
+    OrgCreation -->|writes Organization| organizations
+    OrgCreation -->|creator becomes owner| Membership
+    Membership -->|is_owner| OrgGate
+
+    %% Flow: Membership acceptance
+    Invite[Accept Invitation] -->|email match + is_email_verified| Membership
+    Membership -->|is_active + role| OrgGate
+
+    %% Authorization flow (API requests)
+    OrgGate -->|admits| HasPerm
+    HasPerm -->|checks: resource + action| OrgScope[Organization scope]
+    HasPerm -->|checks: team scope| TeamScope[Team-scoped role]
+    HasPerm -->|checks: project scope| ProjectScope[Project-scoped role]
+
+    OrgScope -->|admits| API_Endpoints[API Endpoints<br/>/api/v1/organizations/...]
+    TeamScope -->|admits| Team_Endpoints[Team endpoints<br/>/api/v1/organizations/{org}/teams/...]
+    ProjectScope -->|admits| Project_Endpoints[Project endpoints<br/>/api/v1/organizations/{org}/projects/...]
+
+    %% Permission check details
+    HasPerm -->|HasPermission("organization.manage_members", legacy=ADMIN)| AdminCheck[Admin Validation]
+    HasPerm -->|HasPermission("task.create", legacy=MEMBER)| TaskCreateCheck[Task Create]
+    HasPerm -->|HasPermission("ticket.transition", legacy=MEMBER)| TicketTransitionCheck[Ticket Transition]
+
+    AdminCheck -->|role validated| AccessGranted[Access Granted]
+    TaskCreateCheck -->|project + team membership| AccessGranted
+    TicketTransitionCheck -->|project membership| AccessGranted
+
+    %% Login abuse protection
+    Throttle -->|failures >= setting| Lockout[Lockout Page<br/>Too many attempts]
+    Throttle -->|succeeds| failures_cleared
+
+    style Auth fill:#fef3c7,stroke:#d97706,stroke-width:2px;
+    style Manager fill:#fef3c7,stroke:#d97706,stroke-width:2px;
+    style Throttle fill:#fef3c7,stroke:#d97706,stroke-width:2px;
+    style VerGate fill:#fef3c7,stroke:#d97706,stroke-width:2px;
+    style OrgGate fill:#fef3c7,stroke:#d97706,stroke-width:2px;
+    style HasPerm fill:#fef3c7,stroke:#d97706,stroke-width:2px;
+
+    %% Note box
+    note[Note: <br/>• Login throttling: per-pair + per-IP<br/>• Email verification gates org creation & membership<br/>• HasPermission uses legacy role + role key<br/>• OrgGate: memberships__is_active + organization__is_active<br/>• Abuse: lockout after threshold, then captcha]

@@ -1,0 +1,97 @@
+%% DeskFlow — Notification Creation and Delivery Workflow (F)
+%% Based on: apps/notifications/models.py (Notification, Delivery, Channel, EventType, DeliveryStatus)
+%%           apps/notifications/dispatcher.py (management command flow)
+%% Verified against: notification write, delivery scheduling, retry backoff, provider responses.
+
+flowchart TD
+    %% Business code writes notification
+    subgraph NotificationCreate["Notification Creation (business code)"]
+        dir[Write Notification<br/>Notification.objects.create<br/>event_type, recipient, title, body]
+        task_trig[Task status change<br/>or ticket change<br/>or membership change]
+        dir -->|triggers| DeliveryWrite[Write Delivery Row<br/>NotificationDelivery.objects.create<br/>channel, status=pending]
+    end
+
+    %% Delivery row creation
+    subgraph DeliverySetup["Delivery Row Setup"]
+        ndeliveries[NotificationDelivery<br/>apps/notifications/models.py<br/>id, notification, channel, status, attempts, max_attempts, next_attempt_at]
+        psafe[payload_safe=True<br/>Notification.payload_safe flag]
+    end
+
+    DeliveryWrite -->|creates| ndeliveries
+    ndeliveries -->|per channel per notification| idempotency
+
+    %% Notification preference check
+    subgraph PreferenceCheck["Notification Preference Check"]
+        pref_query[NotificationPreference<br/>apps/notifications/models.py<br/>user + channel + event_type + is_enabled]
+        is_enabled_check[is_enabled=True?<br/>Absence = enabled]
+    end
+
+    ndeliveries -->|checks preference| pref_query
+    pref_query -->|is_enabled=False| Skip[Skip Delivery<br/>row status=skipped]
+    pref_query -->|is_enabled=True / absent| Schedule[Schedule Retry]
+
+    %% Scheduler / Dispatcher
+    subgraph Dispatcher["dispatch_management command"]
+        due[Due deliveries<br/>NotificationDeliveryQuerySet.due()<br/>status=PENDING + next_attempt_at<=now]
+        retry[schedule_retry(error)<br/>bounded exponential backoff<br/>30s * 2^(attempts-1), max 3600s]
+        fail[FAILED after max_attempts]
+        send[Send to Provider<br/>HTTP call: SMTP, Web Push, Telegram API, WhatsApp API]
+    end
+
+    Schedule -->|queues| due
+    due -->|retry via| retry
+    retry -->|if attempts >= max_attempts| fail
+    retry -->|otherwise| send
+    fail -->|status=FAILED| ndeliveries
+    send -->|provider response| ndeliveries
+    send -->|success| Sent[status=SENT, sent_at=now]
+    Sent -->|updates| ndeliveries
+
+    %% Preference opt-out
+    subgraph OptOut["User Opt-Out"]
+        pref_row[NotificationPreference row<br/>is_enabled=False per channel+event]
+        user_opt_out[User disables channel<br/>in UI or API]
+    end
+
+    %% External channels
+    subgraph ExternalChannels["External Delivery Channels"]
+        smtp[SMTP<br/>email delivery]
+        webpush[Web Push<br/>push service endpoint]
+        telegram[Telegram Bot<br/>sendMessage, chat_id]
+        whatsapp[WhatsApp<br/>send via Meta API]
+    end
+
+    send -->|routes by channel| ExternalChannels
+    ExternalChannels -->|provider API response| ndeliveries
+    ExternalChannels -->|error| retry
+
+    %% Read/in-app
+    subgraph InApp["In-App Display"]
+        notif_row[Notification row<br/>apps/notifications/models.py<br/>recipient, is_read, read_at, mark_read()]
+        mark_read[mark_read()<br/>is_read=True, read_at=now]
+    end
+
+    %% Flow: notification → delivery → dispatch
+    NotificationCreate -->|business code| NotificationCreate
+    NotificationCreate -->|writes| ndeliveries
+    ndeliveries -->|status=PENDING| due
+    due -->|management command| Dispatcher
+    Dispatcher -->|retry scheduling| retry
+    Dispatcher -->|provider HTTP| ExternalChannels
+    ExternalChannels -->|response| ndeliveries
+
+    %% Preference gate
+    pref_row -->|is_enabled=False| Skip
+    user_opt_out -->|disables channel| Skip
+
+    %% In-app rendering
+    notif_row -->|displays in UI| UserUI[User Sees Notification]
+    UserUI -->|click mark_read| mark_read
+    mark_read -->|updates DB| notif_row
+
+    style NotificationCreate fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style DeliverySetup fill:#f0fff4,stroke:#33a857,stroke-width:2px;
+    style PreferenceCheck fill:#fff3e0,stroke:#fb8c00,stroke-width:2px;
+    style Dispatcher fill:#fef3c7,stroke:#d97706,stroke-width:2px;
+    style ExternalChannels fill:#e0f2fe,stroke:#0891b2,stroke-width:2px;
+    style InApp fill:#f0fff4,stroke:#33a857,stroke-width:2px;

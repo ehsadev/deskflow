@@ -1,0 +1,120 @@
+%% DeskFlow — Project and Task Lifecycle (E)
+%% Based on: apps/projects/models.py (Project, ProjectStatus, ProjectRole, ProjectMembership, ProjectTeam)
+%%           apps/tasks/models.py (Task, TaskStatus, TaskPriority, TaskVisibility, CLOSED/Open task statuses)
+%% Verified against: project create, task create, status transitions, closed project behavior.
+
+flowchart TD
+    %% Project lifecycle
+    subgraph ProjectLifecycle["Project Lifecycle"]
+        dir[Project Created<br/>status=planned]
+        pln[Planned]
+        act[Active]
+        hold[On Hold]
+        cmp[Completed]
+        arc[Archived]
+
+        dir -->|form team + set status| pln
+        pln -->|transition| act
+        act -->|set on_hold| hold
+        hold -->|transition| act
+        act -->|mark completed| cmp
+        cmp -->|archive| arc
+    end
+
+    %% Closed project behavior
+    subgraph ClosedBehavior["Closed Project Behavior"]
+        CLOSED[CLOSED/Archived Status<br/>CLOSED_PROJECT_STATUSES]
+        new_task[New Task Creation<br/>refused for closed projects<br/>design §5.8]
+        existing_task[Existing Tasks<br/>still editable, no new ones]
+    end
+
+    cmp -->|project is closed| CLOSED
+    CLOSED -->|new task| new_task
+    CLOSED -->|existing tasks still open| existing_task
+
+    %% Project creation
+    OrgOrgs[Organization] -->|create project| projStart[Project Start]
+    projStart -->|team assignment| projHasTeam[Project Has Team<br/>Project.team FK<br/>PROTECT on delete]]
+    projHasTeam -->|members admitted| projMembers[Project Memberships<br/>ProjectMembership, role, legacy_role]]
+
+    %% Project membership
+    subgraph ProjectMembersDetail["Project Membership Details"]
+        pmLead[Lead Membership<br/>role=project_lead, legacy_role=lead]
+        pmMember[Member Membership<br/>role=member, legacy_role=member]
+    end
+
+    projMembers -->|lead| pmLead
+    projMembers -->|member| pmMember
+
+    %% Task lifecycle
+    subgraph TaskLifecycle["Task Lifecycle"]
+        t_backlog[Backlog<br/>status=backlog, default]
+        t_todo[To Do<br/>status=todo]
+        t_inprog[In Progress<br/>status=in_progress]
+        t_blocked[Blocked<br/>status=blocked]
+        t_review[In Review<br/>status=in_review]
+        t_done[Done<br/>status=done]
+        t_cancel[Cancelled<br/>status=cancelled]
+    end
+
+    %% Status transitions (open -> closed)
+    t_backlog -->|start work| t_todo
+    t_todo -->|assign + start| t_inprog
+    t_inprog -->|blocked| t_blocked
+    t_blocked -->|unblock| t_inprog
+    t_inprog -->|request review| t_review
+    t_review -->|approve| t_done
+    t_review -->|reject| t_inprog
+    t_done -->|close cycle| t_cancel
+    t_cancel -->|soft close| t_backlog
+
+    %% Task creation flow
+    subgraph TaskCreation["Task Creation"]
+        new_task_creation[Create Task<br/>apps/tasks/services/create_task<br/>title, description, priority, assignee, due_date, team]
+        task_valid[Validation<br/>clean(): due_date >= start_date<br/>title not empty, status valid, priority valid]
+        task_save[Save Task<br/>UUIDv7, organization denormalized from project]
+    end
+
+    projMembers -->|assign assignee| new_task_creation
+    new_task_creation -->|project foreign key| task_valid
+    task_valid -->|passes clean()| task_save
+    task_save -->| Task row in DB | TQL[TaskQuerySet<br/>for_organization, open, with_relations]]
+
+    %% Task properties
+    subgraph TaskProperties["Task Properties"]
+        vis[Visibility<br/>INTERNAL / PROJECT / CLIENT<br/>published_at + client_title constraints]
+        priority[Priority<br/>LOW / MEDIUM / HIGH / URGENT]
+        assignee[Assignee<br/>FK to User, null=unassigned]
+        project_link[Project Link<br/>FK to Project, always set]
+    end
+
+    task_save -->|sets| vis
+    task_save -->|sets| priority
+    task_save -->|sets| assignee
+    task_save -->|sets| project_link
+
+    %% Task transition service
+    subgraph TaskTransitions["Task Status Transitions"]
+        t_trans[change_task_status<br/>apps/tasks/services<br/>validates against allowed_targets(task.status)]
+    end
+
+    t_done -->|transition| t_trans
+    t_blocked -->|transition| t_trans
+
+    %% API exposure
+    API_Proj[API: ProjectViewSet<br/>create, retrieve, update, destroy, status filter]
+    API_Task[API: TaskViewSet<br/>create, retrieve, update, assign, transition, comments]
+
+    %% Indexes & queries
+    subgraph Queries["Key Queries & Indexes"]
+        proj_by_org[ProjectQuerySet<br/>visible_to, order_by name<br/>idx: org + status]
+        tasks_by_org[TaskQuerySet<br/>for_organization, open, with_relations<br/>idx: org + status, project + status, assignee + status]
+    end
+
+    style projByOrg fill:#e0f7fa,stroke:#00bcd4,stroke-width:2px;
+    style tasksByOrg fill:#e0f7fa,stroke:#00bcd4,stroke-width:2px;
+
+    class ProjectLifecycle fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    class ClosedBehavior fill:#fff3e0,stroke:#fb8c00,stroke-width:2px;
+    class API_Proj,API_Task fill:#ffe0b2,stroke:#cc6600,stroke-width:2px;
+    class Queries fill:#f0f0f0,stroke:#666,stroke-width:1px;

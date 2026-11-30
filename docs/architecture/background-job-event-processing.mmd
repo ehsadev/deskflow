@@ -1,0 +1,101 @@
+%% DeskFlow — Background Job and Event Processing (I)
+%% Based on: apps/notifications/models.py (Delivery, schedule_retry)
+%%           apps/notifications/dispatcher.py (management command flow)
+%%           No Celery, no Redis — purely database-outbox + management command
+%% Verified against: dispatch_notifications management command, bounded retry, no background worker by default.
+
+flowchart TD
+    %% Business event triggers notification
+    subgraph BusinessTrigger["Business Code Triggers Notification"]
+        dir[Task status change<br/>or ticket change<br/>or membership change<br/>in existing transaction]
+        write_notif[Write Notification row<br/>Notification.objects.create<br/>event_type, recipient, title, body, task/ticket ref]
+        write_deliv[Write Delivery row<br/>NotificationDelivery.objects.create<br/>channel, status=pending, attempts=0]
+        dir -->|atomic transaction| write_notif
+        dir -->|atomic transaction| write_deliv
+    end
+
+    %% Preference check
+    subgraph PreferenceCheck2["Notification Preference Check"]
+        pref_query[NotificationPreference<br/>user + channel + event_type<br/>is_enabled: True=send, absent=send, False=skip]
+        is_enabled=check[is_enabled check]
+    end
+
+    write_deliv -->|checks| pref_query
+    pref_query -->|is_enabled=False| SkipDelivery[Skip Delivery<br/>status=skipped, no dispatch]
+    pref_query -->|is_enabled=True / absent| QueueDelivery[Queue for Dispatch]
+
+    %% Dispatcher (management command, NOT Celery)
+    subgraph Dispatcher["dispatch_notifications management command<br/>(runs periodically, no background worker)"]
+        due[Due deliveries<br/>NotificationDeliveryQuerySet.due()<br/>status=PENDING + next_attempt_at<=now]
+        retry[schedule_retry(error)<br/>bounded exponential backoff<br/>delay = min(30 * 2^(attempts-1), 3600)s<br/>next_attempt_at = now + delay]
+        fail[FAILED after max_attempts<br/>status=FAILED, attempts>=max_attempts]
+        send[Send to Provider<br/>HTTP call: SMTP, Web Push, Telegram API, WhatsApp API]
+    end
+
+    QueueDelivery -->|enters| due
+    due -->|dispatch via| retry
+    retry -->|attempts < max_attempts| send
+    retry -->|attempts >= max_attempts| fail
+    send -->|provider HTTP response| due
+    send -->|success| success[status=SENT<br/>sent_at=now]
+    success -->|update Delivery row| due
+    fail -->|update Delivery row| due
+
+    %% In-app delivery (no external call)
+    subgraph InAppDelivery["In-App (channel=in_app)"]
+        read_notif[Notification row<br/>recipient, is_read, read_at]
+        mark_read[mark_read()<br/>is_read=True, read_at=now]
+        user_ui[User sees in-app notification<br/>in dashboard or task/ticket page]
+    end
+
+    write_notif -->|creates| read_notif
+    read_notif -->|user clicks| mark_read
+    mark_read -->|updates DB| read_notif
+
+    %% No Redis, no Celery banner
+    subgraph NoBackground["Architecture: No Redis, No Celery"]
+        direction LR
+        no_redis["No Redis broker"]
+        no_celery["No Celery worker"]
+        db_outbox["Database outbox (rows)"]
+        management["Management command: dispatch_notifications"]
+        schedule["Scheduled retry (next_attempt_at)"]
+    end
+
+    NoBackground -->|implementation| dispatch
+    db_outbox -->|stores Delivery rows| dispatch
+    management -->|runs| due
+    schedule -->|reads| next_attempt_at
+
+    %% Notification preference opt-out
+    subgraph OptOut2["User Opt-Out"]
+        pref_row[NotificationPreference row<br/>is_enabled=False]
+        user_disabled[User disables channel in UI]
+        user_disabled -->|updates| pref_row
+        pref_row -->|is_enabled=False| SkipDelivery2[Skip Delivery]
+    end
+
+    %% External channel routing
+    subgraph ExternalChannels2["External Channel Delivery"]
+        smtp[SMTP<br/>email via provider API]
+        webpush[Web Push<br/>push service endpoint]
+        telegram[Telegram Bot<br/>sendMessage API, chat_id]
+        whatsapp[WhatsApp<br/>Meta API, phone number]
+    end
+
+    send -->|routes by channel| ExternalChannels2
+    ExternalChannels2 -->|provider response| due
+    ExternalChannels2 -->|transient error| retry
+    ExternalChannels2 -->|permanent error| fail
+
+    %% Preference opt-out flow
+    write_deliv -->|checks preference| pref_query
+    pref_query -->|is_enabled=False| SkipDelivery
+    user_disabled -->|channel disabled| SkipDelivery
+
+    style BusinessTrigger fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style PreferenceCheck2 fill:#fff3e0,stroke:#fb8c00,stroke-width:2px;
+    style Dispatcher fill:#fef3c7,stroke:#d97706,stroke-width:2px;
+    style NoBackground fill:#f0f0f0,stroke:#666,stroke-width:1px,stroke-dasharray: 5 5;
+    style ExternalChannels2 fill:#e0f2fe,stroke:#0891b2,stroke-width:2px;
+    style InAppDelivery fill:#f0fff4,stroke:#33a857,stroke-width:2px;

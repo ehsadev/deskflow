@@ -1,117 +1,187 @@
 # DeskFlow
 
-DeskFlow is a modular team workflow and internal help desk platform built as a
-single deployable Django application. Organizations get a shared workspace for
-teams, projects, tasks, internal support tickets, activity history, dashboards,
-and multi-channel notifications.
+**DeskFlow** is a modular team workflow and internal help desk platform built with Django and PostgreSQL. It combines project management, team collaboration, and internal support ticketing into a single deployable application with explicit domain boundaries, transactional business services, and server-side authorization.
 
-It is built as a **modular monolith**: one deployment, clear domain boundaries,
-PostgreSQL from day one, and authorization enforced on the server.
+## Problem Designed For
 
-## Status
+Organizations need a unified workspace where teams can coordinate projects, track tasks, and manage internal help desk requests — all within a single tenant-isolated environment. DeskFlow eliminates the need for disjointed tools by providing shared visibility into who is working on what, while keeping organization data strictly partitioned.
 
-| | |
-|---|---|
-| Version | 0.1.0 |
-| Development phase | Foundation through notification delivery + REST API (see `docs/PROJECT_STATUS.md`) |
-| Django | 6.1.3 |
-| Python | 3.13 |
-| Database | PostgreSQL 17 (Docker, host port 5433) |
-| Tests | 326 automated tests, all passing |
-| Deployment | Not deployed; application checks pass, infrastructure unverified (see `docs/DEPLOYMENT.md`) |
+---
 
-Detailed, always-current status lives in [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md).
-That file — not this README — is the source of truth for what works.
+## Key Features
 
-## What works today
+| Feature | Status | Verified |
+|---|---|---|
+| Custom email-based authentication with case-insensitive lookup | Implemented | ✅ |
+| Organization tenancy with owner/admin/member roles | Implemented | ✅ |
+| Teams with organization-membership validation | Implemented | ✅ |
+| Projects with status, team assignment, and member tracking | Implemented | ✅ |
+| Task lifecycle with seven-state machine, priorities, and assignees | Implemented | ✅ |
+| Internal help desk tickets with sequential per-organization numbering | Implemented | ✅ |
+| Dashboard with per-user and per-organization aggregates | Implemented | ✅ |
+| Notification system: in-app, Web Push, Telegram, WhatsApp | Partially implemented | ⚠️ |
+| Versioned REST API (`/api/v1/`) with session authentication | Implemented | ✅ |
+| Customized Django admin with operational pages | Implemented | ✅ |
+| Database-backed login throttling with per-pair and per-IP counters | Implemented | ✅ |
+| Email verification gating organization creation and membership | Implemented | ✅ |
+| Access control migration (phases 1–5 complete, phase 6 implemented, not observed) | See `docs/SECURITY.md` | — |
+| UUIDv7 primary keys on all first-party models | Implemented | ✅ |
 
-- A public landing page at `/`; signed-in visitors continue to the dashboard.
-- Email-based authentication with a custom user model, registration, profile, password change.
-- Organizations with owner/administrator/member roles, invitations, and enforced tenant isolation.
-- Teams, projects, tasks with a validated state machine, comments, and an activity ledger.
-- Internal help desk tickets with per-organization numbering and validated lifecycle.
-- Dashboards with per-user and per-organization aggregates.
-- Channel-independent notifications: in-app, plus Web Push / Telegram / WhatsApp delivery records
-  through pluggable providers with bounded retries.
-- Versioned REST API (`/api/v1/`) reusing the same permission model as the web UI.
-- Customized Django admin.
+---
 
-## Quick start
+## Architecture
 
-Requirements: Python 3.12–3.15 (3.13 used here), Docker Desktop, Git.
+DeskFlow is a **modular monolith**: one Django project, one deployment, one database. Domain logic resides in Django apps with a single responsibility each. No shared "service layer" abstraction; each app owns its rules.
+
+```
+config/                 project configuration only (settings, urls, asgi, wsgi)
+apps/
+  core/                 TimeStampedModel, health check, home redirect
+  accounts/             User, authentication, sessions, credentials
+  organizations/        Organization, membership, roles, tenancy middleware
+  teams/                Team, team membership
+  projects/             Project, project membership
+  tasks/                Task, state machine, transactional services
+  activity/             Activity ledger, comments
+  tickets/              Help desk lifecycle, ticket numbering
+  notifications/        Notification events, preferences, providers, dispatcher
+  dashboard/            Read-only aggregation views
+  api/                  DRF serializers, viewsets, permissions, pagination
+templates/              server-rendered UI
+static/                 CSS (no JS build step)
+tests/                  cross-app test suite
+docs/                   this documentation set
+```
+
+**Dependency direction** (allowed directions only):
+
+```
+accounts ← organizations ← teams
+                ↑            ↓
+             projects ← tasks ← activity → notifications
+                tickets ─────────────┘
+```
+
+Key rules enforced in code:
+- `notifications` never imports `tasks`/`tickets` models. Event helpers in `notifications/events.py` use duck typing.
+- `activity` imports `notifications.events`, not the reverse.
+- `tasks` and `tickets` import `activity.services` and `notifications.events`.
+- Only `api` knows about DRF serializers.
+
+---
+
+## Technology Stack
+
+| Component | Version | Verified |
+|---|---|---|
+| Python | 3.13.7 | yes |
+| Django | 6.1.3 | yes |
+| Django REST Framework | 3.18.3 | yes |
+| psycopg | 3.3.9 (binary) | yes |
+| django-environ | 0.14.0 | yes |
+| Uvicorn | 0.54.0 | yes |
+| PostgreSQL | 17-alpine in Docker, host port **5433** | yes (healthy) |
+
+---
+
+## Installation & Setup
+
+### 1. Clone and start infrastructure
 
 ```bash
-# 1. Start PostgreSQL (host port 5433; 5432 is intentionally avoided)
-docker compose up -d
+git clone https://github.com/ehsadev/deskflow.git
+cd deskflow
+docker compose up -d  # starts PostgreSQL on 127.0.0.1:5433
+```
 
-# 2. Create the environment file and generate a secret key
+### 2. Create the environment file
+
+```powershell
+# Windows PowerShell
+Copy-Item .env.example .env
+```
+
+```bash
+# Linux / macOS
+cp .env.example .env
+```
+
+Generate a Django secret key:
+
+```bash
 python -c "from django.core.management.utils import get_random_secret_key as k; print(k())"
-cp .env.example .env        # then paste the key into DJANGO_SECRET_KEY
-
-# 3. Virtual environment and dependencies
-python -m venv .venv
-.venv/Scripts/python.exe -m pip install -r requirements/base.txt   # Windows
-# source .venv/bin/activate && pip install -r requirements/base.txt  # POSIX
-
-# 4. Migrate and run
-.venv/Scripts/python.exe manage.py migrate
-.venv/Scripts/python.exe manage.py runserver 8000
+# Then paste the key into .env as DJANGO_SECRET_KEY
 ```
 
-Open <http://127.0.0.1:8000/> for the public homepage, then choose **Get
-started** and follow the onboarding flow:
+Review the database and application settings before continuing.
 
-1. **Register** an account with your email address and name.
-2. **Open the verification link** sent to that address. Registration does not
-   sign you in.
-3. **Sign in** after verifying. An unverified address can sign in but cannot
-   create an organization.
-4. **Create an organization** — the creator becomes its owner — or open the
-   invitation link an existing member shares with you.
+Never commit `.env` or real credentials.
 
-Once you belong to an organization, `/` takes you to its dashboard.
+### 3. Create a virtual environment
 
-The ASGI application runs under Uvicorn:
+```powershell
+# Windows PowerShell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements/dev.txt
+```
 
 ```bash
-.venv/Scripts/python.exe -m uvicorn config.asgi:application --reload
+# POSIX
+python3.13 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements/dev.txt
 ```
 
-## Tests
+### 4. Apply migrations
 
 ```bash
-.venv/Scripts/python.exe manage.py test tests
+python manage.py migrate
 ```
 
-## Documentation
+### 5. Run the application
 
-| Document | Purpose |
-|---|---|
-| [`docs/PROJECT_OVERVIEW.md`](docs/PROJECT_OVERVIEW.md) | What the product does |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Module boundaries and layering rules |
-| [`docs/SYSTEM_DESIGN.md`](docs/SYSTEM_DESIGN.md) | Main workflows end to end |
-| [`docs/DATABASE_DESIGN.md`](docs/DATABASE_DESIGN.md) | Models, relationships, constraints |
-| [`docs/SECURITY.md`](docs/SECURITY.md) | Authentication, authorization, isolation |
-| [`docs/DEVELOPMENT_GUIDE.md`](docs/DEVELOPMENT_GUIDE.md) | Local development workflow |
-| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Production requirements |
-| [`docs/OFFLINE_DEVELOPMENT.md`](docs/OFFLINE_DEVELOPMENT.md) | Working without internet access |
-| [`docs/API.md`](docs/API.md) | REST API conventions and endpoints |
-| [`docs/NOTIFICATIONS.md`](docs/NOTIFICATIONS.md) | Notification architecture |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Phases and remaining work |
-| [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) | Current, verified status |
-| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Notable changes |
-| [`docs/DECISIONS/`](docs/DECISIONS) | Architecture Decision Records |
-| [`docs/PHASE_REPORTS/`](docs/PHASE_REPORTS) | Per-phase implementation reports |
-| [`docs/RUNBOOKS/`](docs/RUNBOOKS) | Setup, backup, restore, troubleshooting |
+```bash
+python manage.py runserver 8000
+```
 
-## Principles
+Open <http://127.0.0.1:8000/> for the public homepage.
 
-- PostgreSQL is the only supported database; SQLite is not used, even for tests.
-- No Redis or Celery. Notification durability is a database outbox drained by a
-  management command; that is sufficient and observable.
-- Secrets live in `.env`, which is git-ignored. `.env.example` documents every variable.
-- Nothing is reported as working until a test or a real request proves it.
+**ASGI option**:
 
-## License
+```bash
+python -m uvicorn config.asgi:application --reload
+```
 
-Proprietary. All rights reserved.
+---
+
+## Testing
+
+```bash
+python manage.py test tests --noinput
+```
+
+```bash
+# Focused module
+python manage.py test tests.test_tasks -v 2
+```
+
+```bash
+# Django system checks
+python manage.py check
+```
+
+```bash
+# Migration consistency
+python manage.py makemigrations --check --dry-run
+```
+
+```bash
+# Production configuration validation
+python manage.py check --deploy
+```
+
+```bash
+# Format verification
+python -m ruff format --check .
+python -m ruff check . --select E9,F63,F7,F82
+```

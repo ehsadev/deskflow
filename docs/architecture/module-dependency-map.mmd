@@ -1,0 +1,99 @@
+%% DeskFlow — Application Module Dependency Map (B)
+%% Directed graph: arrow points FROM dependency TO dependency.
+%% Verified against: INSTALLED_APPS order, import statements in apps/, services/, permissions/, policies/.
+
+graph TD
+    %% Core configuration
+    config[config/<br/>settings, urls, wsgi, asgi]
+
+    %% Accounts domain
+    accounts[accounts/<br/>models.py: User, ThrottleCounter<br/>views.py, urls.py, throttling.py]
+
+    %% Organizations domain
+    organizations[organizations/<br/>models.py: Organization, Membership, Invitation<br/>roles.py, services/]
+
+    %% Access control (cross-cutting)
+    access[access/<br/>permissions.py, policies.py, services.py, legacy.py, mode.py]
+
+    %% Teams domain
+    teams[teams/<br/>models.py: Team, TeamMembership<br/>roles TeamRole]
+
+    %% Projects domain
+    projects[projects/<br/>models.py: Project, ProjectTeam, ProjectMembership<br/>statuses, categories]
+
+    %% Tasks domain
+    tasks[tasks/<br/>models.py: Task, TaskStatus, TaskPriority, TaskVisibility<br/>services/: create_task, change_status, assign, update<br/>transitions.py]
+
+    %% Activity domain
+    activity[activity/<br/>models.py: ledger, comments<br/>services/: add_comment]
+
+    %% Tickets domain
+    tickets[tickets/<br/>models.py: Ticket, TicketStatus, TicketPriority, TicketCategory<br/>services/: create_ticket, change_status, update_ticket<br/>transitions.py]
+
+    %% Notifications domain
+    notifications[notifications/<br/>models.py: Notification, Delivery, Preference, Channel, Push, Telegram, WhatsApp<br/>dispatcher management command]
+
+    %% Dashboard domain
+    dashboard[dashboard/<br/>-- (read-only aggregation views)<br/>queries project/task/ticket stats]
+
+    %% API domain
+    api[api/<br/>views.py: ViewSets (Organization, Team, Project, Task, Ticket, Notification)<br/>urls.py: /api/v1/organizations/...<br/>permissions.py, serializers.py, mode.py]
+
+    %% Root relationships
+    config --> accounts
+    config --> organizations
+    config --> access
+    config --> api
+
+    accounts -->|authenticates| organizations
+    accounts -->|provides User| teams
+    accounts -->|provides User| projects
+    accounts -->|provides User| tasks
+    accounts -->|provides User| tickets
+    accounts -->|provides User| notifications
+
+    organizations -->|manages memberships| teams
+    organizations -->|manages memberships| projects
+    organizations -->|manages memberships| tasks
+    organizations -->|manages memberships| tickets
+
+    teams -->|belongs to| organizations
+    projects -->|belongs to| organizations
+    projects -->|has team| teams
+    tasks -->|belongs to project| projects
+    tasks -->|has team| teams
+    tickets -->|belongs to organization| organizations
+
+    activities -->|comments| tasks
+    activities -->|comments| tickets
+
+    notifications -->|receives events| tasks
+    notifications -->|receives events| tickets
+    notifications -->|receives events| organizations
+    notifications -->|receives events| membership changes
+
+    api -->|routes to| organizations
+    api -->|routes to| teams
+    api -->|routes to| projects
+    api -->|routes to| tasks
+    api -->|routes to| tickets
+    api -->|routes to| notifications
+
+    %% Key dependency rules (verified in code)
+    %% notifications never imports tasks/tickets models -- uses duck typing
+    %% activity imports notifications.events, not reverse
+    %% tasks and tickets import activity.services and notifications.events
+    %% only api knows about DRF serializers
+
+    style config fill:#f0f0f0,stroke:#333,stroke-width:2px;
+    style accounts fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style organizations fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style access fill:#fff5eb,stroke:#cc6600,stroke-width:2px;
+    style teams fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style projects fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style tasks fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style activity fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style tickets fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style notifications fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style dashboard fill:#f0f0f0,stroke:#666,stroke-width:1px;
+    style api fill:#ffe0b2,stroke:#cc6600,stroke-width:2px;

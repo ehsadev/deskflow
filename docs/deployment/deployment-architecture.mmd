@@ -1,0 +1,106 @@
+%% DeskFlow — Deployment Architecture (J)
+%% Based on: DESKFLOW_SETTINGS, Docker Compose, Nginx config reference,
+%%           manage.py check --deploy, production checklist in DEPLOYMENT.md
+%% Verified against: local Django runserver, Docker dev setup, production prerequisites.
+
+flowchart TD
+    %% Local Development
+    subgraph LocalDev["Local Development Environment"]
+        dir1[Docker Compose<br/>docker compose up -d<br/>PostgreSQL on 127.0.0.1:5433]
+        venv[Python Virtualenv<br/>python3.13 -m venv .venv<br/>pip install -r requirements/dev.txt]
+        runserver[django manage.py runserver 8000<br/>or uvicorn config.asgi:application --reload]
+        migrate[python manage.py migrate<br/>apply all migrations]
+        collectstatic[python manage.py collectstatic<br/>development only]
+    end
+
+    %% Staging/Preview
+    subgraph Staging["Staging / Preview Environment"]
+        dir2[Docker Compose same as local<br/>isolated DB/bindings]
+        wrangler[Wrangler dev<br/>local Workers preview]
+        preview[Sites Preview URL<br/>loopback host]
+    end
+
+    %% Production
+    subgraph Production["Production Environment"]
+        dir3[Nginx Reverse Proxy<br/>port 80/443]
+        workers[Cloudflare Workers<br/>Uvicorn on Workers runtime]
+        PG_prod[PostgreSQL production<br/>managed or self-hosted]
+        R2[R2 object bucket<br/>for static/media files, if configured]
+        env_vars[Environment Variables<br/>from Secrets panel<br/>(.env not deployed)]
+        health_check[Health Check endpoint<br>/healthz or custom]
+    end
+
+    %% Deployment pipeline
+    subgraph DeployPipeline["Deployment Pipeline"]
+        git_push[git push to remote<br/>branch deploy trigger]
+        build[Build Worker code<br/>Wrangler build / Miniflaere<br/>compatibility date set]
+        deploy[Sites Deploy<br/>sites_deploy with manifest<br/>entrypoint, modules, assetsDirectory]
+    end
+
+    %% Configuration
+    subgraph Config["Runtime Configuration"]
+        settings[DeskFlow Settings<br/>deskflow/settings.py<br/>from django-environ .env]
+        secrets[Secret Environment Vars<br/>OPENAI_API_KEY, DB credentials, etc.<br/>set in Sites → Secrets]
+        allowed_hosts["ALLOWED_HOSTS<br/>127.0.0.1, example.com"]
+        cors_origins["CORS_ORIGINS<br/] if API usage]
+    end
+
+    %% Infrastructure components
+    subgraph Infra["Infrastructure"]
+        DB_rows[PostgreSQL Tables<br/>all 11 app models<br/>UUIDv7 PK, constraints, indexes]
+        static_files[Static Files<br/>CSS, compiled, served from Nginx or Workers Assets]
+        outbox[Notification Outbox<br/>Delivery rows + next_attempt_at]
+    end
+
+    %% Local → Docker flow
+    dir1 -->|docker compose up| dir2
+    dir1 -->|migrate| DB_rows
+    dir1 -->|collectstatic| static_files
+    dir1 -->|runserver| runserver
+
+    %% Staging flow
+    dir2 -->|wrangler dev| wrangler
+    wrangler -->|preview URL| preview
+
+    %% Production flow
+    build -->|artifact bundle| deploy
+    deploy -->|Workers runtime| workers
+    workers -->|rout API requests| PG_prod
+    workers -->|serve static| R2
+    workers -->|health| health_check
+
+    %% Production config
+    settings -->|reads from| env_vars
+    env_vars -->|populates| settings
+    allowed_hosts -->|from| env_vars
+    cors_origins -->|from| env_vars
+
+    %% Data flow
+    C_client[Client Browser / API Consumer] -->|HTTPS requests| dir3
+    dir3 -->|routes to| workers
+    workers -->|queries| PG_prod
+    workers -->|reads/writes| DB_rows
+    workers -->|serves| static_files
+    workers -->|notification dispatch| outbox
+
+    %% Production requirements note
+    subgraph ProdRequirements["Production Prerequisites (from DEPLOYMENT.md)"]
+        alt "not yet deployed"
+            note_prod["DeskFlow has not been served from a production host.<br/>SMTP delivery, TLS termination,<br/>real reverse proxy, and production<br/>backup/restore are unverified."]
+        else "deployed"
+            note_prod["Production deployment verified.<br/>All infrastructure components<br/>running as expected."]
+        end
+    end
+
+    style LocalDev fill:#e0f7fa,stroke:#00bcd4,stroke-width:2px;
+    style Staging fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style Production fill:#f0f9ff,stroke:#0066cc,stroke-width:2px;
+    style Config fill:#ffe0b2,stroke:#cc6600,stroke-width:2px;
+    style Infra fill:#e0e0e0,stroke:#666,stroke-width:1px;
+    style DeployPipeline fill:#e8f5ff,stroke:#3399ff,stroke-width:2px;
+    style ProdRequirements fill:#fff3e0,stroke:#fb8c00,stroke-width:2px;
+
+    %% Connections
+    C_client -->|HTTP/HTTPS| dir3
+    dir3 -->|TLS terminated| workers
+    workers -->|internal DB| PG_prod
