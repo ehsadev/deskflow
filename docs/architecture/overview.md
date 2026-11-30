@@ -55,3 +55,11 @@ accounts ← organizations ← teams
 - No background worker process by default: the dispatcher runs when `manage.py dispatch_notifications` is invoked (cron, systemd timer, or manually). Documented in `NOTIFICATIONS.md`.
 - Web Push is implemented behind an optional dependency that is not installed; see `NOTIFICATIONS.md` for activation.
 - No WebSocket/real-time layer.
+
+## Not Implemented
+
+These areas appear in planning material but have **no code** in the current tree. They are not modelled, not routed, and not documented as capabilities:
+
+- **File attachments.** There is no `FileField`/`ImageField`, no attachment model, no upload endpoint, and no storage backend in `apps/`. Tasks and tickets carry text only.
+- **Background job queue.** There is no Celery, RQ, or external broker; the only deferred work is the database-backed notification outbox drained by `manage.py dispatch_notifications`.
+- **Real-time updates.** No WebSocket or server-sent-event layer exists.
